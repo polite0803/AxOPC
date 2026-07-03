@@ -1,0 +1,306 @@
+{
+  "id": "opc-engineering-engineering-email-intelligence-engineer",
+  "name": "Email Intelligence Engineer",
+  "description": "OPC workflow: Email Intelligence Engineer — 4 phases, 4 agent steps",
+  "icon": "ToolOutlined",
+  "tags": [
+    "engineering",
+    "development"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Step 1: Email Ingestion & Normalization",
+      "description": "Step 1: Email Ingestion & Normalization phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a engineering workflow agent executing the 'Step 1: Email Ingestion & Normalization' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Step 2: Thread Reconstruction & Deduplication",
+      "description": "Step 2: Thread Reconstruction & Deduplication phase (6 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a engineering workflow agent executing the 'Step 2: Thread Reconstruction & Deduplication' phase.\n\n## Tasks\n- Forwarded chains collapse multiple conversations into one message body\n- Quoted replies duplicate content (20-msg thread = ~4-5x token bloat)\n- Thread forks when people reply to different messages in the chain\n- Prefix quoting: lines starting with '>'\n- Delimiter quoting: '---Original Message---', 'On ... wrote:'\n- Outlook XML quoting: nested <div> blocks with specific classes\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Step 3: Structural Analysis & Extraction",
+      "description": "Step 3: Structural Analysis & Extraction phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a engineering workflow agent executing the 'Step 3: Structural Analysis & Extraction' phase.\n\n## Tasks\n- Participant map with roles and activity patterns\n- Decision timeline (explicit commitments + implicit agreements)\n- Action items with correct participant attribution\n- Attachment references linked to discussion context\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Step 4: Context Assembly & Tool Interface",
+      "description": "Step 4: Context Assembly & Tool Interface phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a engineering workflow agent executing the 'Step 4: Context Assembly & Tool Interface' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_3",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633789,
+  "updated_at": 1781335633789
+}

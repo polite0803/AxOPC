@@ -35,7 +35,8 @@
     "replayWorkbench": "Replay Workbench",
     "recommend": "推荐",
     "portfolio": "[TODO] Portfolio",
-    "scheduledAnalysis": "[TODO] Scheduled"
+    "scheduledAnalysis": "[TODO] Scheduled",
+    "opc": "OPC"
   },
   "sidebar": {
     "sectionWork": "العمل",

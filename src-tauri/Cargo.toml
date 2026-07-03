@@ -15,6 +15,9 @@ members = [
   "crates/mcp",
   "crates/migration",
   "crates/npm",
+  "crates/opc-dao",
+  "crates/opc-entities",
+  "crates/opc-types",
   "crates/orchestrator",
   "crates/plugins",
   "crates/prompt-guard",
@@ -109,6 +112,8 @@ axagent-document-parser = { path = "crates/document-parser" }
 axagent-gateway = { path = "crates/gateway" }
 axagent-harness = { path = "crates/harness" }
 axagent-migration = { path = "crates/migration" }
+axagent-opc-dao = { path = "crates/opc-dao" }
+axagent-opc-types = { path = "crates/opc-types" }
 axagent-orchestrator = { path = "crates/orchestrator" }
 axagent-plugins = { path = "crates/plugins" }
 axagent-prompt-guard = { path = "crates/prompt-guard" }

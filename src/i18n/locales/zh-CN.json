@@ -36,7 +36,8 @@
     "backtest": "回测",
     "compare": "对比",
     "quant": "量化",
-    "replayWorkbench": "回放工作台"
+    "replayWorkbench": "回放工作台",
+    "opc": "一人公司"
   },
   "sidebar": {
     "sectionWork": "工作",

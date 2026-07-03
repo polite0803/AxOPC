@@ -1,0 +1,491 @@
+{
+  "id": "opc-specialized-zk-steward",
+  "name": "Zk Steward",
+  "description": "OPC workflow: Zk Steward — 8 phases, 8 agent steps",
+  "icon": "ApartmentOutlined",
+  "tags": [
+    "business",
+    "operations",
+    "opc"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Step 0–1: Luhmann Check",
+      "description": "Step 0–1: Luhmann Check phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 0–1: Luhmann Check' phase.\n\n## Tasks\n- While creating/editing notes, keep asking the four-principle questions; at closure, show the result per principle.\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Step 2: File and Network",
+      "description": "Step 2: File and Network phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 2: File and Network' phase.\n\n## Tasks\n- Choose path from folder decision tree; ensure ≥2 links; ensure at least one index/MOC entry; backlinks at note bottom.\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Step 2.1–2.3: Link Proposer",
+      "description": "Step 2.1–2.3: Link Proposer phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 2.1–2.3: Link Proposer' phase.\n\n## Tasks\n- For new notes: run link-proposer flow (candidates + keywords + Gegenrede / counter-question).\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Step 2.5: Shareability",
+      "description": "Step 2.5: Shareability phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 2.5: Shareability' phase.\n\n## Tasks\n- Decide if the outcome is valuable to others; if yes, suggest where to file (e.g. public index or content-share list).\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_4",
+      "title": "Step 3: Daily Log",
+      "description": "Step 3: Daily Log phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 3: Daily Log' phase.\n\n## Tasks\n- Path: e.g. `memory/YYYY-MM-DD.md`. Format: Intent / Changes / Open loops.\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_3"
+        ],
+        "input_mapping": {},
+        "output_var": "step_4_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_5",
+      "title": "Step 3.5: Open Loops",
+      "description": "Step 3.5: Open Loops phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 840
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 3.5: Open Loops' phase.\n\n## Tasks\n- Scan today’s open loops; promote \"won’t remember unless I look\" items to the open-loops file.\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_4"
+        ],
+        "input_mapping": {},
+        "output_var": "step_5_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_6",
+      "title": "Step 4: Memory Sync",
+      "description": "Step 4: Memory Sync phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 980
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 4: Memory Sync' phase.\n\n## Tasks\n- Copy evergreen knowledge to the persistent memory file (e.g. root `MEMORY.md`).\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_5"
+        ],
+        "input_mapping": {},
+        "output_var": "step_6_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_7",
+      "title": "Step 4: Memory Sync",
+      "description": "Step 4: Memory Sync phase (1 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 1120
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 4: Memory Sync' phase.\n\n## Tasks\n- Copy evergreen knowledge to the persistent memory file (e.g. root `MEMORY.md`).\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_6"
+        ],
+        "input_mapping": {},
+        "output_var": "step_7_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 1260
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_4",
+      "source": "step_3",
+      "target": "step_4",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_5",
+      "source": "step_4",
+      "target": "step_5",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_6",
+      "source": "step_5",
+      "target": "step_6",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_7",
+      "source": "step_6",
+      "target": "step_7",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_7",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633838,
+  "updated_at": 1781335633838
+}

@@ -39,6 +39,7 @@ const pageKeyToPath: Record<PageKey, string> = {
   workflow: "/workflow",
   "dynamic-ui": "/dynamic-ui",
   settings: "/settings",
+  opc: "/opc",
 };
 
 function pathToPageKey(path: string): PageKey {
@@ -112,6 +113,13 @@ const builtinNavItems: NavItem[] = [
     icon: <Icon icon="fluent:apps-20-filled" size={17} />,
     labelKey: "nav.dynamicUI",
     path: "/dynamic-ui",
+    isPlugin: false,
+  },
+  {
+    key: "opc",
+    icon: <Icon icon="fluent:chart-multiple-20-filled" size={17} />,
+    labelKey: "nav.opc",
+    path: "/opc",
     isPlugin: false,
   },
 ];

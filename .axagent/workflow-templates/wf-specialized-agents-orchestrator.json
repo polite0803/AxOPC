@@ -1,0 +1,307 @@
+{
+  "id": "opc-specialized-agents-orchestrator",
+  "name": "Agents Orchestrator",
+  "description": "OPC workflow: Agents Orchestrator — 4 phases, 4 agent steps",
+  "icon": "ApartmentOutlined",
+  "tags": [
+    "business",
+    "operations",
+    "opc"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Phase 1: Project Analysis & Planning",
+      "description": "Phase 1: Project Analysis & Planning phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Phase 1: Project Analysis & Planning' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Phase 2: Technical Architecture",
+      "description": "Phase 2: Technical Architecture phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Phase 2: Technical Architecture' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Phase 3: Development-QA Continuous Loop",
+      "description": "Phase 3: Development-QA Continuous Loop phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Phase 3: Development-QA Continuous Loop' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Phase 4: Final Integration & Validation",
+      "description": "Phase 4: Final Integration & Validation phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Phase 4: Final Integration & Validation' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_3",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633809,
+  "updated_at": 1781335633809
+}

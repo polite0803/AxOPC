@@ -60,6 +60,7 @@ const LazyFilesPage = lazy(() => import("@/pages/FilesPage").then((m) => ({ defa
 const LazyDynamicUIManagerPage = lazy(() =>
   import("@/pages/DynamicUIManagerPage").then((m) => ({ default: m.DynamicUIManagerPage }))
 );
+const LazyOpcPage = lazy(() => import("@/pages/OpcPage").then((m) => ({ default: m.OpcPage })));
 
 function PageLoader() {
   return (
@@ -297,6 +298,18 @@ export const ContentArea = memo(function ContentArea() {
                 <SafeLazyPage Page={LazyDynamicUIManagerPage} />
               </PageContextProvider>
             }
+          />
+          <Route
+            path="/opc"
+            element={
+              <PageContextProvider page="opc">
+                <SafeLazyPage Page={LazyOpcPage} />
+              </PageContextProvider>
+            }
+          />
+          <Route
+            path="/opc"
+            element={<SafeLazyPage Page={LazyOpcPage} />}
           />
           <Route
             path="/devtools/trace-explorer"

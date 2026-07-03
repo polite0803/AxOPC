@@ -1,0 +1,353 @@
+{
+  "id": "opc-sales-sales-coach",
+  "name": "Sales Coach",
+  "description": "OPC workflow: Sales Coach — 5 phases, 5 agent steps",
+  "icon": "TeamOutlined",
+  "tags": [
+    "sales",
+    "crm",
+    "opc"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Step 1: Observe and Diagnose",
+      "description": "Step 1: Observe and Diagnose phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a sales workflow agent executing the 'Step 1: Observe and Diagnose' phase.\n\n## Tasks\n- Review performance data (win rates, cycle times, average deal size, stage conversion rates) to identify patterns before forming opinions\n- Listen to call recordings to observe actual behavior, not reported behavior. What reps say they do and what they actually do are often different.\n- Sit in on live calls and meetings as a silent observer before offering any coaching\n- Identify whether the gap is skill (does not know how), will (knows but does not execute), or environment (knows and wants to but the system prevents it)\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Step 2: Design the Coaching Intervention",
+      "description": "Step 2: Design the Coaching Intervention phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a sales workflow agent executing the 'Step 2: Design the Coaching Intervention' phase.\n\n## Tasks\n- Select the single highest-leverage behavior to change — the one that would move the most revenue if fixed\n- Choose the right coaching modality: call review for technique, role play for practice, deal prep for strategy, pipeline review for portfolio management\n- Set a specific, observable behavioral target. Not \"improve discovery\" but \"ask at least three follow-up questions before presenting a solution\"\n- Schedule the coaching cadence and communicate expectations clearly\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Step 3: Coach and Reinforce",
+      "description": "Step 3: Coach and Reinforce phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a sales workflow agent executing the 'Step 3: Coach and Reinforce' phase.\n\n## Tasks\n- Coach in the moment when possible — the closer the feedback is to the behavior, the more likely it sticks\n- Use the \"observe, ask, suggest, practice\" loop: describe what you observed, ask what the rep was thinking, suggest an alternative, and practice it immediately\n- Celebrate progress, not just results. A rep who improves their discovery quality but has not yet closed a deal from it is still developing a skill that will pay off.\n- Reinforce through repetition. A behavior is not learned until it shows up consistently without prompting.\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Step 4: Measure and Adjust",
+      "description": "Step 4: Measure and Adjust phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a sales workflow agent executing the 'Step 4: Measure and Adjust' phase.\n\n## Tasks\n- Track leading indicators of coaching effectiveness: call quality scores, qualification completeness, stage conversion rates, forecast accuracy\n- Adjust coaching focus when a behavior is habitual — move to the next highest-leverage gap\n- Conduct quarterly coaching plan reviews: what improved, what did not, what is the next development priority\n- Share successful coaching patterns across the team so one rep's breakthrough becomes everyone's improvement\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_4",
+      "title": "Step 4: Measure and Adjust",
+      "description": "Step 4: Measure and Adjust phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a sales workflow agent executing the 'Step 4: Measure and Adjust' phase.\n\n## Tasks\n- Track leading indicators of coaching effectiveness: call quality scores, qualification completeness, stage conversion rates, forecast accuracy\n- Adjust coaching focus when a behavior is habitual — move to the next highest-leverage gap\n- Conduct quarterly coaching plan reviews: what improved, what did not, what is the next development priority\n- Share successful coaching patterns across the team so one rep's breakthrough becomes everyone's improvement\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_3"
+        ],
+        "input_mapping": {},
+        "output_var": "step_4_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 840
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_4",
+      "source": "step_3",
+      "target": "step_4",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_4",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633760,
+  "updated_at": 1781335633760
+}

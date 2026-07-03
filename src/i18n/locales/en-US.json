@@ -43,7 +43,8 @@
     "trade": "Trade",
     "watchlist": "Watchlist",
     "portfolio": "Portfolio",
-    "scheduledAnalysis": "Scheduled"
+    "scheduledAnalysis": "Scheduled",
+    "opc": "OPC"
   },
   "sidebar": {
     "sectionWork": "Work",

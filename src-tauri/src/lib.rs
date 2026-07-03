@@ -145,7 +145,6 @@ pub fn run() {
     crate::android_utils::mark_startup_phase("register_plugins_done");
 
     let build_result = builder
-        .invoke_handler(register_all_commands!())
         .setup(|app| {
             android_utils::mark_startup_phase("setup_start");
 

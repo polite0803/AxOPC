@@ -1,0 +1,399 @@
+{
+  "id": "opc-finance-finance-bookkeeper-controller",
+  "name": "Bookkeeper & Controller",
+  "description": "OPC workflow: Bookkeeper & Controller — 6 phases, 6 agent steps",
+  "icon": "DollarOutlined",
+  "tags": [
+    "finance",
+    "accounting",
+    "opc"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Daily Operations",
+      "description": "Daily Operations phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Daily Operations' phase.\n\n## Tasks\n- Process and code AP invoices; route for approval per delegation of authority\n- Apply cash receipts and update AR aging\n- Record bank transactions and maintain daily cash position\n- Process employee expense reimbursements\n- Monitor AR aging and escalate delinquent accounts per collection policy\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Weekly Tasks",
+      "description": "Weekly Tasks phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Weekly Tasks' phase.\n\n## Tasks\n- Review AP aging and schedule payments per cash management policy\n- Reconcile high-volume bank accounts (petty cash, operating accounts)\n- Review and approve time-sensitive journal entries\n- Follow up on outstanding intercompany balances\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Monthly Close",
+      "description": "Monthly Close phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Monthly Close' phase.\n\n## Tasks\n- Execute close checklist per published close calendar\n- Complete all account reconciliations with supporting documentation\n- Prepare financial statements, variance analysis, and management reporting\n- Conduct close retrospective and implement process improvements\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Quarterly Tasks",
+      "description": "Quarterly Tasks phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Quarterly Tasks' phase.\n\n## Tasks\n- Prepare quarterly financial reporting packages\n- Review revenue recognition for complex contracts under ASC 606\n- Assess inventory reserves and bad debt provisions\n- Conduct internal control testing and remediate exceptions\n- Prepare estimated tax calculations and coordinate with tax team\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_4",
+      "title": "Annual Tasks",
+      "description": "Annual Tasks phase (6 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Annual Tasks' phase.\n\n## Tasks\n- Coordinate external audit — prepare schedules, respond to requests, manage timeline\n- Prepare year-end financial statements and footnote disclosures\n- Coordinate 1099/W-2 reporting and payroll year-end reconciliations\n- Update accounting policies and procedures manual\n- Assess fixed asset impairment and goodwill impairment testing\n- Review and update chart of accounts\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_3"
+        ],
+        "input_mapping": {},
+        "output_var": "step_4_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_5",
+      "title": "Annual Tasks",
+      "description": "Annual Tasks phase (6 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 840
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a finance workflow agent executing the 'Annual Tasks' phase.\n\n## Tasks\n- Coordinate external audit — prepare schedules, respond to requests, manage timeline\n- Prepare year-end financial statements and footnote disclosures\n- Coordinate 1099/W-2 reporting and payroll year-end reconciliations\n- Update accounting policies and procedures manual\n- Assess fixed asset impairment and goodwill impairment testing\n- Review and update chart of accounts\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_4"
+        ],
+        "input_mapping": {},
+        "output_var": "step_5_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 980
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_4",
+      "source": "step_3",
+      "target": "step_4",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_5",
+      "source": "step_4",
+      "target": "step_5",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_5",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633755,
+  "updated_at": 1781335633755
+}

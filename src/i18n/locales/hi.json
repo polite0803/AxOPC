@@ -35,7 +35,8 @@
     "quant": "量化",
     "replayWorkbench": "回放工作台",
     "portfolio": "[TODO] Portfolio",
-    "scheduledAnalysis": "[TODO] Scheduled"
+    "scheduledAnalysis": "[TODO] Scheduled",
+    "opc": "OPC"
   },
   "sidebar": {
     "sectionWork": "कार्य",

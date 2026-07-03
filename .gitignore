@@ -114,3 +114,6 @@ design-prototype.html
 design-spec.html
 axagent-layout-v4.html
 *.output.txt
+
+# agency-agents source copy (large third-party repo, clone separately)
+agency-agents-src/

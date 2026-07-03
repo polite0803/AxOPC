@@ -27,9 +27,11 @@ pub mod v003_drop_dead_tables;
 pub mod v004_dynamic_ui;
 pub mod v005_index_queue;
 pub mod v006_vec_collections;
+pub mod v007_opc_tables;
+pub mod v008_opc_ext;
 
 /// 当前 schema 版本号。每次新增 migration 时必须累加此常量。
-pub const CURRENT_VERSION: i32 = 6;
+pub const CURRENT_VERSION: i32 = 8;
 
 /// 迁移函数签名：所有 `up()` 都遵循这个接口。
 ///
@@ -85,6 +87,16 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         description: "v006_vec_collections: vector collection metadata registry",
         up: |db| Box::pin(v006_vec_collections::up(db)),
+    },
+    Migration {
+        version: 7,
+        description: "v007_opc_tables: opc_invoices, opc_customers, opc_projects",
+        up: |db| Box::pin(v007_opc_tables::up(db)),
+    },
+    Migration {
+        version: 8,
+        description: "v008_opc_ext: opc_landing/contacts/blog/kpi/revenue/automation/followup",
+        up: |db| Box::pin(v008_opc_ext::up(db)),
     },
 ];
 

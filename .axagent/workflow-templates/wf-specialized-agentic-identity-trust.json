@@ -1,0 +1,445 @@
+{
+  "id": "opc-specialized-agentic-identity-trust",
+  "name": "Agentic Identity & Trust Architect",
+  "description": "OPC workflow: Agentic Identity & Trust Architect — 7 phases, 7 agent steps",
+  "icon": "ApartmentOutlined",
+  "tags": [
+    "business",
+    "operations",
+    "opc"
+  ],
+  "version": 1,
+  "is_preset": false,
+  "is_editable": true,
+  "is_public": false,
+  "trigger_config": {
+    "type": "manual",
+    "config": {}
+  },
+  "nodes": [
+    {
+      "type": "trigger",
+      "id": "trigger",
+      "title": "Manual Trigger",
+      "description": "Start the workflow manually",
+      "position": {
+        "x": 250.0,
+        "y": 0.0
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "type": "manual",
+        "config": {}
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_0",
+      "title": "Step 1: Threat Model the Agent Environment",
+      "description": "Step 1: Threat Model the Agent Environment phase (0 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 140
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 1: Threat Model the Agent Environment' phase.\n\n## Tasks\n\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [],
+        "input_mapping": {},
+        "output_var": "step_0_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_1",
+      "title": "Step 2: Design Identity Issuance",
+      "description": "Step 2: Design Identity Issuance phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 280
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 2: Design Identity Issuance' phase.\n\n## Tasks\n- Define the identity schema (what fields, what algorithms, what scopes)\n- Implement credential issuance with proper key generation\n- Build the verification endpoint that peers will call\n- Set expiry policies and rotation schedules\n- Test: can a forged credential pass verification? (It must not.)\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_0"
+        ],
+        "input_mapping": {},
+        "output_var": "step_1_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_2",
+      "title": "Step 3: Implement Trust Scoring",
+      "description": "Step 3: Implement Trust Scoring phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 420
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 3: Implement Trust Scoring' phase.\n\n## Tasks\n- Define what observable behaviors affect trust (not self-reported signals)\n- Implement the scoring function with clear, auditable logic\n- Set thresholds for trust levels and map them to authorization decisions\n- Build trust decay for stale agents\n- Test: can an agent inflate its own trust score? (It must not.)\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_1"
+        ],
+        "input_mapping": {},
+        "output_var": "step_2_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_3",
+      "title": "Step 4: Build Evidence Infrastructure",
+      "description": "Step 4: Build Evidence Infrastructure phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 560
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 4: Build Evidence Infrastructure' phase.\n\n## Tasks\n- Implement the append-only evidence store\n- Add chain integrity verification\n- Build the attestation workflow (intent → authorization → outcome)\n- Create the independent verification tool (third party can validate without trusting your system)\n- Test: modify a historical record and verify the chain detects it\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_2"
+        ],
+        "input_mapping": {},
+        "output_var": "step_3_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_4",
+      "title": "Step 5: Deploy Peer Verification",
+      "description": "Step 5: Deploy Peer Verification phase (5 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 700
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 5: Deploy Peer Verification' phase.\n\n## Tasks\n- Implement the verification protocol between agents\n- Add delegation chain verification for multi-hop scenarios\n- Build the fail-closed authorization gate\n- Monitor verification failures and build alerting\n- Test: can an agent bypass verification and still execute? (It must not.)\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_3"
+        ],
+        "input_mapping": {},
+        "output_var": "step_4_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_5",
+      "title": "Step 6: Prepare for Algorithm Migration",
+      "description": "Step 6: Prepare for Algorithm Migration phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 840
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 6: Prepare for Algorithm Migration' phase.\n\n## Tasks\n- Abstract cryptographic operations behind interfaces\n- Test with multiple signature algorithms (Ed25519, ECDSA P-256, post-quantum candidates)\n- Ensure identity chains survive algorithm upgrades\n- Document the migration procedure\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_4"
+        ],
+        "input_mapping": {},
+        "output_var": "step_5_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "agent",
+      "id": "step_6",
+      "title": "Step 6: Prepare for Algorithm Migration",
+      "description": "Step 6: Prepare for Algorithm Migration phase (4 tasks)",
+      "position": {
+        "x": 250.0,
+        "y": 980
+      },
+      "retry": {
+        "max_retries": 2,
+        "base_delay_ms": 2000,
+        "max_delay_ms": 30000
+      },
+      "timeout": 600,
+      "enabled": true,
+      "config": {
+        "system_prompt": "You are a specialized workflow agent executing the 'Step 6: Prepare for Algorithm Migration' phase.\n\n## Tasks\n- Abstract cryptographic operations behind interfaces\n- Test with multiple signature algorithms (Ed25519, ECDSA P-256, post-quantum candidates)\n- Ensure identity chains survive algorithm upgrades\n- Document the migration procedure\n\nComplete all tasks in this phase thoroughly before reporting results.",
+        "context_sources": [
+          "step_5"
+        ],
+        "input_mapping": {},
+        "output_var": "step_6_result",
+        "model": "pro",
+        "temperature": 0.3,
+        "tools": [
+          {
+            "name": "agent",
+            "type": "agent_tool"
+          }
+        ],
+        "exposed_tools": [],
+        "output_mode": "json",
+        "max_tool_rounds": 10,
+        "rag_source_ids": []
+      }
+    },
+    {
+      "type": "end",
+      "id": "end",
+      "title": "End",
+      "description": "Workflow complete",
+      "position": {
+        "x": 250.0,
+        "y": 1120
+      },
+      "retry": {
+        "max_retries": 0,
+        "base_delay_ms": 1000,
+        "max_delay_ms": 30000
+      },
+      "timeout": null,
+      "enabled": true,
+      "config": {
+        "output_var": null
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_0",
+      "source": "trigger",
+      "target": "step_0",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_1",
+      "source": "step_0",
+      "target": "step_1",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_2",
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_3",
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_4",
+      "source": "step_3",
+      "target": "step_4",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_5",
+      "source": "step_4",
+      "target": "step_5",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_6",
+      "source": "step_5",
+      "target": "step_6",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    },
+    {
+      "id": "edge_end",
+      "source": "step_6",
+      "target": "end",
+      "edge_type": "direct",
+      "source_handle": null,
+      "target_handle": null,
+      "label": null
+    }
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "task": {
+        "type": "string",
+        "description": "The specific task or context for this workflow run"
+      },
+      "context": {
+        "type": "object",
+        "description": "Additional context"
+      }
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "object",
+        "description": "Workflow execution result"
+      },
+      "success": {
+        "type": "boolean",
+        "description": "Whether the workflow completed successfully"
+      },
+      "summary": {
+        "type": "string",
+        "description": "Summary of execution"
+      },
+      "outputs": {
+        "type": "object",
+        "description": "Named outputs from each step"
+      }
+    },
+    "required": [
+      "success"
+    ]
+  },
+  "variables": [],
+  "error_config": {
+    "retry_policy": {
+      "max_retries": 2,
+      "base_delay_ms": 2000,
+      "max_delay_ms": 30000
+    },
+    "on_failure": "abort"
+  },
+  "tool_defs": [],
+  "created_at": 1781335633808,
+  "updated_at": 1781335633808
+}

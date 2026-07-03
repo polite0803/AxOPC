@@ -855,6 +855,24 @@ macro_rules! register_all_commands {
             commands::dynamic_ui::get_dynamic_ui_form_data,
             commands::dynamic_ui::delete_dynamic_ui_form_data,
             commands::orchestrator::orchestrate_mission,
+            // OPC business commands
+            commands::opc::opc_create_invoice,
+            commands::opc::opc_get_invoice,
+            commands::opc::opc_list_invoices,
+            commands::opc::opc_update_invoice,
+            commands::opc::opc_delete_invoice,
+            commands::opc::opc_transition_invoice,
+            commands::opc::opc_create_customer,
+            commands::opc::opc_get_customer,
+            commands::opc::opc_list_customers,
+            commands::opc::opc_update_customer,
+            commands::opc::opc_delete_customer,
+            commands::opc::opc_find_customer_by_email,
+            commands::opc::opc_create_project,
+            commands::opc::opc_get_project,
+            commands::opc::opc_list_projects,
+            commands::opc::opc_update_project,
+            commands::opc::opc_delete_project,
         ]
     };
 }
