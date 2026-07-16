@@ -1,55 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![allow(dead_code)]
-
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum CapabilityType {
-    ContextPrediction,
-    ProactiveSuggestion,
-    TaskPrefetch,
-    RoutineReminder,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ProactiveCapability {
-    pub capability_type: CapabilityType,
-    pub confidence: f32,
-    pub trigger_conditions: Vec<TriggerCondition>,
-    pub action: ProactiveAction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct TriggerCondition {
-    pub condition_type: TriggerConditionType,
-    pub threshold: Option<f32>,
-    pub context_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum TriggerConditionType {
-    FileOpened,
-    ErrorDetected,
-    TimeBased,
-    PatternMatch,
-    UserIdle,
-    LowActivity,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum ProactiveAction {
-    ShowSuggestion,
-    PrefetchResource,
-    SendReminder,
-    GenerateNudge,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPrediction {
@@ -130,6 +84,7 @@ pub enum SuggestionType {
     Documentation,
     Test,
     Optimization,
+    Debug,
     Learning,
 }
 
@@ -244,16 +199,12 @@ impl ProactiveAssistant {
         if self.active_suggestions.len() >= self.config.max_suggestions {
             return;
         }
-        self.active_suggestions
-            .insert(suggestion.id.clone(), suggestion);
+        self.active_suggestions.insert(suggestion.id.clone(), suggestion);
     }
 
     pub fn get_active_suggestions(&self) -> Vec<&ProactiveSuggestion> {
         let now = Utc::now();
-        self.active_suggestions
-            .values()
-            .filter(|s| s.expires_at > now)
-            .collect()
+        self.active_suggestions.values().filter(|s| s.expires_at > now).collect()
     }
 
     pub fn dismiss_suggestion(&mut self, id: &str) -> Option<ProactiveSuggestion> {
@@ -299,10 +250,7 @@ impl ProactiveAssistant {
 
     pub fn get_due_reminders(&self) -> Vec<&Reminder> {
         let now = Utc::now();
-        self.reminders
-            .values()
-            .filter(|r| !r.completed && r.scheduled_at <= now)
-            .collect()
+        self.reminders.values().filter(|r| !r.completed && r.scheduled_at <= now).collect()
     }
 
     pub fn record_prediction(&mut self, prediction: ContextPrediction) {
@@ -368,10 +316,7 @@ impl Reminder {
     }
 
     pub fn with_recurrence(mut self, frequency: RecurrenceFrequency, interval: u32) -> Self {
-        self.recurrence = Some(ReminderRecurrence {
-            frequency,
-            interval,
-        });
+        self.recurrence = Some(ReminderRecurrence { frequency, interval });
         self
     }
 }

@@ -125,8 +125,8 @@ export function SchedulerSettings() {
   interface ExecutionRecord {
     id: string;
     task_id: string;
-    started_at: string;
-    completed_at: string | null;
+    started_at: number;
+    completed_at: number | null;
     success: boolean;
     output: string | null;
     error: string | null;
@@ -371,6 +371,45 @@ export function SchedulerSettings() {
     };
   };
 
+  const scheduleConfigToCron = (config: ScheduleConfig): string => {
+    const tr = config.time_ranges?.[0];
+    const hour = tr?.start_hour ?? 9;
+    const min = tr?.start_minute ?? 0;
+    switch (config.schedule_type) {
+      case "interval":
+        if (config.interval_seconds) {
+          const hours = config.interval_seconds / 3600;
+          if (hours >= 1 && hours <= 24 && Number.isInteger(hours)) {
+            return `0 */${hours} * * *`;
+          }
+        }
+        return "0 */24 * * *";
+      case "daily":
+        return `${min} ${hour} * * *`;
+      case "weekly": {
+        const days = (config.weekdays || []).map((w) => {
+          const map: Record<string, string> = {
+            sunday: "0",
+            monday: "1",
+            tuesday: "2",
+            wednesday: "3",
+            thursday: "4",
+            friday: "5",
+            saturday: "6",
+          };
+          return map[w] || "*";
+        }).join(",") || "*";
+        return `${min} ${hour} * * ${days}`;
+      }
+      case "monthly":
+        return `${min} ${hour} ${config.month_day || 1} * *`;
+      case "advanced":
+        return "0 9 * * *";
+      default:
+        return "0 9 * * *";
+    }
+  };
+
   const formatScheduleDescription = (task: ScheduledTask): string => {
     const config = task.schedule_config;
     if (!config) {
@@ -471,12 +510,14 @@ export function SchedulerSettings() {
       setLoading(true);
 
       const scheduleConfig = serializeScheduleConfig(values);
+      const cronExpression = scheduleConfigToCron(scheduleConfig);
 
       if (editingTask) {
         const updatedTask: ScheduledTask = {
           ...editingTask,
           name: values.name,
           description: values.description,
+          cron_expression: cronExpression,
           interval_seconds: scheduleConfig.interval_seconds,
           schedule_config: scheduleConfig,
         };
@@ -486,13 +527,12 @@ export function SchedulerSettings() {
         });
         message.success(t("settings.scheduler.updateTask") + " - OK");
       } else {
-        const taskType = values.workflow_id ? "workflow" : "custom";
         await invoke("create_scheduled_task", {
           name: values.name,
           description: values.description,
-          task_type: taskType,
-          schedule_config: scheduleConfig,
-          workflow_id: values.workflow_id,
+          cronExpression: cronExpression,
+          taskType: values.workflow_id ? "workflow" : "custom",
+          workflowId: values.workflow_id || null,
         });
         message.success(t("settings.scheduler.createTask") + " - OK");
       }
@@ -611,7 +651,11 @@ export function SchedulerSettings() {
   return (
     <div>
       <SettingsGroup title={t("settings.scheduler.autoBackup")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div
+          style={rowStyle}
+          className="flex items-center justify-between"
+          data-search-key="scheduler:autoBackupEnabled"
+        >
           <span>{t("settings.scheduler.enabled")}</span>
           <Switch
             id="scheduler-settings-switch-150"
@@ -620,7 +664,7 @@ export function SchedulerSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="scheduler:backupInterval">
           <span>{t("settings.scheduler.backupInterval")}</span>
           <div className="flex items-center gap-2">
             <InputNumber
@@ -639,7 +683,7 @@ export function SchedulerSettings() {
           </div>
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="scheduler:maxBackupCount">
           <span>{t("settings.scheduler.maxCount")}</span>
           <InputNumber
             id="scheduler-settings-inputnumber-152"
@@ -671,7 +715,11 @@ export function SchedulerSettings() {
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.scheduler.webdavSync")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div
+          style={rowStyle}
+          className="flex items-center justify-between"
+          data-search-key="scheduler:webdavSyncEnabled"
+        >
           <span>{t("settings.scheduler.enabled")}</span>
           <Switch
             id="scheduler-settings-switch-153"
@@ -680,7 +728,7 @@ export function SchedulerSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="scheduler:syncInterval">
           <span>{t("settings.scheduler.syncInterval")}</span>
           <Select
             id="scheduler-settings-select-154"
@@ -691,7 +739,11 @@ export function SchedulerSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div
+          style={rowStyle}
+          className="flex items-center justify-between"
+          data-search-key="scheduler:maxRemoteBackups"
+        >
           <span>{t("settings.scheduler.maxRemoteBackups")}</span>
           <InputNumber
             id="scheduler-settings-inputnumber-155"
@@ -718,7 +770,11 @@ export function SchedulerSettings() {
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.scheduler.closedLoop")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div
+          style={rowStyle}
+          className="flex items-center justify-between"
+          data-search-key="scheduler:closedLoopEnabled"
+        >
           <span>{t("settings.scheduler.enabled")}</span>
           <Switch
             id="scheduler-settings-switch-156"
@@ -727,7 +783,7 @@ export function SchedulerSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="scheduler:nudgeInterval">
           <span>{t("settings.scheduler.nudgeInterval")}</span>
           <Select
             id="scheduler-settings-select-157"

@@ -10,7 +10,6 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
@@ -18,131 +17,14 @@ use crate::permissions::PermissionOverride;
 
 pub type HookPermissionDecision = PermissionOverride;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum HookEvent {
-    // 已有 — 工具生命周期
-    PreToolUse,
-    PostToolUse,
-    PostToolUseFailure,
-    // 已有 — 通用
-    Notification,
-    UserPromptSubmit,
-    SessionStart,
-    SessionEnd,
-    Stop,
-    // 新增 — 子 Agent 生命周期
-    SubagentStart,
-    SubagentStop,
-    // 新增 — 上下文管理
-    PreCompact,
-    PostCompact,
-    // 新增 — 队友事件
-    TeammateIdle,
-    // 新增 — 任务事件
-    TaskCreated,
-    TaskCompleted,
-    // 新增 — 交互事件
-    Elicitation,
-    ElicitationResult,
-    // 新增 — 配置事件
-    ConfigChange,
-    // 新增 — 指令事件
-    InstructionsLoaded,
-    // 新增 — 文件监控
-    FileChanged,
-    CwdChanged,
-    // 新增 — 权限事件
-    PermissionRequest,
-    PermissionDenied,
-    // 新增 — Worktree 事件
-    WorktreeCreate,
-    WorktreeRemove,
-    // 新增 — 失败事件
-    StopFailure,
-}
+// HookEvent — 权威源在 `axagent_harness::runtime_types::hooks`
+pub use axagent_harness::runtime_types::hooks::HookEvent;
 
-impl HookEvent {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PreToolUse => "PreToolUse",
-            Self::PostToolUse => "PostToolUse",
-            Self::PostToolUseFailure => "PostToolUseFailure",
-            Self::Notification => "Notification",
-            Self::UserPromptSubmit => "UserPromptSubmit",
-            Self::SessionStart => "SessionStart",
-            Self::SessionEnd => "SessionEnd",
-            Self::Stop => "Stop",
-            Self::StopFailure => "StopFailure",
-            Self::SubagentStart => "SubagentStart",
-            Self::SubagentStop => "SubagentStop",
-            Self::PreCompact => "PreCompact",
-            Self::PostCompact => "PostCompact",
-            Self::TeammateIdle => "TeammateIdle",
-            Self::TaskCreated => "TaskCreated",
-            Self::TaskCompleted => "TaskCompleted",
-            Self::Elicitation => "Elicitation",
-            Self::ElicitationResult => "ElicitationResult",
-            Self::ConfigChange => "ConfigChange",
-            Self::InstructionsLoaded => "InstructionsLoaded",
-            Self::FileChanged => "FileChanged",
-            Self::CwdChanged => "CwdChanged",
-            Self::PermissionRequest => "PermissionRequest",
-            Self::PermissionDenied => "PermissionDenied",
-            Self::WorktreeCreate => "WorktreeCreate",
-            Self::WorktreeRemove => "WorktreeRemove",
-        }
-    }
+// HookProgressEvent — 权威源在 harness
+pub use axagent_harness::runtime_types::hooks::HookProgressEvent;
 
-    /// 是否为工具相关事件
-    #[must_use]
-    pub fn is_tool_event(self) -> bool {
-        matches!(self, Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure)
-    }
-
-    /// 是否为会话生命周期事件
-    #[must_use]
-    pub fn is_session_event(self) -> bool {
-        matches!(self, Self::SessionStart | Self::SessionEnd)
-    }
-
-    /// 是否为子 agent 事件
-    #[must_use]
-    pub fn is_subagent_event(self) -> bool {
-        matches!(self, Self::SubagentStart | Self::SubagentStop)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookProgressEvent {
-    Started {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-        tool_use_id: Option<String>,
-    },
-    Completed {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-        tool_use_id: Option<String>,
-    },
-    Cancelled {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-        tool_use_id: Option<String>,
-    },
-}
-
-pub trait HookProgressReporter: Send + Sync {
-    fn on_event(&mut self, event: &HookProgressEvent);
-
-    /// Called periodically during agent execution to report overall progress.
-    /// The frontend uses this to reset its watchdog timer.
-    /// Default implementation is a no-op for backward compatibility.
-    fn on_progress(&mut self, _message: &str, _iteration: usize, _total: usize) {}
-}
+// HookProgressReporter — 权威源在 harness
+pub use axagent_harness::runtime_types::hooks::HookProgressReporter;
 
 #[derive(Debug, Clone, Default)]
 pub struct HookAbortSignal {
@@ -467,10 +349,7 @@ impl HookRunner {
                 denied: false,
                 failed: false,
                 cancelled: true,
-                messages: vec![format!(
-                    "{} hook cancelled before execution",
-                    event.as_str()
-                )],
+                messages: vec![format!("{} hook cancelled before execution", event.as_str())],
                 permission_override: None,
                 permission_reason: None,
                 updated_input: None,
@@ -716,10 +595,7 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
                 _ => None,
             };
         }
-        if let Some(reason) = specific
-            .get("permissionDecisionReason")
-            .and_then(Value::as_str)
-        {
+        if let Some(reason) = specific.get("permissionDecisionReason").and_then(Value::as_str) {
             parsed.permission_reason = Some(reason.to_string());
         }
         if let Some(updated_input) = specific.get("updatedInput") {
@@ -782,6 +658,11 @@ fn shell_command(command: &str) -> CommandWithStdin {
     let command_builder = {
         let mut command_builder = Command::new("cmd");
         command_builder.arg("/C").arg(command);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command_builder.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         CommandWithStdin::new(command_builder)
     };
 
@@ -860,15 +741,16 @@ enum CommandExecution {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-    use std::time::Duration;
-
-    use super::{
-        HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult,
-        HookRunner,
-    };
+    #[cfg(not(windows))]
+    use super::HookAbortSignal;
+    use super::{HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner};
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
+    #[cfg(not(windows))]
     use crate::permissions::PermissionOverride;
+    #[cfg(not(windows))]
+    use std::thread;
+    #[cfg(not(windows))]
+    use std::time::Duration;
 
     struct RecordingReporter {
         events: Vec<HookProgressEvent>,
@@ -923,12 +805,7 @@ mod tests {
 
         // then
         assert!(result.is_failed());
-        assert!(
-            result
-                .messages()
-                .iter()
-                .any(|message| message.contains("warning hook"))
-        );
+        assert!(result.messages().iter().any(|message| message.contains("warning hook")));
     }
 
     #[cfg(not(windows))]
@@ -986,28 +863,15 @@ mod tests {
 
         // then
         assert!(result.is_failed());
-        assert!(
-            result
-                .messages()
-                .iter()
-                .any(|message| message.contains("broken failure hook"))
-        );
-        assert!(
-            !result
-                .messages()
-                .iter()
-                .any(|message| message == "later failure hook")
-        );
+        assert!(result.messages().iter().any(|message| message.contains("broken failure hook")));
+        assert!(!result.messages().iter().any(|message| message == "later failure hook"));
     }
 
     #[test]
     fn executes_hooks_in_configured_order() {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![
-                shell_snippet("echo 'first'"),
-                shell_snippet("echo 'second'"),
-            ],
+            vec![shell_snippet("echo 'first'"), shell_snippet("echo 'second'")],
             Vec::new(),
             Vec::new(),
         ));
@@ -1027,31 +891,19 @@ mod tests {
         assert_eq!(reporter.events.len(), 4);
         assert!(matches!(
             &reporter.events[0],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Started { event: HookEvent::PreToolUse, .. }
         ));
         assert!(matches!(
             &reporter.events[1],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Completed { event: HookEvent::PreToolUse, .. }
         ));
         assert!(matches!(
             &reporter.events[2],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Started { event: HookEvent::PreToolUse, .. }
         ));
         assert!(matches!(
             &reporter.events[3],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Completed { event: HookEvent::PreToolUse, .. }
         ));
     }
 
@@ -1059,10 +911,7 @@ mod tests {
     fn stops_running_hooks_after_failure() {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![
-                shell_snippet("echo 'broken'; exit 1"),
-                shell_snippet("echo 'later'"),
-            ],
+            vec![shell_snippet("echo 'broken'; exit 1"), shell_snippet("echo 'later'")],
             Vec::new(),
             Vec::new(),
         ));
@@ -1072,12 +921,7 @@ mod tests {
 
         // then
         assert!(result.is_failed());
-        assert!(
-            result
-                .messages()
-                .iter()
-                .any(|message| message.contains("broken"))
-        );
+        assert!(result.messages().iter().any(|message| message.contains("broken")));
         assert!(!result.messages().iter().any(|message| message == "later"));
     }
 
@@ -1109,26 +953,17 @@ mod tests {
         assert!(result.is_cancelled());
         assert!(reporter.events.iter().any(|event| matches!(
             event,
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Started { event: HookEvent::PreToolUse, .. }
         )));
         assert!(reporter.events.iter().any(|event| matches!(
             event,
-            HookProgressEvent::Cancelled {
-                event: HookEvent::PreToolUse,
-                ..
-            }
+            HookProgressEvent::Cancelled { event: HookEvent::PreToolUse, .. }
         )));
     }
 
     #[cfg(windows)]
     fn shell_snippet(script: &str) -> String {
-        script
-            .replace("printf '", "echo ")
-            .replace('\'', "")
-            .replace(';', "&")
+        script.replace("printf '", "echo ").replace('\'', "").replace(';', "&")
     }
 
     #[cfg(not(windows))]

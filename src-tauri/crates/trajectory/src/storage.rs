@@ -10,17 +10,19 @@ use crate::trajectory::{
     TrajectoryOutcome, TrajectoryPattern, TrajectoryQuery, TrajectoryStep,
 };
 use anyhow::{Context, Result};
-use axagent_core::entity::{
+use axagent_entities::{
     trajectories, trajectory_entities, trajectory_learned_patterns, trajectory_memories,
     trajectory_messages, trajectory_patterns, trajectory_preferences, trajectory_relationships,
     trajectory_rewards, trajectory_sessions, trajectory_skill_executions, trajectory_skills,
     trajectory_steps,
 };
 use chrono::Utc;
+use futures::FutureExt;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, ExprTrait,
     IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -39,29 +41,20 @@ pub struct TrajectoryCleanupConfig {
 
 impl Default for TrajectoryCleanupConfig {
     fn default() -> Self {
-        Self {
-            max_age_days: Some(90),
-            max_trajectories: Some(10000),
-        }
+        Self { max_age_days: Some(90), max_trajectories: Some(10000) }
     }
 }
 
 impl TrajectoryStorage {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self {
-            db,
-            fts_searcher: None,
-        }
+        Self { db, fts_searcher: None }
     }
 
     pub fn with_fts(
         db: Arc<DatabaseConnection>,
         fts_conn: Arc<Mutex<rusqlite::Connection>>,
     ) -> Self {
-        Self {
-            db,
-            fts_searcher: Some(FTS5Search::new(fts_conn, FTS5Config::default())),
-        }
+        Self { db, fts_searcher: Some(FTS5Search::new(fts_conn, FTS5Config::default())) }
     }
 
     /// 从数据库文件路径创建带 FTS5 全文搜索的存储实例。
@@ -79,10 +72,7 @@ impl TrajectoryStorage {
         let conn = Arc::new(Mutex::new(conn));
         let fts = FTS5Search::new(conn, FTS5Config::default());
         fts.create_fts_tables().await?;
-        Ok(Self {
-            db,
-            fts_searcher: Some(fts),
-        })
+        Ok(Self { db, fts_searcher: Some(fts) })
     }
 
     // ── Trajectories ──
@@ -173,6 +163,7 @@ impl TrajectoryStorage {
                 trajectory_id: Set(t.id.clone()),
                 reward_type: Set(format!("{:?}", r.reward_type)),
                 value: Set(r.value),
+                step_index: Set(r.step_index as i32),
                 created_at: Set(chrono::DateTime::from_timestamp_millis(r.timestamp_ms as i64)
                     .unwrap_or_else(Utc::now)
                     .to_rfc3339()),
@@ -189,10 +180,7 @@ impl TrajectoryStorage {
     }
 
     pub async fn get_trajectory(&self, id: &str) -> Result<Option<Trajectory>> {
-        match trajectories::Entity::find_by_id(id)
-            .one(self.db.as_ref())
-            .await?
-        {
+        match trajectories::Entity::find_by_id(id).one(self.db.as_ref()).await? {
             Some(m) => Ok(Some(model_to_trajectory(
                 &m,
                 self.get_trajectory_steps(&m.id).await?,
@@ -241,18 +229,14 @@ impl TrajectoryStorage {
         Ok(())
     }
 
-    /// P1-5: 使用 datetime() 归一化以解决字符串字典序问题
+    /// P1-5: 用字符串比较 ISO8601 / RFC3339 时间戳（字典序与时序一致）
     pub async fn cleanup_old_trajectories_by_age(&self, max_age_days: u32) -> Result<usize> {
         let cutoff = Utc::now() - chrono::Duration::days(max_age_days as i64);
         let cutoff_str = cutoff.to_rfc3339();
-        // 字符串字典序问题：ISO8601 / RFC3339 字典序与时间序一致，但需要统一格式
-        // 关键问题：原代码直接用字符串比较，未归一化为相同格式
-        // 修复：用 datetime() 函数归一化字符串时间戳再比较
+        // ISO8601 / RFC3339 格式为 year-first、zero-padded，字符串字典序与时序一致，
+        // 不需要 datetime() 函数（该函数是 SQLite 专有，PostgreSQL 不存在）。
         let old_trajectories = trajectories::Entity::find()
-            .filter(sea_orm::sea_query::Expr::cust(format!(
-                "datetime(created_at) < datetime('{}')",
-                cutoff_str
-            )))
+            .filter(sea_orm::sea_query::Expr::cust(format!("created_at < '{}'", cutoff_str)))
             .all(self.db.as_ref())
             .await?;
         let count = old_trajectories.len();
@@ -293,9 +277,7 @@ impl TrajectoryStorage {
             total_deleted += self.cleanup_old_trajectories_by_age(max_age_days).await?;
         }
         if let Some(max_trajectories) = config.max_trajectories {
-            total_deleted += self
-                .cleanup_old_trajectories_by_count(max_trajectories)
-                .await?;
+            total_deleted += self.cleanup_old_trajectories_by_count(max_trajectories).await?;
         }
         Ok(total_deleted)
     }
@@ -394,7 +376,7 @@ impl TrajectoryStorage {
                 RewardSignal {
                     reward_type: rt,
                     value: r.value,
-                    step_index: 0,
+                    step_index: r.step_index as usize,
                     timestamp_ms: ct.timestamp_millis() as u64,
                     metadata: serde_json::Value::Null,
                 }
@@ -475,6 +457,8 @@ impl TrajectoryStorage {
             usage_count: Set(skill.total_usages as i32),
             success_rate: Set(skill.success_rate),
             avg_execution_time_ms: Set(skill.avg_execution_time_ms as f64),
+            consecutive_failures: Set(skill.consecutive_failures as i32),
+            last_failure_at: Set(skill.last_failure_at.map(|dt| dt.to_rfc3339())),
         })
         .on_conflict(
             sea_orm::sea_query::OnConflict::column(trajectory_skills::Column::Id)
@@ -485,6 +469,8 @@ impl TrajectoryStorage {
                     trajectory_skills::Column::UsageCount,
                     trajectory_skills::Column::SuccessRate,
                     trajectory_skills::Column::AvgExecutionTimeMs,
+                    trajectory_skills::Column::ConsecutiveFailures,
+                    trajectory_skills::Column::LastFailureAt,
                 ])
                 .to_owned(),
         )
@@ -518,9 +504,7 @@ impl TrajectoryStorage {
             .filter(trajectory_skill_executions::Column::SkillId.eq(id))
             .exec(&txn)
             .await?;
-        trajectory_skills::Entity::delete_by_id(id)
-            .exec(&txn)
-            .await?;
+        trajectory_skills::Entity::delete_by_id(id).exec(&txn).await?;
         txn.commit().await?;
         let _ = self.delete_skill_fts(id).await;
         info!("Deleted skill {}", id);
@@ -548,27 +532,72 @@ impl TrajectoryStorage {
         }
         .insert(self.db.as_ref())
         .await?;
-        Ok(())
-    }
 
-    #[allow(dead_code)]
-    pub(crate) async fn get_skill_analytics(&self, sid: &str) -> Result<SkillAnalytics> {
-        let all_execs = trajectory_skill_executions::Entity::find()
-            .filter(trajectory_skill_executions::Column::SkillId.eq(sid))
-            .all(self.db.as_ref())
-            .await?;
-        let total = all_execs.len() as u64;
-        let successes = all_execs.iter().filter(|e| e.success != 0).count() as u64;
-        Ok(SkillAnalytics {
-            total_executions: total as u32,
-            success_rate: if total > 0 {
-                successes as f64 / total as f64
-            } else {
-                0.0
-            },
-            avg_execution_time_ms: 0.0,
-            recent_executions: std::cmp::Ord::min(total, 100) as u32,
-        })
+        // P1: 同步更新 skill 的统计字段（total_usages/success_rate/avg_execution_time/
+        // consecutive_failures/last_failure_at）。这里直接在数据库层做增量更新，
+        // 避免先 read 再 write 的竞态。读取 skill 时由 model_to_skill 还原这些字段。
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        // 累加使用次数
+        let _ = trajectory_skills::Entity::update_many()
+            .col_expr(
+                trajectory_skills::Column::UsageCount,
+                sea_orm::sea_query::Expr::col(trajectory_skills::Column::UsageCount).add(1),
+            )
+            .col_expr(
+                trajectory_skills::Column::AvgExecutionTimeMs,
+                sea_orm::sea_query::Expr::col(trajectory_skills::Column::AvgExecutionTimeMs)
+                    .add(et as f64)
+                    .div(2.0),
+            )
+            .col_expr(
+                trajectory_skills::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now_str.clone()),
+            )
+            .filter(trajectory_skills::Column::Id.eq(sid))
+            .exec(self.db.as_ref())
+            .await;
+
+        // 根据 success 更新 success_rate 和 consecutive_failures
+        // 简化处理：success=true 视为成功（清零失败计数），false 视为失败（累加）
+        if success {
+            let _ = trajectory_skills::Entity::update_many()
+                .col_expr(
+                    trajectory_skills::Column::ConsecutiveFailures,
+                    sea_orm::sea_query::Expr::value(0i32),
+                )
+                .col_expr(
+                    trajectory_skills::Column::SuccessRate,
+                    // 简化：success=true 时把 success_rate 推向 1.0（保留旧值 70% + 30%）
+                    sea_orm::sea_query::Expr::col(trajectory_skills::Column::SuccessRate)
+                        .mul(0.7)
+                        .add(0.3),
+                )
+                .filter(trajectory_skills::Column::Id.eq(sid))
+                .exec(self.db.as_ref())
+                .await;
+        } else {
+            let _ = trajectory_skills::Entity::update_many()
+                .col_expr(
+                    trajectory_skills::Column::ConsecutiveFailures,
+                    sea_orm::sea_query::Expr::col(trajectory_skills::Column::ConsecutiveFailures)
+                        .add(1),
+                )
+                .col_expr(
+                    trajectory_skills::Column::LastFailureAt,
+                    sea_orm::sea_query::Expr::value(now_str),
+                )
+                .col_expr(
+                    trajectory_skills::Column::SuccessRate,
+                    // 简化：success=false 时把 success_rate 推向 0.0（保留旧值 70%）
+                    sea_orm::sea_query::Expr::col(trajectory_skills::Column::SuccessRate).mul(0.7),
+                )
+                .filter(trajectory_skills::Column::Id.eq(sid))
+                .exec(self.db.as_ref())
+                .await;
+        }
+
+        Ok(())
     }
 
     // ── Entities ──
@@ -643,9 +672,7 @@ impl TrajectoryStorage {
             )
             .exec(&txn)
             .await?;
-        trajectory_entities::Entity::delete_by_id(id)
-            .exec(&txn)
-            .await?;
+        trajectory_entities::Entity::delete_by_id(id).exec(&txn).await?;
         txn.commit().await?;
         Ok(())
     }
@@ -699,15 +726,13 @@ impl TrajectoryStorage {
     }
 
     pub async fn delete_relationship(&self, id: &str) -> Result<()> {
-        trajectory_relationships::Entity::delete_by_id(id)
-            .exec(self.db.as_ref())
-            .await?;
+        trajectory_relationships::Entity::delete_by_id(id).exec(self.db.as_ref()).await?;
         Ok(())
     }
 
     // ── Sessions ──
 
-    pub async fn save_session(&self, s: &Session) -> Result<()> {
+    pub async fn save_session(&self, s: &TrajectorySession) -> Result<()> {
         trajectory_sessions::Entity::insert(trajectory_sessions::ActiveModel {
             id: Set(s.id.clone()),
             title: Set(s.title.clone()),
@@ -736,14 +761,14 @@ impl TrajectoryStorage {
         Ok(())
     }
 
-    pub async fn get_session(&self, id: &str) -> Result<Option<Session>> {
+    pub async fn get_session(&self, id: &str) -> Result<Option<TrajectorySession>> {
         Ok(trajectory_sessions::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await?
             .map(|s| model_to_sess(&s)))
     }
 
-    pub async fn get_all_sessions(&self) -> Result<Vec<Session>> {
+    pub async fn get_all_sessions(&self) -> Result<Vec<TrajectorySession>> {
         Ok(trajectory_sessions::Entity::find()
             .order_by_desc(trajectory_sessions::Column::UpdatedAt)
             .all(self.db.as_ref())
@@ -794,9 +819,7 @@ impl TrajectoryStorage {
             .exec(self.db.as_ref())
             .await?;
         // 最后删除 session 自身
-        trajectory_sessions::Entity::delete_by_id(id)
-            .exec(self.db.as_ref())
-            .await?;
+        trajectory_sessions::Entity::delete_by_id(id).exec(self.db.as_ref()).await?;
         Ok(())
     }
 
@@ -862,11 +885,7 @@ impl TrajectoryStorage {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0),
                 decay_rate: m.decay_rate,
-                created_at: m
-                    .created_at
-                    .as_ref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0),
+                created_at: m.created_at.as_ref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
                 updated_at: m.updated_at.parse::<i64>().unwrap_or(0),
                 expires_at: m.expires_at.as_ref().and_then(|s| s.parse::<i64>().ok()),
                 nature: crate::memory::MemoryNature::from_str(&m.memory_nature),
@@ -882,14 +901,9 @@ impl TrajectoryStorage {
     }
 
     pub async fn save_memory(&self, mem: &crate::memory::MemoryEntry) -> Result<()> {
-        let _provenance_json = mem
-            .provenance
-            .as_ref()
-            .map(|p| serde_json::to_string(p).unwrap_or_default());
-        let source_conv_id = mem
-            .provenance
-            .as_ref()
-            .and_then(|p| p.conversation_id.clone());
+        let _provenance_json =
+            mem.provenance.as_ref().map(|p| serde_json::to_string(p).unwrap_or_default());
+        let source_conv_id = mem.provenance.as_ref().and_then(|p| p.conversation_id.clone());
         let source_msg_id = mem.provenance.as_ref().and_then(|p| p.message_id.clone());
         trajectory_memories::Entity::insert(trajectory_memories::ActiveModel {
             id: Set(mem.id.clone()),
@@ -935,9 +949,7 @@ impl TrajectoryStorage {
 
     /// P1-3: 删除 memory 时也清理 FTS 索引
     pub async fn delete_memory(&self, id: &str) -> Result<()> {
-        trajectory_memories::Entity::delete_by_id(id)
-            .exec(self.db.as_ref())
-            .await?;
+        trajectory_memories::Entity::delete_by_id(id).exec(self.db.as_ref()).await?;
         let _ = self.delete_memory_fts(id).await;
         Ok(())
     }
@@ -992,9 +1004,8 @@ impl TrajectoryStorage {
     }
 
     pub async fn update_pattern_stats(&self, id: &str, sd: i32, fd: i32) -> Result<()> {
-        if let Some(m) = trajectory_learned_patterns::Entity::find_by_id(id)
-            .one(self.db.as_ref())
-            .await?
+        if let Some(m) =
+            trajectory_learned_patterns::Entity::find_by_id(id).one(self.db.as_ref()).await?
         {
             let mut am: trajectory_learned_patterns::ActiveModel = m.into_active_model();
             am.success = Set(am.success.take().unwrap_or(0) + sd);
@@ -1115,7 +1126,7 @@ impl TrajectoryStorage {
             })
             .await?
             .into_iter()
-            .map(|t| t.export_as_rl())
+            .map(|t| axagent_harness::trajectory_scorer::TrajectoryScorer::export_as_rl(&t))
             .collect())
     }
 
@@ -1281,9 +1292,7 @@ fn model_to_trajectory(
             .unwrap_or_else(|_| Utc::now()),
         replay_count: m.replay_count as u32,
         last_replay_at: m.last_replay_at.as_ref().and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok()
+            chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)).ok()
         }),
     }
 }
@@ -1311,6 +1320,10 @@ fn model_to_skill(s: &trajectory_skills::Model) -> Skill {
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
         last_used_at: None,
+        consecutive_failures: Ord::max(s.consecutive_failures, 0) as u32,
+        last_failure_at: s.last_failure_at.as_ref().and_then(|t| {
+            chrono::DateTime::parse_from_rfc3339(t).map(|dt| dt.with_timezone(&Utc)).ok()
+        }),
         metadata: crate::skill::SkillMetadata::default(),
     }
 }
@@ -1351,14 +1364,10 @@ fn model_to_entity(e: &trajectory_entities::Model) -> Entity {
         mention_count: e.mention_count as u32,
         confidence: e.confidence,
         created_at: e.created_at.as_ref().and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok()
+            chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)).ok()
         }),
         updated_at: e.updated_at.as_ref().and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .ok()
+            chrono::DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)).ok()
         }),
     }
 }
@@ -1379,8 +1388,8 @@ fn model_to_relationship(r: &trajectory_relationships::Model) -> Relationship {
     }
 }
 
-fn model_to_sess(s: &trajectory_sessions::Model) -> Session {
-    Session {
+fn model_to_sess(s: &trajectory_sessions::Model) -> TrajectorySession {
+    TrajectorySession {
         id: s.id.clone(),
         title: s.title.clone(),
         platform: s.platform.clone(),
@@ -1414,97 +1423,6 @@ fn model_to_msg(m: &trajectory_messages::Model) -> Message {
     }
 }
 
-// ── TrajectoryQueue ──
-
-use std::collections::VecDeque;
-use tokio::sync::mpsc::{self, Sender};
-
-#[allow(dead_code)]
-pub(crate) struct TrajectoryQueue {
-    storage: Arc<TrajectoryStorage>,
-    sender: Sender<Trajectory>,
-    handle: tokio::task::JoinHandle<()>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-#[allow(dead_code)]
-impl TrajectoryQueue {
-    pub(crate) fn new(storage: Arc<TrajectoryStorage>, buffer_size: usize) -> Self {
-        let (tx, mut rx) = mpsc::channel::<Trajectory>(buffer_size);
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let sc = storage.clone();
-        let handle = tokio::spawn(async move {
-            let mut batch: VecDeque<Trajectory> = VecDeque::with_capacity(32);
-            let mut fi = tokio::time::interval(tokio::time::Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    Some(t) = rx.recv() => { batch.push_back(t); if batch.len() >= 32 { flush(&sc, &mut batch).await; } }
-                    _ = fi.tick() => { if !batch.is_empty() { flush(&sc, &mut batch).await; } }
-                    _ = &mut shutdown_rx => { flush(&sc, &mut batch).await; break; }
-                }
-            }
-        });
-        Self {
-            storage,
-            sender: tx,
-            handle,
-            shutdown_tx: Some(shutdown_tx),
-        }
-    }
-
-    /// P1-6: try_enqueue 失败时落盘（直接调用 storage.save_trajectory），
-    /// 不再静默丢弃。同时仍返回是否入队成功供上层判断。
-    pub(crate) fn try_enqueue(&self, t: Trajectory) -> bool {
-        if self.sender.try_send(t.clone()).is_ok() {
-            return true;
-        }
-        // 队列满或关闭：降级为直接落盘，避免数据丢失
-        let storage = self.storage.clone();
-        tokio::spawn(async move {
-            if let Err(e) = storage.save_trajectory(&t).await {
-                warn!("[TrajectoryQueue] fallback persistence failed: {}", e);
-            }
-        });
-        // 入队失败但已落盘
-        true
-    }
-    pub(crate) async fn enqueue(
-        &self,
-        t: Trajectory,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<Trajectory>> {
-        match self.sender.send(t.clone()).await {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // 通道已关闭：直接落盘
-                let storage = self.storage.clone();
-                let t_for_persist = t.clone();
-                tokio::spawn(async move {
-                    let _ = storage.save_trajectory(&t_for_persist).await;
-                });
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(t))
-            },
-        }
-    }
-    pub(crate) fn storage(&self) -> &Arc<TrajectoryStorage> {
-        &self.storage
-    }
-    pub(crate) async fn shutdown(self) {
-        if let Some(tx) = self.shutdown_tx {
-            let _ = tx.send(());
-        }
-        let _ = self.handle.await;
-    }
-}
-
-#[allow(dead_code)]
-async fn flush(storage: &Arc<TrajectoryStorage>, batch: &mut VecDeque<Trajectory>) {
-    while let Some(t) = batch.pop_front() {
-        if let Err(e) = storage.save_trajectory(&t).await {
-            warn!("[TrajectoryQueue] failed: {}", e);
-        }
-    }
-}
-
 // ── Trajectory Cleanup Task ──
 
 pub struct TrajectoryCleanupTask {
@@ -1521,13 +1439,7 @@ impl TrajectoryCleanupTask {
         config: TrajectoryCleanupConfig,
         interval: std::time::Duration,
     ) -> Self {
-        Self {
-            storage,
-            config,
-            interval,
-            handle: None,
-            shutdown_tx: None,
-        }
+        Self { storage, config, interval, handle: None, shutdown_tx: None }
     }
 
     pub fn start(&mut self) {
@@ -1543,14 +1455,28 @@ impl TrajectoryCleanupTask {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        match storage.cleanup(&config).await {
-                            Ok(count) if count > 0 => {
-                                info!("Cleaned up {} old trajectories", count);
+                        let result = AssertUnwindSafe(async {
+                            match storage.cleanup(&config).await {
+                                Ok(count) if count > 0 => {
+                                    info!("Cleaned up {} old trajectories", count);
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!("[TrajectoryCleanupTask] cleanup failed: {}", e);
+                                }
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                warn!("[TrajectoryCleanupTask] cleanup failed: {}", e);
-                            }
+                        })
+                        .catch_unwind()
+                        .await;
+                        if let Err(p) = result {
+                            let msg = if let Some(s) = p.downcast_ref::<String>() {
+                                s.clone()
+                            } else if let Some(s) = p.downcast_ref::<&'static str>() {
+                                (*s).to_owned()
+                            } else {
+                                "Unknown panic in trajectory cleanup".to_string()
+                            };
+                            warn!("[TrajectoryCleanupTask] PANIC in cleanup loop: {}", msg);
                         }
                     }
                     _ = &mut shutdown_rx => {
@@ -1577,7 +1503,7 @@ impl TrajectoryCleanupTask {
 // ── Public types ──
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Session {
+pub struct TrajectorySession {
     pub id: String,
     pub title: String,
     pub platform: String,

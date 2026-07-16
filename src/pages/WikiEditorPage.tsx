@@ -8,11 +8,13 @@ import { OperationTimeline } from "@/components/wiki/OperationTimeline";
 import { TagAggregationPanel } from "@/components/wiki/TagAggregationPanel";
 import { VersionHistoryPanel } from "@/components/wiki/VersionHistoryPanel";
 import { WikiSidebar } from "@/components/wiki/WikiSidebar";
+import { message } from "@/lib/toast";
+import { useLlmWikiStore } from "@/stores/feature/llmWikiStore";
 import { useWikiStore } from "@/stores/feature/wikiStore";
 import type { Note } from "@/types";
 import { DeleteOutlined, DownloadOutlined, EyeOutlined, HistoryOutlined, SaveOutlined } from "@ant-design/icons";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Button, message, Modal, Popconfirm, Select, Spin, theme } from "antd";
+import { Button, Modal, Popconfirm, Select, Spin, theme } from "antd";
 import DOMPurify from "dompurify";
 import {
   ArrowLeft,
@@ -49,7 +51,8 @@ function markdownToHtml(md: string): string {
 export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
   const { token } = theme.useToken();
   const { t } = useTranslation();
-  const { getNote, updateNote, deleteNote, notes, loadNotes, exportNotePdf } = useWikiStore();
+  const { getNote, updateNote, deleteNote, notes, loadNotes, exportNoteHtml } = useWikiStore();
+  const { operations, loadOperations } = useLlmWikiStore();
 
   const [note, setNote] = useState<Note | null>(null);
   const [content, setContent] = useState("");
@@ -81,7 +84,7 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
     setLoading(false);
   }, [noteId, getNote]);
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     if (!note || !hasChanges) {
       return;
     }
@@ -98,25 +101,23 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
       message.error(String(e));
     }
     setSaving(false);
-  };
+  }, [note, hasChanges, content, title, updateNote, t]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadNote();
+    setTimeout(() => loadNote(), 0);
   }, [loadNote]);
 
   useEffect(() => {
     if (note?.vaultId) {
-      loadNotes(note.vaultId);
+      setTimeout(() => loadNotes(note.vaultId), 0);
     }
   }, [note?.vaultId, loadNotes]);
 
   useEffect(() => {
     if (note) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setHasChanges(content !== note.content || title !== note.title);
+      setTimeout(() => setHasChanges(content !== note.content || title !== note.title), 0);
     }
-  }, [content, title, note]);
+  }, [content, title, note, setHasChanges]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -129,25 +130,37 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
     return () => window.removeEventListener("keydown", handler);
   });
 
+  const hasChangesRef = useRef(hasChanges);
+  const savingRef = useRef(saving);
+  const handleSaveRef = useRef(handleSave);
+
   useEffect(() => {
-    if (!hasChanges || saving) {
+    hasChangesRef.current = hasChanges;
+  }, [hasChanges]);
+
+  useEffect(() => {
+    savingRef.current = saving;
+  }, [saving]);
+
+  useEffect(() => {
+    handleSaveRef.current = handleSave;
+  }, [handleSave]);
+
+  useEffect(() => {
+    if (!hasChangesRef.current || savingRef.current) {
       return;
     }
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
     }
     autoSaveTimerRef.current = setTimeout(() => {
-      handleSave();
+      handleSaveRef.current();
     }, 3000);
     return () => {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
       }
     };
-    // 显式省略 hasChanges / saving / handleSave：
-    // hasChanges 和 saving 会在保存流程中变化，加入 deps 会重新触发 effect 并重置计时器，
-    // handleSave 也可能在父组件重渲染时变化，导致意外的自动保存。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, title]);
 
   useEffect(() => {
@@ -340,14 +353,19 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
                 icon={<CheckSquare size={14} />}
                 onClick={() => setLintOpen(true)}
               >
-                Lint
+                {t("wiki.lint")}
               </Button>
               <Button
                 size="small"
                 icon={<History size={14} />}
-                onClick={() => setTimelineOpen(true)}
+                onClick={async () => {
+                  if (note?.vaultId) {
+                    await loadOperations(note.vaultId);
+                  }
+                  setTimelineOpen(true);
+                }}
               >
-                Timeline
+                {t("wiki.timeline")}
               </Button>
               <Button
                 size="small"
@@ -359,7 +377,7 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
                       filters: [{ name: "HTML", extensions: ["html"] }],
                     });
                     if (filePath) {
-                      const result = await exportNotePdf(noteId, filePath);
+                      const result = await exportNoteHtml(noteId, filePath);
                       if (result) {
                         message.success(
                           t("wiki.exportedPdf", { path: result }),
@@ -452,20 +470,20 @@ export function WikiEditorPage({ noteId, onBack }: WikiEditorPageProps) {
         <BaseModal
           open={lintOpen}
           onCancel={() => setLintOpen(false)}
-          title="Lint Report"
+          title={t("wiki.lintReport")}
         >
           <LintReport wikiId={note.vaultId} />
         </BaseModal>
       )}
 
       <Modal
-        title="Operation Timeline"
+        title={t("wiki.operationTimeline")}
         open={timelineOpen}
         onCancel={() => setTimelineOpen(false)}
         footer={null}
         width={600}
       >
-        <OperationTimeline operations={[]} />
+        <OperationTimeline operations={operations} />
       </Modal>
     </div>
   );

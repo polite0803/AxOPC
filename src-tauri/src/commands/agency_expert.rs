@@ -3,9 +3,9 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::expert as expert_err;
-use axagent_core::entity::agency_experts;
-use axagent_core::repo::provider::{self as provider_repo, get_active_key};
-use axagent_core::repo::settings::get_settings;
+use axagent_dao::repo::provider::{self as provider_repo, get_active_key};
+use axagent_dao::repo::settings::get_settings;
+use axagent_entities::agency_experts;
 use axagent_harness::resolve_base_url_for_type;
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -25,7 +25,7 @@ pub struct ImportResult {
     pub count: u32,
     pub workflows_created: u32,
     pub tools_matched: u32,
-    pub errors: Vec<ErrorResponse>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -40,6 +40,7 @@ pub struct AgencyExpertRow {
     pub is_enabled: bool,
     pub recommended_workflows: Option<Vec<String>>,
     pub recommended_tools: Option<Vec<String>>,
+    pub active_domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -301,7 +302,7 @@ pub async fn import_agency_experts(
     let mut count: u32 = 0;
     let mut workflows_created: u32 = 0;
     let mut tools_matched: u32 = 0;
-    let mut errors: Vec<ErrorResponse> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
     let entries = fs::read_dir(path).map_err(|e| {
         ErrorResponse::new(expert_err::READ_DIR_FAILED).with_detail(format!("读取目录失败: {}", e))
@@ -317,11 +318,7 @@ pub async fn import_agency_experts(
             continue;
         }
 
-        let dir_name = entry_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let dir_name = entry_path.file_name().unwrap_or_default().to_string_lossy().to_string();
         if dir_name.starts_with('.')
             || dir_name == "scripts"
             || dir_name == "examples"
@@ -346,21 +343,16 @@ pub async fn import_agency_experts(
                 continue;
             }
 
-            let file_stem = md_path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
+            let file_stem = md_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
             let content = match fs::read_to_string(&md_path) {
                 Ok(c) => c,
                 Err(e) => {
-                    errors.push(
-                        ErrorResponse::new(expert_err::READ_FILE_FAILED).with_detail(format!(
-                            "读取文件失败 {}: {}",
-                            md_path.display(),
-                            e
-                        )),
-                    );
+                    errors.push(format!(
+                        "{}: 读取文件失败 {}: {}",
+                        expert_err::READ_FILE_FAILED,
+                        md_path.display(),
+                        e
+                    ));
                     continue;
                 },
             };
@@ -380,9 +372,7 @@ pub async fn import_agency_experts(
             }
 
             let id = format!("agency-{}-{}", dir_name, file_stem);
-            let final_category = map_color_to_category(&color)
-                .unwrap_or(category)
-                .to_string();
+            let final_category = map_color_to_category(&color).unwrap_or(category).to_string();
 
             // Parse workflows and tools
             let parsed_workflows = parse_workflow_from_prompt(&body, &id);
@@ -420,6 +410,7 @@ pub async fn import_agency_experts(
                 imported_at: Set(now),
                 recommended_workflows: Set(recommended_workflows_json),
                 recommended_tools: Set(recommended_tools_json),
+                active_domains: Set(None),
             };
 
             // 使用 UPSERT 支持重复导入：已存在的记录会被更新
@@ -444,21 +435,13 @@ pub async fn import_agency_experts(
             {
                 Ok(_) => count += 1,
                 Err(e) => {
-                    errors.push(
-                        ErrorResponse::new(expert_err::SAVE_FAILED)
-                            .with_detail(format!("保存失败 {}: {}", id, e)),
-                    );
+                    errors.push(format!("{}: 保存失败 {}: {}", expert_err::SAVE_FAILED, id, e));
                 },
             }
         }
     }
 
-    Ok(ImportResult {
-        count,
-        workflows_created,
-        tools_matched,
-        errors,
-    })
+    Ok(ImportResult { count, workflows_created, tools_matched, errors })
 }
 
 #[tauri::command]
@@ -485,12 +468,11 @@ pub async fn list_agency_experts(
             color: m.color,
             source_dir: m.source_dir,
             is_enabled: m.is_enabled != 0,
+            active_domains: m.active_domains.and_then(|s| serde_json::from_str(&s).ok()),
             recommended_workflows: m
                 .recommended_workflows
                 .and_then(|s| serde_json::from_str(&s).ok()),
-            recommended_tools: m
-                .recommended_tools
-                .and_then(|s| serde_json::from_str(&s).ok()),
+            recommended_tools: m.recommended_tools.and_then(|s| serde_json::from_str(&s).ok()),
         })
         .collect();
 
@@ -577,34 +559,29 @@ pub async fn extract_expert_structure(
     })?;
 
     // Load provider
-    let provider_config = provider_repo::get_provider(db, &provider_id)
-        .await
-        .map_err(|e| {
-            ErrorResponse::new(expert_err::QUERY_FAILED)
-                .with_detail(format!("加载供应商失败: {}", e))
-                .to_string()
-        })?;
+    let provider_config = provider_repo::get_provider(db, &provider_id).await.map_err(|e| {
+        ErrorResponse::new(expert_err::QUERY_FAILED)
+            .with_detail(format!("加载供应商失败: {}", e))
+            .to_string()
+    })?;
     let key_row = get_active_key(db, &provider_id).await.map_err(|_e| {
         ErrorResponse::new(expert_err::NO_ACTIVE_KEY)
             .with_detail(format!("无活跃密钥: {}", provider_id))
             .to_string()
     })?;
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| {
-                ErrorResponse::new(expert_err::KEY_DECRYPT_FAILED).with_detail(e.to_string())
-            })?;
+    let api_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        .map_err(|e| {
+        ErrorResponse::new(expert_err::KEY_DECRYPT_FAILED).with_detail(e.to_string())
+    })?;
 
-    let registry_key = provider_config.provider_type.registry_key();
+    let registry_key = axagent_harness::types::provider_model::provider_registry_key(
+        &provider_config.provider_type,
+    );
 
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(&registry_key)
-        .ok_or_else(|| {
-            ErrorResponse::new(expert_err::VENDOR_NOT_FOUND)
-                .with_detail(format!("未找到供应商适配器: {}", registry_key))
-        })?;
+    let adapter = state.harness.provider_registry().get(&registry_key).ok_or_else(|| {
+        ErrorResponse::new(expert_err::VENDOR_NOT_FOUND)
+            .with_detail(format!("未找到供应商适配器: {}", registry_key))
+    })?;
 
     let ctx = axagent_providers::ProviderRequestContext {
         api_key,
@@ -691,10 +668,11 @@ pub async fn extract_expert_structure(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     let response = adapter
-        .chat(&ctx, chat_request)
+        .chat(&ctx, chat_request.into())
         .await
         .map_err(|e| ErrorResponse::new(expert_err::LLM_CALL_FAILED).with_detail(e.to_string()))?;
 
@@ -709,11 +687,7 @@ pub async fn extract_expert_structure(
 
     let tools: Vec<String> = extracted["tools"]
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
     Ok(ExtractExpertStructureResult { workflows, tools })
@@ -722,12 +696,9 @@ pub async fn extract_expert_structure(
 #[tauri::command]
 pub async fn clear_agency_experts(state: State<'_, AppState>) -> Result<ImportResult, String> {
     let db = state.harness.db();
-    let result = agency_experts::Entity::delete_many()
-        .exec(db)
-        .await
-        .map_err(|e| {
-            ErrorResponse::new(expert_err::DELETE_FAILED).with_detail(format!("删除失败: {}", e))
-        })?;
+    let result = agency_experts::Entity::delete_many().exec(db).await.map_err(|e| {
+        ErrorResponse::new(expert_err::DELETE_FAILED).with_detail(format!("删除失败: {}", e))
+    })?;
 
     Ok(ImportResult {
         count: result.rows_affected as u32,
@@ -745,6 +716,7 @@ pub struct UpdateExpertRequest {
     pub category: Option<String>,
     pub system_prompt: Option<String>,
     pub is_enabled: Option<bool>,
+    pub active_domains: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -779,6 +751,10 @@ pub async fn update_agency_expert(
     if let Some(enabled) = request.is_enabled {
         am.is_enabled = Set(if enabled { 1 } else { 0 });
     }
+    if let Some(domains) = request.active_domains {
+        let json = serde_json::to_string(&domains).unwrap_or_default();
+        am.active_domains = Set(if domains.is_empty() { None } else { Some(json) });
+    }
 
     am.update(db).await.map_err(|e| {
         ErrorResponse::new(expert_err::UPDATE_FAILED).with_detail(format!("更新失败: {}", e))
@@ -797,12 +773,9 @@ pub async fn delete_agency_expert(
     request: DeleteExpertRequest,
 ) -> Result<(), String> {
     let db = state.harness.db();
-    agency_experts::Entity::delete_by_id(&request.id)
-        .exec(db)
-        .await
-        .map_err(|e| {
-            ErrorResponse::new(expert_err::DELETE_FAILED).with_detail(format!("删除失败: {}", e))
-        })?;
+    agency_experts::Entity::delete_by_id(&request.id).exec(db).await.map_err(|e| {
+        ErrorResponse::new(expert_err::DELETE_FAILED).with_detail(format!("删除失败: {}", e))
+    })?;
     Ok(())
 }
 
@@ -828,12 +801,11 @@ pub async fn export_agency_experts(state: State<'_, AppState>) -> Result<String,
             color: m.color,
             source_dir: m.source_dir,
             is_enabled: m.is_enabled != 0,
+            active_domains: m.active_domains.and_then(|s| serde_json::from_str(&s).ok()),
             recommended_workflows: m
                 .recommended_workflows
                 .and_then(|s| serde_json::from_str(&s).ok()),
-            recommended_tools: m
-                .recommended_tools
-                .and_then(|s| serde_json::from_str(&s).ok()),
+            recommended_tools: m.recommended_tools.and_then(|s| serde_json::from_str(&s).ok()),
         })
         .collect();
 

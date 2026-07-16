@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)]
 const VALID_NODE_TYPES: &[&str] = &[
     "trigger",
     "agent",
@@ -18,21 +17,11 @@ const VALID_NODE_TYPES: &[&str] = &[
     "end",
 ];
 
-#[allow(dead_code)]
-const VALID_EDGE_TYPES: &[&str] = &[
-    "direct",
-    "conditionTrue",
-    "conditionFalse",
-    "loopBack",
-    "parallelBranch",
-    "merge",
-    "error",
-];
+const VALID_EDGE_TYPES: &[&str] =
+    &["direct", "conditionTrue", "conditionFalse", "loopBack", "parallelBranch", "merge", "error"];
 
-#[allow(dead_code)]
 const VALID_LOOP_TYPES: &[&str] = &["forEach", "while", "doWhile", "until"];
 
-#[allow(dead_code)]
 const VALID_COMPARE_OPERATORS: &[&str] = &[
     "eq",
     "ne",
@@ -49,27 +38,16 @@ const VALID_COMPARE_OPERATORS: &[&str] = &[
     "isNotEmpty",
 ];
 
-#[allow(dead_code)]
 const VALID_LOGICAL_OPERATORS: &[&str] = &["and", "or"];
 
-#[allow(dead_code)]
 const VALID_TRIGGER_TYPES: &[&str] = &["manual", "schedule", "webhook", "event"];
 
-#[allow(dead_code)]
-const VALID_AGENT_ROLES: &[&str] = &[
-    "researcher",
-    "planner",
-    "developer",
-    "reviewer",
-    "synthesizer",
-    "executor",
-];
+const VALID_AGENT_ROLES: &[&str] =
+    &["researcher", "planner", "developer", "reviewer", "synthesizer", "executor"];
 
-#[allow(dead_code)]
 const VALID_OUTPUT_MODES: &[&str] = &["json", "text", "artifact"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct ValidationIssue {
     pub severity: IssueSeverity,
     pub node_id: Option<String>,
@@ -80,7 +58,6 @@ pub(crate) struct ValidationIssue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum IssueSeverity {
     Error,
     Warning,
@@ -88,17 +65,14 @@ pub(crate) enum IssueSeverity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct ValidationResult {
     pub is_valid: bool,
     pub issues: Vec<ValidationIssue>,
     pub corrected_workflow: Option<serde_json::Value>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct WorkflowValidator;
 
-#[allow(dead_code)]
 impl WorkflowValidator {
     pub fn validate(workflow_json: &serde_json::Value) -> ValidationResult {
         let mut issues = Vec::new();
@@ -135,14 +109,8 @@ impl WorkflowValidator {
     fn validate_node(node: &mut serde_json::Value) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
 
-        let node_id = node
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let node_type_opt = node
-            .get("type")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let node_id = node.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let node_type_opt = node.get("type").and_then(|v| v.as_str()).map(|s| s.to_string());
         let has_title = node.get("title").and_then(|v| v.as_str()).is_some();
 
         if let Some(node_type) = node_type_opt {
@@ -345,10 +313,7 @@ impl WorkflowValidator {
 
     fn validate_edge(edge: &mut serde_json::Value) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        let edge_id = edge
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let edge_id = edge.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
         let edge_type = edge.get("edge_type").and_then(|v| v.as_str());
 
         if let Some(edge_type) = edge_type

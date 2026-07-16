@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use crate::AppState;
-use axagent_core::prompts::PromptLang;
-use axagent_core::repo::index_jobs as jobs;
+use axagent_dao::repo::index_jobs as jobs;
 use axagent_harness::types::*;
-use axagent_harness::{ProviderRequestContext, url_utils::resolve_base_url_for_type};
+use axagent_harness::{
+    ProviderAdapter, ProviderRequestContext, url_utils::resolve_base_url_for_type,
+};
+use axagent_kit::prompts::PromptLang;
 use sea_orm::ActiveModelTrait;
 use tauri::{AppHandle, State};
 
@@ -20,13 +24,63 @@ fn provider_type_to_registry_key(pt: &ProviderType) -> &'static str {
     }
 }
 
+/// 解析默认 provider 的完整上下文
+struct ResolvedProvider {
+    model_id: String,
+    ctx: ProviderRequestContext,
+    adapter: Arc<dyn ProviderAdapter>,
+}
+
+async fn resolve_default_provider(state: &AppState) -> Result<ResolvedProvider, String> {
+    let settings =
+        axagent_dao::repo::settings::get_settings(state.harness.db()).await.unwrap_or_default();
+    let provider_id =
+        settings.default_provider_id.as_deref().ok_or("No default provider configured")?;
+    let model_id = settings.default_model_id.as_deref().ok_or("No default model configured")?;
+
+    let provider = axagent_dao::repo::provider::get_provider(state.harness.db(), provider_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let key_row = axagent_dao::repo::provider::get_active_key(state.harness.db(), provider_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let api_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        .map_err(|e| e.to_string())?;
+
+    let proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &settings,
+    );
+    let ctx = ProviderRequestContext {
+        api_key: api_key.clone(),
+        key_id: key_row.id.clone(),
+        provider_id: provider.id.clone(),
+        base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
+        api_path: provider.api_path.clone(),
+        proxy_config: proxy,
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
+        api_mode: None,
+        conversation: None,
+        previous_response_id: None,
+        store_response: None,
+    };
+
+    let registry_key = provider_type_to_registry_key(&provider.provider_type);
+    let adapter = state
+        .harness
+        .provider_registry()
+        .get(registry_key)
+        .ok_or_else(|| format!("Unsupported provider type: {}", registry_key))?;
+
+    Ok(ResolvedProvider { model_id: model_id.to_string(), ctx, adapter })
+}
+
 #[tauri::command]
 pub async fn list_memory_namespaces(
     state: State<'_, AppState>,
 ) -> Result<Vec<MemoryNamespace>, String> {
-    axagent_core::repo::memory::list_namespaces(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())
+    axagent_dao::repo::memory::list_namespaces(state.harness.db()).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -34,14 +88,20 @@ pub async fn create_memory_namespace(
     state: State<'_, AppState>,
     input: CreateMemoryNamespaceInput,
 ) -> Result<MemoryNamespace, String> {
-    axagent_core::repo::memory::create_namespace(state.harness.db(), input)
+    axagent_dao::repo::memory::create_namespace(state.harness.db(), input)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn delete_memory_namespace(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    axagent_core::repo::memory::delete_namespace(state.harness.db(), &id)
+    // Delete the entire vector collection for this namespace
+    let collection_name = format!("mem_{}", id);
+    if let Err(e) = state.vector_store.delete_collection(&collection_name).await {
+        tracing::warn!("Failed to delete vector collection {}: {}", collection_name, e);
+    }
+
+    axagent_dao::repo::memory::delete_namespace(state.harness.db(), &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -52,7 +112,7 @@ pub async fn update_memory_namespace(
     id: String,
     input: UpdateMemoryNamespaceInput,
 ) -> Result<MemoryNamespace, String> {
-    axagent_core::repo::memory::update_namespace(state.harness.db(), &id, input)
+    axagent_dao::repo::memory::update_namespace(state.harness.db(), &id, input)
         .await
         .map_err(|e| e.to_string())
 }
@@ -73,11 +133,11 @@ pub async fn list_memory_items(
         );
     }
     // Verify namespace exists before accessing its items
-    let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+    let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
     let _ = ns; // Namespace exists, proceed
-    axagent_core::repo::memory::list_items(state.harness.db(), &namespace_id)
+    axagent_dao::repo::memory::list_items(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -88,17 +148,17 @@ pub async fn add_memory_item(
     state: State<'_, AppState>,
     input: CreateMemoryItemInput,
 ) -> Result<MemoryItem, String> {
-    let item = axagent_core::repo::memory::add_item(state.harness.db(), input)
+    let item = axagent_dao::repo::memory::add_item(state.harness.db(), input)
         .await
         .map_err(|e| e.to_string())?;
 
     // Spawn async embedding task if namespace has an embedding provider
-    let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &item.namespace_id)
+    let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &item.namespace_id)
         .await
         .map_err(|e| e.to_string())?;
 
     if ns.embedding_provider.is_some() {
-        let _ = axagent_core::repo::memory::update_item_index_status(
+        let _ = axagent_dao::repo::memory::update_item_index_status(
             state.harness.db(),
             &item.id,
             "pending",
@@ -118,23 +178,17 @@ pub async fn add_memory_item(
         )
         .map_err(|e| e.to_string())?;
 
-        Ok(MemoryItem {
-            index_status: "pending".to_string(),
-            ..item
-        })
+        Ok(MemoryItem { index_status: "pending".to_string(), ..item })
     } else {
         // No embedding provider — mark as skipped
-        let _ = axagent_core::repo::memory::update_item_index_status(
+        let _ = axagent_dao::repo::memory::update_item_index_status(
             state.harness.db(),
             &item.id,
             "skipped",
             None,
         )
         .await;
-        Ok(MemoryItem {
-            index_status: "skipped".to_string(),
-            ..item
-        })
+        Ok(MemoryItem { index_status: "skipped".to_string(), ..item })
     }
 }
 
@@ -146,14 +200,17 @@ pub async fn delete_memory_item(
 ) -> Result<(), String> {
     // Delete vector embedding for this item
     let collection_id = format!("mem_{}", namespace_id);
-    let _ = state
-        .vector_store
-        .delete_document_embeddings(&collection_id, &id)
-        .await;
+    let _ = state.vector_store.delete_document_embeddings(&collection_id, &id).await;
 
-    axagent_core::repo::memory::delete_item(state.harness.db(), &id)
-        .await
-        .map_err(|e| e.to_string())
+    // Also delete from FTS5 full-text search index
+    let ms = state.memory_service.read().await;
+    let storage = ms.storage();
+    if let Err(e) = storage.delete_memory_fts(&id).await {
+        tracing::warn!("Failed to remove memory from FTS5 index: {}", e);
+    }
+    drop(ms);
+
+    axagent_dao::repo::memory::delete_item(state.harness.db(), &id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -165,18 +222,18 @@ pub async fn update_memory_item(
     input: UpdateMemoryItemInput,
 ) -> Result<MemoryItem, String> {
     let content_changed = input.content.is_some();
-    let item = axagent_core::repo::memory::update_item(state.harness.db(), &id, input)
+    let item = axagent_dao::repo::memory::update_item(state.harness.db(), &id, input)
         .await
         .map_err(|e| e.to_string())?;
 
     // Re-index if content changed and namespace has embedding provider
     if content_changed {
-        let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+        let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
             .await
             .map_err(|e| e.to_string())?;
 
         if ns.embedding_provider.is_some() {
-            let _ = axagent_core::repo::memory::update_item_index_status(
+            let _ = axagent_dao::repo::memory::update_item_index_status(
                 state.harness.db(),
                 &id,
                 "pending",
@@ -196,10 +253,7 @@ pub async fn update_memory_item(
             )
             .map_err(|e| e.to_string())?;
 
-            return Ok(MemoryItem {
-                index_status: "pending".to_string(),
-                ..item
-            });
+            return Ok(MemoryItem { index_status: "pending".to_string(), ..item });
         }
     }
 
@@ -212,7 +266,7 @@ pub async fn search_memory(
     namespace_id: String,
     query: String,
     top_k: Option<usize>,
-) -> Result<Vec<axagent_core::vector_store::VectorSearchResult>, String> {
+) -> Result<Vec<axagent_search::vector_store::VectorSearchResult>, String> {
     // Validate namespace_id format (prevent injection)
     if namespace_id.is_empty()
         || namespace_id.len() > 128
@@ -224,7 +278,7 @@ pub async fn search_memory(
         );
     }
     // Verify namespace exists before searching
-    let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+    let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
     let _ = ns; // Namespace exists, proceed
@@ -246,7 +300,7 @@ pub async fn rebuild_memory_index(
     state: State<'_, AppState>,
     namespace_id: String,
 ) -> Result<(), String> {
-    let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+    let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -257,12 +311,12 @@ pub async fn rebuild_memory_index(
     let collection_id = format!("mem_{}", namespace_id);
     let _ = state.vector_store.delete_collection(&collection_id).await;
 
-    let items = axagent_core::repo::memory::list_items(state.harness.db(), &namespace_id)
+    let items = axagent_dao::repo::memory::list_items(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
 
     for item in &items {
-        let _ = axagent_core::repo::memory::update_item_index_status(
+        let _ = axagent_dao::repo::memory::update_item_index_status(
             state.harness.db(),
             &item.id,
             "pending",
@@ -293,7 +347,7 @@ pub async fn auto_extract_incremental_memories(
     conversation_id: String,
     namespace_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    use axagent_core::entity::conversations;
+    use axagent_entities::conversations;
     use sea_orm::EntityTrait;
 
     let conv = conversations::Entity::find_by_id(&conversation_id)
@@ -323,7 +377,7 @@ pub async fn auto_extract_incremental_memories(
         if provided_id.is_empty() {
             None
         } else {
-            match axagent_core::repo::memory::get_namespace(state.harness.db(), provided_id).await {
+            match axagent_dao::repo::memory::get_namespace(state.harness.db(), provided_id).await {
                 Ok(_) => Some(provided_id.clone()),
                 Err(_) => {
                     return Ok(serde_json::json!({
@@ -341,7 +395,7 @@ pub async fn auto_extract_incremental_memories(
         Some(id) => id,
         None => {
             // 回退：找 name 含 "auto" 或 "default" 的 namespace
-            let default_ns = axagent_core::repo::memory::list_namespaces(state.harness.db())
+            let default_ns = axagent_dao::repo::memory::list_namespaces(state.harness.db())
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -361,7 +415,7 @@ pub async fn auto_extract_incremental_memories(
         },
     };
 
-    let messages = axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -379,64 +433,14 @@ pub async fn auto_extract_incremental_memories(
         recent.into_iter().rev().collect()
     };
 
-    let (provider, key_row, model_id, settings) = {
-        let settings = axagent_core::repo::settings::get_settings(state.harness.db())
-            .await
-            .unwrap_or_default();
-        let provider_id = settings
-            .default_provider_id
-            .as_deref()
-            .ok_or("No default provider configured")?;
-        let model_id = settings
-            .default_model_id
-            .as_deref()
-            .ok_or("No default model configured")?;
-
-        let provider = axagent_core::repo::provider::get_provider(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let key_row = axagent_core::repo::provider::get_active_key(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        (provider, key_row, model_id.to_string(), settings)
-    };
-
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| e.to_string())?;
-
-    let proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &settings);
-    let ctx = ProviderRequestContext {
-        api_key,
-        key_id: key_row.id.clone(),
-        provider_id: provider.id.clone(),
-        base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
-        api_path: provider.api_path.clone(),
-        proxy_config: proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        api_mode: None,
-        conversation: None,
-        previous_response_id: None,
-        store_response: None,
-    };
-
-    let registry_key = provider_type_to_registry_key(&provider.provider_type);
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(registry_key)
-        .ok_or_else(|| format!("Unsupported provider type: {}", registry_key))?;
+    let resolved = resolve_default_provider(&state).await?;
 
     let result = crate::memory_extract::extract_incremental_memories(
         &new_messages,
         &conversation_id,
-        adapter.as_ref(),
-        &ctx,
-        &model_id,
+        resolved.adapter.as_ref(),
+        &resolved.ctx,
+        &resolved.model_id,
         PromptLang::ZhCN,
     )
     .await?;
@@ -445,21 +449,16 @@ pub async fn auto_extract_incremental_memories(
         return Ok(serde_json::json!({"extracted": 0, "skipped": false}));
     }
 
-    let ns_config = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
-        .await
-        .ok();
-    let can_vector_dedup = ns_config
-        .as_ref()
-        .and_then(|ns| ns.embedding_provider.clone())
-        .is_some();
+    let ns_config =
+        axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id).await.ok();
+    let can_vector_dedup =
+        ns_config.as_ref().and_then(|ns| ns.embedding_provider.clone()).is_some();
 
-    let existing_items = axagent_core::repo::memory::list_items(state.harness.db(), &namespace_id)
+    let existing_items = axagent_dao::repo::memory::list_items(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
-    let existing_contents: std::collections::HashSet<String> = existing_items
-        .iter()
-        .map(|item| item.content.to_lowercase().trim().to_string())
-        .collect();
+    let existing_contents: std::collections::HashSet<String> =
+        existing_items.iter().map(|item| item.content.to_lowercase().trim().to_string()).collect();
 
     let mut saved_count = 0usize;
     for item in &result.items {
@@ -489,14 +488,13 @@ pub async fn auto_extract_incremental_memories(
             content: item.content.clone(),
             source: Some("auto_extract".to_string()),
         };
-        if let Ok(mem_item) = axagent_core::repo::memory::add_item(state.harness.db(), input).await
-        {
-            let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+        if let Ok(mem_item) = axagent_dao::repo::memory::add_item(state.harness.db(), input).await {
+            let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
                 .await
                 .ok();
             if let Some(ns) = ns {
                 if ns.embedding_provider.is_some() {
-                    let _ = axagent_core::repo::memory::update_item_index_status(
+                    let _ = axagent_dao::repo::memory::update_item_index_status(
                         state.harness.db(),
                         &mem_item.id,
                         "pending",
@@ -567,19 +565,15 @@ pub async fn clear_memory_index(
     namespace_id: String,
 ) -> Result<(), String> {
     let collection_id = format!("mem_{}", namespace_id);
-    state
-        .vector_store
-        .delete_collection(&collection_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    state.vector_store.delete_collection(&collection_id).await.map_err(|e| e.to_string())?;
 
     // Reset all items to "pending"
-    let items = axagent_core::repo::memory::list_items(state.harness.db(), &namespace_id)
+    let items = axagent_dao::repo::memory::list_items(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
 
     for item in items {
-        let _ = axagent_core::repo::memory::update_item_index_status(
+        let _ = axagent_dao::repo::memory::update_item_index_status(
             state.harness.db(),
             &item.id,
             "pending",
@@ -598,7 +592,7 @@ pub async fn reindex_memory_item(
     namespace_id: String,
     item_id: String,
 ) -> Result<(), String> {
-    let ns = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+    let ns = axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -606,7 +600,7 @@ pub async fn reindex_memory_item(
         return Err("No embedding provider configured".to_string());
     }
 
-    let _ = axagent_core::repo::memory::update_item_index_status(
+    let _ = axagent_dao::repo::memory::update_item_index_status(
         state.harness.db(),
         &item_id,
         "pending",
@@ -653,15 +647,15 @@ pub async fn sync_working_memory_to_namespace(
             content: content.clone(),
             source: Some("auto_extract".to_string()),
         };
-        match axagent_core::repo::memory::add_item(state.harness.db(), input).await {
+        match axagent_dao::repo::memory::add_item(state.harness.db(), input).await {
             Ok(mem_item) => {
                 let ns =
-                    axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+                    axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
                         .await
                         .ok();
                 if let Some(ns) = ns {
                     if ns.embedding_provider.is_some() {
-                        let _ = axagent_core::repo::memory::update_item_index_status(
+                        let _ = axagent_dao::repo::memory::update_item_index_status(
                             state.harness.db(),
                             &mem_item.id,
                             "pending",
@@ -680,7 +674,7 @@ pub async fn sync_working_memory_to_namespace(
                             None,
                         );
                     } else {
-                        let _ = axagent_core::repo::memory::update_item_index_status(
+                        let _ = axagent_dao::repo::memory::update_item_index_status(
                             state.harness.db(),
                             &mem_item.id,
                             "skipped",
@@ -707,7 +701,7 @@ pub async fn reorder_memory_namespaces(
     state: State<'_, AppState>,
     namespace_ids: Vec<String>,
 ) -> Result<(), String> {
-    axagent_core::repo::memory::reorder_namespaces(state.harness.db(), &namespace_ids)
+    axagent_dao::repo::memory::reorder_namespaces(state.harness.db(), &namespace_ids)
         .await
         .map_err(|e| e.to_string())
 }
@@ -788,7 +782,7 @@ pub async fn extract_conversation_entities(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<serde_json::Value, String> {
-    let messages = axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -796,61 +790,13 @@ pub async fn extract_conversation_entities(
         return Ok(serde_json::json!({"entities": [], "relations": []}));
     }
 
-    let (provider, key_row, model_id, settings) = {
-        let settings = axagent_core::repo::settings::get_settings(state.harness.db())
-            .await
-            .unwrap_or_default();
-        let provider_id = settings
-            .default_provider_id
-            .as_deref()
-            .ok_or("No default provider configured")?;
-        let model_id = settings
-            .default_model_id
-            .as_deref()
-            .ok_or("No default model configured")?;
-        let provider = axagent_core::repo::provider::get_provider(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let key_row = axagent_core::repo::provider::get_active_key(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        (provider, key_row, model_id.to_string(), settings)
-    };
-
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| e.to_string())?;
-
-    let proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &settings);
-    let ctx = ProviderRequestContext {
-        api_key,
-        key_id: key_row.id.clone(),
-        provider_id: provider.id.clone(),
-        base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
-        api_path: provider.api_path.clone(),
-        proxy_config: proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        api_mode: None,
-        conversation: None,
-        previous_response_id: None,
-        store_response: None,
-    };
-
-    let registry_key = provider_type_to_registry_key(&provider.provider_type);
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(registry_key)
-        .ok_or_else(|| format!("Unsupported provider type: {}", registry_key))?;
+    let resolved = resolve_default_provider(&state).await?;
 
     let result = crate::memory_extract::extract_entities_from_messages(
         &messages,
-        adapter.as_ref(),
-        &ctx,
-        &model_id,
+        resolved.adapter.as_ref(),
+        &resolved.ctx,
+        &resolved.model_id,
         PromptLang::ZhCN,
     )
     .await?;
@@ -881,10 +827,8 @@ pub async fn extract_conversation_entities(
         };
         drop(existing);
 
-        let existing_entities = storage
-            .search_entities(&ext_entity.name, 5)
-            .await
-            .unwrap_or_default();
+        let existing_entities =
+            storage.search_entities(&ext_entity.name, 5).await.unwrap_or_default();
         let already_exists = existing_entities.iter().any(|e| {
             e.name.to_lowercase() == ext_entity.name.to_lowercase()
                 && e.entity_type
@@ -906,11 +850,7 @@ pub async fn extract_conversation_entities(
             updated.last_seen_at = now;
             updated.confidence = updated.confidence.max(ext_entity.confidence);
             for alias in &ext_entity.aliases {
-                if !updated
-                    .aliases
-                    .iter()
-                    .any(|a| a.to_lowercase() == alias.to_lowercase())
-                {
+                if !updated.aliases.iter().any(|a| a.to_lowercase() == alias.to_lowercase()) {
                     updated.aliases.push(alias.clone());
                 }
             }
@@ -926,14 +866,10 @@ pub async fn extract_conversation_entities(
     };
 
     for ext_rel in &result.relations {
-        let source_entities = storage
-            .search_entities(&ext_rel.source_name, 3)
-            .await
-            .unwrap_or_default();
-        let target_entities = storage
-            .search_entities(&ext_rel.target_name, 3)
-            .await
-            .unwrap_or_default();
+        let source_entities =
+            storage.search_entities(&ext_rel.source_name, 3).await.unwrap_or_default();
+        let target_entities =
+            storage.search_entities(&ext_rel.target_name, 3).await.unwrap_or_default();
 
         let source_id = match source_entities.first() {
             Some(e) => e.id.clone(),
@@ -995,14 +931,8 @@ pub async fn disambiguate_memory_entities(
 pub async fn list_knowledge_graph(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let ms = state.memory_service.read().await;
     let storage = ms.storage();
-    let entities = storage
-        .get_all_entities()
-        .await
-        .map_err(|e| e.to_string())?;
-    let relationships = storage
-        .get_all_relationships()
-        .await
-        .map_err(|e| e.to_string())?;
+    let entities = storage.get_all_entities().await.map_err(|e| e.to_string())?;
+    let relationships = storage.get_all_relationships().await.map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "entities": entities,
         "relationships": relationships,
@@ -1017,9 +947,7 @@ pub async fn search_memories_by_time(
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let ms = state.memory_service.read().await;
-    let results = ms
-        .search_memories_by_time_range(start_ts, end_ts, limit.unwrap_or(50))
-        .await;
+    let results = ms.search_memories_by_time_range(start_ts, end_ts, limit.unwrap_or(50)).await;
     Ok(serde_json::to_value(results).unwrap_or_default())
 }
 
@@ -1039,9 +967,7 @@ pub async fn search_memories_explained(
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let ms = state.memory_service.read().await;
-    let results = ms
-        .search_memories_explained(&query, limit.unwrap_or(10))
-        .await;
+    let results = ms.search_memories_explained(&query, limit.unwrap_or(10)).await;
     Ok(serde_json::to_value(results).unwrap_or_default())
 }
 
@@ -1077,9 +1003,7 @@ pub async fn find_memory_clusters(
     similarity_threshold: Option<f64>,
 ) -> Result<serde_json::Value, String> {
     let ms = state.memory_service.read().await;
-    let clusters = ms
-        .find_similar_clusters(similarity_threshold.unwrap_or(0.5))
-        .await;
+    let clusters = ms.find_similar_clusters(similarity_threshold.unwrap_or(0.5)).await;
     Ok(serde_json::to_value(clusters).unwrap_or_default())
 }
 
@@ -1096,10 +1020,8 @@ pub async fn consolidate_memory_cluster(
     let ms = state.memory_service.read().await;
     let mem = ms.get_working_memory().await;
 
-    let contents: Vec<String> = memory_ids
-        .iter()
-        .filter_map(|id| mem.entries.get(id).map(|e| e.content.clone()))
-        .collect();
+    let contents: Vec<String> =
+        memory_ids.iter().filter_map(|id| mem.entries.get(id).map(|e| e.content.clone())).collect();
 
     if contents.len() < 2 {
         return Err("Could not find enough memories for consolidation".to_string());
@@ -1107,61 +1029,13 @@ pub async fn consolidate_memory_cluster(
 
     drop(ms);
 
-    let (provider, key_row, model_id, settings) = {
-        let settings = axagent_core::repo::settings::get_settings(state.harness.db())
-            .await
-            .unwrap_or_default();
-        let provider_id = settings
-            .default_provider_id
-            .as_deref()
-            .ok_or("No default provider configured")?;
-        let model_id = settings
-            .default_model_id
-            .as_deref()
-            .ok_or("No default model configured")?;
-        let provider = axagent_core::repo::provider::get_provider(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let key_row = axagent_core::repo::provider::get_active_key(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        (provider, key_row, model_id.to_string(), settings)
-    };
-
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| e.to_string())?;
-
-    let proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &settings);
-    let ctx = ProviderRequestContext {
-        api_key,
-        key_id: key_row.id.clone(),
-        provider_id: provider.id.clone(),
-        base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
-        api_path: provider.api_path.clone(),
-        proxy_config: proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        api_mode: None,
-        conversation: None,
-        previous_response_id: None,
-        store_response: None,
-    };
-
-    let registry_key = provider_type_to_registry_key(&provider.provider_type);
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(registry_key)
-        .ok_or_else(|| format!("Unsupported provider type: {}", registry_key))?;
+    let resolved = resolve_default_provider(&state).await?;
 
     let consolidated = crate::memory_extract::consolidate_memories(
         &contents,
-        adapter.as_ref(),
-        &ctx,
-        &model_id,
+        resolved.adapter.as_ref(),
+        &resolved.ctx,
+        &resolved.model_id,
         PromptLang::ZhCN,
     )
     .await?;
@@ -1235,11 +1109,8 @@ async fn check_semantic_duplicate(
     let query_embedding = embed_result.embeddings.into_iter().next()?;
 
     let collection_name = format!("mem_{}", namespace_id);
-    let search_results = state
-        .vector_store
-        .search(&collection_name, query_embedding, 3)
-        .await
-        .ok()?;
+    let search_results =
+        state.vector_store.search(&collection_name, query_embedding, 3).await.ok()?;
 
     for result in &search_results {
         if result.score <= SEMANTIC_DEDUP_DISTANCE_THRESHOLD {
@@ -1257,87 +1128,32 @@ pub async fn extract_conversation_memories(
     conversation_id: String,
     namespace_id: String,
 ) -> Result<Vec<MemoryItem>, String> {
-    let messages = axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let (provider, key_row, model_id, settings) = {
-        let settings = axagent_core::repo::settings::get_settings(state.harness.db())
-            .await
-            .unwrap_or_default();
-        let provider_id = settings
-            .default_provider_id
-            .as_deref()
-            .ok_or("No default provider configured")?;
-        let model_id = settings
-            .default_model_id
-            .as_deref()
-            .ok_or("No default model configured")?;
-
-        let provider = axagent_core::repo::provider::get_provider(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let key_row = axagent_core::repo::provider::get_active_key(state.harness.db(), provider_id)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        (provider, key_row, model_id.to_string(), settings)
-    };
-
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| e.to_string())?;
-
-    let proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &settings);
-    let ctx = ProviderRequestContext {
-        api_key,
-        key_id: key_row.id.clone(),
-        provider_id: provider.id.clone(),
-        base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
-        api_path: provider.api_path.clone(),
-        proxy_config: proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        api_mode: None,
-        conversation: None,
-        previous_response_id: None,
-        store_response: None,
-    };
-
-    let registry_key = provider_type_to_registry_key(&provider.provider_type);
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(registry_key)
-        .ok_or_else(|| format!("Unsupported provider type: {}", registry_key))?;
+    let resolved = resolve_default_provider(&state).await?;
 
     let result = crate::memory_extract::extract_memories_from_messages(
         &messages,
         &conversation_id,
-        adapter.as_ref(),
-        &ctx,
-        &model_id,
+        resolved.adapter.as_ref(),
+        &resolved.ctx,
+        &resolved.model_id,
         PromptLang::ZhCN,
     )
     .await?;
 
-    let existing_items = axagent_core::repo::memory::list_items(state.harness.db(), &namespace_id)
+    let existing_items = axagent_dao::repo::memory::list_items(state.harness.db(), &namespace_id)
         .await
         .map_err(|e| e.to_string())?;
-    let existing_contents: std::collections::HashSet<String> = existing_items
-        .iter()
-        .map(|item| item.content.to_lowercase().trim().to_string())
-        .collect();
+    let existing_contents: std::collections::HashSet<String> =
+        existing_items.iter().map(|item| item.content.to_lowercase().trim().to_string()).collect();
 
-    let ns_config = axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
-        .await
-        .ok();
-    let can_vector_dedup = ns_config
-        .as_ref()
-        .and_then(|ns| ns.embedding_provider.clone())
-        .is_some();
+    let ns_config =
+        axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id).await.ok();
+    let can_vector_dedup =
+        ns_config.as_ref().and_then(|ns| ns.embedding_provider.clone()).is_some();
 
     let mut saved = Vec::new();
     for item in &result.items {
@@ -1368,15 +1184,15 @@ pub async fn extract_conversation_memories(
             content: item.content.clone(),
             source: Some("auto_extract".to_string()),
         };
-        match axagent_core::repo::memory::add_item(state.harness.db(), input).await {
+        match axagent_dao::repo::memory::add_item(state.harness.db(), input).await {
             Ok(mem_item) => {
                 let ns =
-                    axagent_core::repo::memory::get_namespace(state.harness.db(), &namespace_id)
+                    axagent_dao::repo::memory::get_namespace(state.harness.db(), &namespace_id)
                         .await
                         .ok();
                 if let Some(ns) = ns {
                     if ns.embedding_provider.is_some() {
-                        let _ = axagent_core::repo::memory::update_item_index_status(
+                        let _ = axagent_dao::repo::memory::update_item_index_status(
                             state.harness.db(),
                             &mem_item.id,
                             "pending",
@@ -1395,10 +1211,7 @@ pub async fn extract_conversation_memories(
                             None,
                         );
 
-                        saved.push(MemoryItem {
-                            index_status: "pending".to_string(),
-                            ..mem_item
-                        });
+                        saved.push(MemoryItem { index_status: "pending".to_string(), ..mem_item });
 
                         {
                             let ms = state.memory_service.read().await;
@@ -1423,7 +1236,7 @@ pub async fn extract_conversation_memories(
                                     }),
                                     tags: item.tags.clone(),
                                     expires_at: None,
-                                    namespace_id: None,
+                                    namespace_id: Some(namespace_id.clone()),
                                 })
                                 .await;
                         }
@@ -1432,17 +1245,14 @@ pub async fn extract_conversation_memories(
                     }
                 }
 
-                let _ = axagent_core::repo::memory::update_item_index_status(
+                let _ = axagent_dao::repo::memory::update_item_index_status(
                     state.harness.db(),
                     &mem_item.id,
                     "skipped",
                     None,
                 )
                 .await;
-                saved.push(MemoryItem {
-                    index_status: "skipped".to_string(),
-                    ..mem_item
-                });
+                saved.push(MemoryItem { index_status: "skipped".to_string(), ..mem_item });
 
                 {
                     let ms = state.memory_service.read().await;
@@ -1467,7 +1277,7 @@ pub async fn extract_conversation_memories(
                             }),
                             tags: item.tags.clone(),
                             expires_at: None,
-                            namespace_id: None,
+                            namespace_id: Some(namespace_id.clone()),
                         })
                         .await;
                 }
@@ -1492,7 +1302,7 @@ async fn update_conversation_memory_status(
     conversation_id: &str,
     action: &str,
 ) -> Result<(), String> {
-    use axagent_core::entity::conversations;
+    use axagent_entities::conversations;
     use sea_orm::{EntityTrait, Set};
 
     let conv = conversations::Entity::find_by_id(conversation_id)
@@ -1522,4 +1332,58 @@ async fn update_conversation_memory_status(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 共享记忆命令（从 agent 模块迁移）
+// ---------------------------------------------------------------------------
+
+/// 列出命名空间中的所有共享记忆条目
+#[tauri::command]
+pub async fn shared_memory_list(
+    app_state: State<'_, AppState>,
+    namespace: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mem = app_state.shared_memory.read().await;
+    let entries = mem.list(&namespace);
+    Ok(entries.iter().filter_map(|e| serde_json::to_value(e).ok()).collect())
+}
+
+/// 获取指定共享记忆条目
+#[tauri::command]
+pub async fn shared_memory_get(
+    app_state: State<'_, AppState>,
+    key: String,
+    namespace: String,
+) -> Result<serde_json::Value, String> {
+    let mem = app_state.shared_memory.read().await;
+    let entry = mem.get(&key, &namespace).map_err(|e| e.to_string())?;
+    serde_json::to_value(entry).map_err(|e| e.to_string())
+}
+
+/// 获取共享记忆统计信息
+#[tauri::command]
+pub async fn shared_memory_stats(
+    app_state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let mem = app_state.shared_memory.read().await;
+    let stats = mem.stats();
+    serde_json::to_value(stats).map_err(|e| e.to_string())
+}
+
+/// 手动刷新记忆（前端触发）
+#[tauri::command]
+pub async fn memory_flush(
+    app_state: State<'_, AppState>,
+    content: String,
+    target: Option<String>,
+    category: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let valid_target = target.as_deref().unwrap_or("memory");
+    let _valid_category = category.as_deref().unwrap_or("insight");
+
+    // 使用 MemoryService 持久化记忆
+    let ms = app_state.memory_service.read().await;
+    let result = ms.add_memory(valid_target, &content).await;
+    serde_json::to_value(result).map_err(|e| e.to_string())
 }

@@ -38,14 +38,23 @@ export function shouldHideAssistantBubble(
     return false;
   }
 
-  // With blocks: hide if there are only tool_use blocks (no text blocks)
+  // With blocks: check for any tool-related blocks, including mixed old/new formats
   if (message.blocks && message.blocks.length > 0) {
     const hasText = message.blocks.some((b) => b.type === "text");
     if (hasText) {
       return false;
     }
-    const hasToolUse = message.blocks.some((b) => b.type === "tool_use");
-    return hasToolUse;
+    const hasToolUse = message.blocks.some(
+      (b) => b.type === "tool_use" || b.type === "tool_result",
+    );
+    if (hasToolUse) {
+      return false;
+    }
+    // Also check old-format tool_calls_json during transition period
+    if (message.tool_calls_json) {
+      return false;
+    }
+    return true;
   }
 
   return !message.content.trim() && Boolean(message.tool_calls_json);

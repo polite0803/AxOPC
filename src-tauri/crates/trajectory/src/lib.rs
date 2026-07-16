@@ -18,11 +18,9 @@
 #![allow(clippy::manual_strip)]
 
 mod adaptation;
-mod arch_search;
 mod auto_memory;
 mod auto_tool;
 mod batch;
-mod behavior_learner;
 mod behavior_tracker;
 mod coevolution;
 mod compactor;
@@ -34,8 +32,8 @@ mod dream_data_provider;
 mod fts5;
 mod insight;
 mod intrinsic_reward;
+mod learning_graph;
 mod memory;
-mod memory_provider;
 mod memory_providers;
 mod nudge;
 mod parallel_execution;
@@ -45,8 +43,8 @@ mod preference_learner;
 mod proactive_assistant;
 mod process_reward;
 mod reminder_manager;
+mod replay;
 mod rl;
-mod rl_trainer;
 mod sandbox_executor;
 mod skill;
 mod skill_decomposition;
@@ -55,19 +53,17 @@ mod skill_manager;
 mod skill_matcher;
 mod skill_proposal;
 mod skills_hub_adapter;
-mod skills_hub_client;
 mod storage;
 mod style_applier;
 mod style_extractor;
-mod style_migrator;
 mod style_vectorizer;
 mod sub_agent;
 mod suggestion_engine;
 mod task_prefetcher;
 mod text_grad;
-mod training_env;
 mod trajectory;
 mod trajectory_compressor;
+mod trajectory_impl;
 mod user_profile;
 
 // ── Explicit re-exports (only types used externally) ──────────────────
@@ -116,6 +112,10 @@ pub use fts5::{FTS5Config, FTS5Query, FTS5Result, FTS5Search};
 
 pub use insight::{InsightCategory, LearningInsight, LearningInsightSystem};
 
+pub use learning_graph::{
+    CategoryCount, GraphEdge, GraphNode, GraphStats, LearningGraph, NodeKind, build_learning_graph,
+};
+
 pub use intrinsic_reward::{IntrinsicMotivationConfig, IntrinsicMotivationEngine};
 
 pub use memory_providers::closed_loop::{
@@ -124,11 +124,6 @@ pub use memory_providers::closed_loop::{
 pub use memory_providers::entity::{Entity, EntityType, Relationship, RelationshipType};
 pub use memory_providers::service::{
     AddMemoryRequest, MemoryNature, MemoryProvenance, MemoryService, MemoryTier,
-};
-
-pub use memory_provider::{
-    MemoryEntry, MemoryProvider, MemoryProviderRegistry, MemoryQuery, MemoryQueryResult,
-    MemoryType as MemoryProviderType,
 };
 
 pub use nudge::{NudgeAction, NudgeCandidate, NudgeContext, NudgeEntity, NudgeService, Urgency};
@@ -144,6 +139,10 @@ pub use preference_learner::{LearningMetrics, PreferenceLearner};
 
 pub use process_reward::ProcessRewardModel;
 
+pub use reminder_manager::{
+    ReminderError, ReminderManager, ReminderManagerConfig, ReminderNotification, ReminderSchedule,
+};
+
 pub use proactive_assistant::{
     ContextPrediction, PredictedIntent, Priority, ProactiveAssistant, ProactiveConfig,
     ProactiveSuggestion, RecurrenceFrequency, Reminder, ReminderRecurrence, SuggestionAction,
@@ -151,8 +150,6 @@ pub use proactive_assistant::{
 };
 
 pub use rl::{RLConfig, RLEngine, RewardNormalizer, RewardWeights};
-
-pub use rl_trainer::{RLTrainer, TrainingEpisode, TrainingReport};
 
 pub use sandbox_executor::SkillSandboxExecutor;
 
@@ -170,15 +167,20 @@ pub use skill_proposal::SkillProposalService;
 
 pub use skills_hub_adapter::SkillsHubAdapter;
 
-pub use skills_hub_client::{SkillsHubClient, SkillsHubConfig, SkillsHubSearchResult};
-
 pub use storage::{
-    TrajectoryCleanupConfig, TrajectoryCleanupTask, TrajectoryStatistics, TrajectoryStorage,
+    TrajectoryCleanupConfig, TrajectoryCleanupTask, TrajectorySession, TrajectoryStatistics,
+    TrajectoryStorage,
 };
+
+// ── ReplayExecutor 实现 ──
+pub use replay::TrajectoryReplayer;
 
 pub use style_applier::StyleApplier;
 
-pub use style_extractor::StyleExtractor;
+pub use style_extractor::{
+    CommentStyle, DocumentFormat, DocumentStyleProfile, ExtractedCodePatterns,
+    FormattingPreferences, IndentStyle, NamingPattern, NamingPatternType, StyleExtractor,
+};
 
 pub use style_vectorizer::{CodeSample, MessageSample, StyleVectorizer};
 
@@ -191,9 +193,17 @@ pub use task_prefetcher::{PrefetchResult, PrefetchResults, PrefetchType, TaskPre
 pub use text_grad::{ComputationGraph, TextGradConfig, TextGradEngine};
 
 pub use trajectory::{
-    ExportFormat, MessageRole, RLTrainingEntry, ToolCall, ToolResult, Trajectory,
-    TrajectoryExportOptions, TrajectoryOutcome, TrajectoryPattern, TrajectoryQuality,
-    TrajectoryQuery, TrajectoryStep,
+    ExportFormat, MessageRole, RLTrainingEntry, ToolCall, Trajectory, TrajectoryExportOptions,
+    TrajectoryOutcome, TrajectoryPattern, TrajectoryQuality, TrajectoryQuery, TrajectoryStep,
+    TrajectoryToolResult,
 };
 
-pub use user_profile::{ExpertiseLevel, UserProfile};
+pub use user_profile::{
+    CommentStyle as ProfileCommentStyle, DetailLevel, ExpertiseLevel, ExplanationDepth,
+    IndentationStyle as ProfileIndentStyle, NamingConvention, ProfileUpdate, Tone, UpdateSource,
+    UserProfile,
+};
+
+// ── Extension methods migrated from harness ──────────────────────────
+
+pub use trajectory_impl::{ReplayContextExt, RewardCategoryExt, TrajectoryBuilderExt};

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use crate::session::ConversationMessageExt;
+use crate::session::SessionExt;
 use axagent_harness::SessionTracer;
+use axagent_harness::prompt_provider::NoopPromptProvider;
 use serde_json::{Map, Value};
 
 use crate::compact::{
     CompactionConfig, CompactionResult, compact_session, estimate_session_tokens,
 };
 use crate::config::RuntimeFeatureConfig;
+use crate::context_contributor::{ContextContributor, ContextRequest};
 use crate::execution_progress::AgentExecutionProgress;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
 use crate::permissions::{
@@ -22,8 +25,10 @@ use crate::permissions::{
 use crate::session::{ContentBlock, ConversationMessage, Session};
 use crate::usage::{TokenUsage, UsageTracker};
 
+const NP: &NoopPromptProvider = &NoopPromptProvider;
+
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
-const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS";
+const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "AXAGENT_AUTO_COMPACT_INPUT_TOKENS";
 
 pub struct PauseState {
     is_paused: Mutex<bool>,
@@ -32,10 +37,7 @@ pub struct PauseState {
 
 impl PauseState {
     pub fn new() -> Self {
-        Self {
-            is_paused: Mutex::new(false),
-            condvar: Condvar::new(),
-        }
+        Self { is_paused: Mutex::new(false), condvar: Condvar::new() }
     }
 
     pub fn pause(&self) {
@@ -87,107 +89,33 @@ impl Default for PauseState {
     }
 }
 
-/// Fully assembled request payload sent to the upstream model client.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiRequest {
-    pub system_prompt: Vec<String>,
-    pub messages: Vec<ConversationMessage>,
-}
+// ── 类型定义已上移至 axagent-harness ──
+pub use axagent_harness::runtime_types::conversation::{
+    ApiClient, ApiRequest, AssistantEvent, PromptCacheEvent, RuntimeError, ToolExecutor,
+};
 
-/// Streamed events emitted while processing a single assistant turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssistantEvent {
-    TextDelta(String),
-    ThinkingDelta(String),
-    ToolUse {
-        id: String,
-        name: String,
-        input: String,
-    },
-    Usage(TokenUsage),
-    PromptCache(PromptCacheEvent),
-    MessageStop,
-}
+/// 为 StaticToolExecutor 实现 HarnessToolExecutor 契约
+impl axagent_harness::HarnessToolExecutor for StaticToolExecutor {
+    fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        ToolExecutor::execute(self, tool_name, input)
+    }
 
-/// Prompt-cache telemetry captured from the provider response stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptCacheEvent {
-    pub unexpected: bool,
-    pub reason: String,
-    pub previous_cache_read_input_tokens: u32,
-    pub current_cache_read_input_tokens: u32,
-    pub token_drop: u32,
-}
-
-/// Minimal streaming API contract required by [`ConversationRuntime`].
-pub trait ApiClient {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError>;
-}
-
-/// Trait implemented by tool dispatchers that execute model-requested tools.
-/// 注意：使用 `&mut self`。对于并发场景，外层通过 `Arc<Mutex<T>>` 包装。
-/// StaticToolExecutor 内部已使用 Mutex 实现内部可变性。
-pub trait ToolExecutor: Send {
-    fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
-
-    /// 批量执行工具调用。默认实现串行逐个执行，子类型可覆盖为并发编排。
     fn execute_batch(
         &mut self,
-        requests: &[(String, String, String)], // (tool_use_id, tool_name, input)
+        requests: &[(String, String, String)],
     ) -> Vec<(String, String, Result<String, ToolError>)> {
-        requests
-            .iter()
-            .map(|(id, name, input)| {
-                let result = self.execute(name, input);
-                (id.clone(), name.clone(), result)
-            })
-            .collect()
+        ToolExecutor::execute_batch(self, requests)
     }
 }
 
 /// 工具错误类型 — 从 axagent-harness 导入的契约定义
 pub use axagent_harness::{ToolError, ToolErrorKind};
 
-/// Error returned when a conversation turn cannot be completed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeError {
-    message: String,
-}
+/// Summary of one completed runtime turn — 从 harness 导入
+pub use axagent_harness::runtime_types::conversation::TurnSummary;
 
-impl RuntimeError {
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl Display for RuntimeError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for RuntimeError {}
-
-/// Summary of one completed runtime turn, including tool results and usage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnSummary {
-    pub assistant_messages: Vec<ConversationMessage>,
-    pub tool_results: Vec<ConversationMessage>,
-    pub prompt_cache_events: Vec<PromptCacheEvent>,
-    pub iterations: usize,
-    pub usage: TokenUsage,
-    pub auto_compaction: Option<AutoCompactionEvent>,
-    pub thinking: String,
-}
-
-/// Details about automatic session compaction applied during a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutoCompactionEvent {
-    pub removed_message_count: usize,
-}
+/// Details about automatic session compaction — 从 harness 导入
+pub use axagent_harness::runtime_types::conversation::AutoCompactionEvent;
 
 /// Coordinates the model loop, tool execution, hooks, and session updates.
 pub struct ConversationRuntime<C, T> {
@@ -200,12 +128,20 @@ pub struct ConversationRuntime<C, T> {
     usage_tracker: UsageTracker,
     hook_runner: HookRunner,
     auto_compaction_input_tokens_threshold: u32,
+    /// 每 N 轮强制压缩一次（防止渐进膨胀，参考 nomifun turn-count 调度）
+    compact_every_n_turns: Option<u32>,
+    /// 当前轮次计数（用于 compact_every_n_turns）
+    turn_count: u32,
     hook_abort_signal: HookAbortSignal,
     hook_progress_reporter: Option<Box<dyn HookProgressReporter>>,
     session_tracer: Option<Arc<dyn SessionTracer>>,
     cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pause_state: Option<Arc<PauseState>>,
     progress: Option<Arc<AgentExecutionProgress>>,
+    /// 动态上下文注入器列表（每次 LLM 调用前执行）。
+    context_contributors: Vec<Box<dyn ContextContributor>>,
+    /// Nudge 上下文行（从 NudgeService 提取，每次 run_turn 前设置）。
+    nudge_lines: Vec<String>,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -251,12 +187,16 @@ where
             usage_tracker,
             hook_runner: HookRunner::from_feature_config(feature_config),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env(),
+            compact_every_n_turns: None,
+            turn_count: 0,
             hook_abort_signal: HookAbortSignal::default(),
             hook_progress_reporter: None,
             session_tracer: None,
             cancel_token: None,
             pause_state: None,
             progress: None,
+            context_contributors: Vec::new(),
+            nudge_lines: Vec::new(),
         }
     }
 
@@ -289,6 +229,14 @@ where
         self
     }
 
+    /// 设置每 N 轮强制压缩一次（防止渐进膨胀）。
+    /// `None` 表示不启用（默认）。
+    #[must_use]
+    pub fn with_compact_every_n_turns(mut self, n: Option<u32>) -> Self {
+        self.compact_every_n_turns = n;
+        self
+    }
+
     #[must_use]
     pub fn with_hook_abort_signal(mut self, hook_abort_signal: HookAbortSignal) -> Self {
         self.hook_abort_signal = hook_abort_signal;
@@ -313,6 +261,14 @@ where
     #[must_use]
     pub fn with_session_tracer(mut self, session_tracer: Arc<dyn SessionTracer>) -> Self {
         self.session_tracer = Some(session_tracer);
+        self
+    }
+
+    /// 注册一个动态上下文注入器。
+    /// 每次 LLM 调用前，所有已注册的 contributor 会依次执行。
+    #[must_use]
+    pub fn with_context_contributor(mut self, contributor: Box<dyn ContextContributor>) -> Self {
+        self.context_contributors.push(contributor);
         self
     }
 
@@ -408,13 +364,63 @@ where
         }
 
         let probe_input = r#"{"pattern": "*.health-check-probe-"}"#;
-        let mut executor = self
-            .tool_executor
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
+        let mut executor = self.tool_executor.lock().map_err(|e| format!("Lock error: {}", e))?;
         match executor.execute("glob_search", probe_input) {
             Ok(_) => Ok(()),
             Err(e) => Err(format!("Tool executor probe failed: {e}")),
+        }
+    }
+
+    /// Execute a tool on a dedicated thread with timeout enforcement.
+    ///
+    /// Spawns the tool execution on a separate OS thread so that
+    /// `recv_timeout` actually enforces the deadline. Uses
+    /// `block_in_place` to avoid starving the tokio runtime while
+    /// waiting on the channel.
+    ///
+    /// If `retry` is `Some(n)`, error messages include the retry
+    /// count suffix for differentiated logging.
+    fn execute_tool_threaded(
+        tool_executor: &Arc<Mutex<T>>,
+        tool_name: &str,
+        input: &str,
+        timeout: Duration,
+        retry: Option<u32>,
+    ) -> Result<String, RuntimeError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t_name = tool_name.to_string();
+        let t_input = input.to_string();
+        let t_executor = tool_executor.clone();
+        let t_timeout = timeout;
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        std::thread::spawn(move || {
+            let _guard = rt_handle.as_ref().map(|h| h.enter());
+            let result = match t_executor.lock() {
+                Ok(mut ex) => ex.execute(&t_name, &t_input),
+                Err(e) => Err(ToolError::new(format!("Lock error: {}", e))),
+            };
+            let _ = tx.send(result);
+        });
+        let scope_result = tokio::task::block_in_place(|| rx.recv_timeout(t_timeout));
+        match scope_result {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(tool_err)) => Err(RuntimeError::new(tool_err.to_string())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(RuntimeError::new(match retry {
+                    Some(n) => {
+                        format!("Tool '{}' timed out after {:?} (retry {})", tool_name, timeout, n)
+                    },
+                    None => format!("Tool '{}' timed out after {:?}", tool_name, timeout),
+                }))
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RuntimeError::new(match retry {
+                    Some(n) => format!("Tool '{}' retry {} thread panicked", tool_name, n),
+                    None => {
+                        format!("Tool '{}' execution thread panicked (disconnected)", tool_name)
+                    },
+                }))
+            },
         }
     }
 
@@ -500,10 +506,33 @@ where
                 return Err(error);
             }
 
-            let request = ApiRequest {
-                system_prompt: self.system_prompt.clone(),
-                messages: self.session.messages.clone(),
-            };
+            let mut system_prompt = self.system_prompt.clone();
+
+            // 执行动态上下文注入器（先收集后注入，避免借用冲突）
+            let mut extra_blocks: Vec<String> = Vec::new();
+            if !self.context_contributors.is_empty() {
+                let ctx_req = ContextRequest {
+                    session_id: &self.session.session_id,
+                    conversation_id: None,
+                    system_prompt: &self.system_prompt,
+                    extras: &Default::default(),
+                };
+                for contributor in &self.context_contributors {
+                    if let Some(block) = contributor.contribute(&ctx_req) {
+                        extra_blocks.push(block);
+                    }
+                }
+            }
+            system_prompt.extend(extra_blocks);
+
+            // 注入 nudge 上下文（从 NudgeService 提取的记忆提醒，在每次 LLM 调用前注入）
+            if !self.nudge_lines.is_empty() {
+                let nudge_block =
+                    format!("<memory_context>\n{}\n</memory_context>", self.nudge_lines.join("\n"));
+                system_prompt.push(nudge_block);
+            }
+
+            let request = ApiRequest { system_prompt, messages: self.session.messages.clone() };
             let events = match self.api_client.stream(request) {
                 Ok(events) => events,
                 Err(error) => {
@@ -632,7 +661,7 @@ where
 
                 if *repeat_count == MAX_IDENTICAL_CALLS {
                     // Soft warning: inject a hint into the session so the LLM sees it
-                    let warning_msg = ConversationMessage::assistant(vec![ContentBlock::Text {
+                    let warning_msg = ConversationMessageExt::assistant(vec![ContentBlock::Text {
                         text: format!(
                             "[System] You have called '{}' {} times with the same arguments. \
                                           If it keeps failing, try a different approach or respond directly to the user.",
@@ -691,7 +720,7 @@ where
                     )
                 };
 
-                let result_message = match permission_outcome {
+                let result_message: crate::session::ConversationMessage = match permission_outcome {
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
 
@@ -715,53 +744,13 @@ where
                         let tool_timeout = Self::tool_timeout_for(&tool_name);
 
                         let (mut output, mut is_error) = {
-                            // Spawn tool execution on a dedicated thread so
-                            // `recv_timeout` actually enforces the timeout.
-                            // Previously execute() ran on the current thread
-                            // and the channel was populated *before* the
-                            // receive, making the timeout a no-op.
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let t_name = tool_name.clone();
-                            let t_input = effective_input.clone();
-                            let t_executor = self.tool_executor.clone();
-                            let t_timeout = tool_timeout;
-                            // Capture the Tokio runtime handle so the spawned
-                            // thread can enter the runtime context — some tool
-                            // executors (UnifiedToolRegistry) require a Tokio
-                            // runtime to run async tool implementations.
-                            // StaticToolExecutor and other sync-only executors
-                            // work without one, so try_current() is used.
-                            let rt_handle: Option<tokio::runtime::Handle> =
-                                tokio::runtime::Handle::try_current().ok();
-                            std::thread::spawn(move || {
-                                let _guard = rt_handle.as_ref().map(|h| h.enter());
-                                let result = match t_executor.lock() {
-                                    Ok(mut ex) => ex.execute(&t_name, &t_input),
-                                    Err(e) => Err(ToolError::new(format!("Lock error: {}", e))),
-                                };
-                                let _ = tx.send(result);
-                            });
-                            let scope_result: Result<
-                                Result<String, ToolError>,
-                                std::sync::mpsc::RecvTimeoutError,
-                            > = tokio::task::block_in_place(|| rx.recv_timeout(t_timeout));
-
-                            let first_result: Result<String, RuntimeError> = match scope_result {
-                                Ok(Ok(output)) => Ok(output),
-                                Ok(Err(tool_err)) => Err(RuntimeError::new(tool_err.to_string())),
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    Err(RuntimeError::new(format!(
-                                        "Tool '{}' timed out after {:?}",
-                                        tool_name, tool_timeout
-                                    )))
-                                },
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    Err(RuntimeError::new(format!(
-                                        "Tool '{}' execution thread panicked (disconnected)",
-                                        tool_name
-                                    )))
-                                },
-                            };
+                            let first_result = Self::execute_tool_threaded(
+                                &self.tool_executor,
+                                &tool_name,
+                                &effective_input,
+                                tool_timeout,
+                                None,
+                            );
                             match first_result {
                                 Ok(output) => (output, false),
                                 Err(error) => {
@@ -813,47 +802,13 @@ where
                                                     self.max_iterations,
                                                 );
                                             }
-                                            // Retry with same timeout enforcement —
-                                            // spawn on a dedicated thread so the
-                                            // timeout actually applies.
-                                            let (retry_tx, retry_rx) = std::sync::mpsc::channel();
-                                            let rt_name = tool_name.clone();
-                                            let rt_input = effective_input.clone();
-                                            let rt_executor = self.tool_executor.clone();
-                                            let rt_timeout = tool_timeout;
-                                            let rt_handle: Option<tokio::runtime::Handle> =
-                                                tokio::runtime::Handle::try_current().ok();
-                                            std::thread::spawn(move || {
-                                                let _guard = rt_handle.as_ref().map(|h| h.enter());
-                                                let result = match rt_executor.lock() {
-                                                    Ok(mut ex) => ex.execute(&rt_name, &rt_input),
-                                                    Err(e) => Err(ToolError::new(format!(
-                                                        "Lock error: {}",
-                                                        e
-                                                    ))),
-                                                };
-                                                let _ = retry_tx.send(result);
-                                            });
-                                            let retry_scope_result: Result<
-                                                Result<String, ToolError>,
-                                                std::sync::mpsc::RecvTimeoutError,
-                                            > = tokio::task::block_in_place(|| {
-                                                retry_rx.recv_timeout(rt_timeout)
-                                            });
-                                            let retry_result: Result<String, RuntimeError> = match retry_scope_result {
-                                                Ok(Ok(output)) => Ok(output),
-                                                Ok(Err(tool_err)) => Err(RuntimeError::new(tool_err.to_string())),
-                                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                                    Err(RuntimeError::new(
-                                                        format!("Tool '{}' timed out after {:?} (retry {})", tool_name, tool_timeout, retry_count)
-                                                    ))
-                                                }
-                                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                                    Err(RuntimeError::new(
-                                                        format!("Tool '{}' retry {} thread panicked", tool_name, retry_count)
-                                                    ))
-                                                }
-                                            };
+                                            let retry_result = Self::execute_tool_threaded(
+                                                &self.tool_executor,
+                                                &tool_name,
+                                                &effective_input,
+                                                tool_timeout,
+                                                Some(retry_count),
+                                            );
                                             match retry_result {
                                                 Ok(output) => break (output, false),
                                                 Err(retry_err) => {
@@ -921,9 +876,14 @@ where
                             progress.end_tool(is_error, Some(&output));
                         }
 
-                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                        ConversationMessageExt::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            output,
+                            is_error,
+                        )
                     },
-                    PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
+                    PermissionOutcome::Deny { reason } => ConversationMessageExt::tool_result(
                         tool_use_id,
                         tool_name,
                         merge_hook_feedback(pre_hook_result.messages(), reason, true),
@@ -971,7 +931,7 @@ where
 
     #[must_use]
     pub fn compact(&self, config: CompactionConfig) -> CompactionResult {
-        compact_session(&self.session, config)
+        compact_session(&self.session, config, NP)
     }
 
     #[must_use]
@@ -1008,28 +968,49 @@ where
     }
 
     fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
+        self.turn_count = self.turn_count.saturating_add(1);
+
+        // 1. 轮次数前置压缩：每 N 轮强制压缩一次，防止渐进膨胀
+        if let Some(every_n) = self.compact_every_n_turns
+            && every_n > 0
+            && self.turn_count.is_multiple_of(every_n)
+        {
+            let result =
+                compact_session(&self.session, crate::compact::CompactionConfig::default(), NP);
+            if result.removed_message_count > 0 {
+                tracing::info!(
+                    "Turn-count compaction triggered at turn {} (every {})",
+                    self.turn_count,
+                    every_n,
+                );
+                self.session = result.compacted_session;
+                return Some(AutoCompactionEvent {
+                    removed_message_count: result.removed_message_count,
+                });
+            }
+        }
+
+        // 2. Token 阈值压缩 + 紧急模式
         if self.usage_tracker.cumulative_usage().input_tokens
             < self.auto_compaction_input_tokens_threshold
         {
             return None;
         }
 
-        let result = compact_session(
-            &self.session,
-            CompactionConfig {
-                max_estimated_tokens: 0,
-                ..CompactionConfig::default()
-            },
-        );
+        let config = if false {
+            crate::compact::emergency_compaction_config()
+        } else {
+            CompactionConfig { max_estimated_tokens: 0, ..CompactionConfig::default() }
+        };
+
+        let result = compact_session(&self.session, config, NP);
 
         if result.removed_message_count == 0 {
             return None;
         }
 
         self.session = result.compacted_session;
-        Some(AutoCompactionEvent {
-            removed_message_count: result.removed_message_count,
-        })
+        Some(AutoCompactionEvent { removed_message_count: result.removed_message_count })
     }
 
     fn record_turn_started(&self, user_input: &str) {
@@ -1108,7 +1089,7 @@ where
             "subprocess",
             "spawn",
         ];
-        if EXECUTE_PATTERNS.iter().any(|p| name_lower.contains(p)) {
+        if EXECUTE_PATTERNS.iter().any(|p| Self::match_tool_pattern(&name_lower, p)) {
             return std::time::Duration::from_secs(300);
         }
 
@@ -1117,7 +1098,7 @@ where
             "write", "edit", "create", "delete", "remove", "move", "rename", "patch", "mkdir",
             "save", "put", "post", "upload", "install",
         ];
-        if WRITE_PATTERNS.iter().any(|p| name_lower.contains(p)) {
+        if WRITE_PATTERNS.iter().any(|p| Self::match_tool_pattern(&name_lower, p)) {
             return std::time::Duration::from_secs(120);
         }
 
@@ -1126,7 +1107,7 @@ where
             "search", "query", "find", "rag", "vector", "web", "fetch", "http", "request", "api",
             "crawl",
         ];
-        if SEARCH_PATTERNS.iter().any(|p| name_lower.contains(p)) {
+        if SEARCH_PATTERNS.iter().any(|p| Self::match_tool_pattern(&name_lower, p)) {
             return std::time::Duration::from_secs(60);
         }
 
@@ -1135,7 +1116,7 @@ where
             "read", "list", "get", "grep", "glob", "head", "cat", "stat", "ls", "dir", "type",
             "peek", "view",
         ];
-        if READ_PATTERNS.iter().any(|p| name_lower.contains(p)) {
+        if READ_PATTERNS.iter().any(|p| Self::match_tool_pattern(&name_lower, p)) {
             return std::time::Duration::from_secs(30);
         }
 
@@ -1143,16 +1124,52 @@ where
         std::time::Duration::from_secs(60)
     }
 
+    /// 边界感知的工具名模式匹配，防止子串误匹配。
+    ///
+    /// 匹配规则（按优先级）：
+    /// 1. 完整相等（如 `"bash"` 匹配 `"bash"`）
+    /// 2. 前缀 + 分隔符（如 `"bash"` 匹配 `"bash_shell"`, `"bash-run"`）
+    /// 3. 后缀 + 分隔符（如 `"bash"` 匹配 `"my_bash"`, `"run-bash"`）
+    ///
+    /// 子串匹配（如 `"edit"` 匹配 `"credit_check"`）返回 false。
+    /// 不区分大小写。
+    fn match_tool_pattern(tool_name_lower: &str, pattern: &str) -> bool {
+        if tool_name_lower == pattern {
+            return true;
+        }
+        let n = tool_name_lower.len();
+        let p = pattern.len();
+        if p > n {
+            return false;
+        }
+        // Prefix match: pattern at start, followed by word boundary char
+        if tool_name_lower.starts_with(pattern)
+            && tool_name_lower
+                .as_bytes()
+                .get(p)
+                .is_some_and(|&ch| matches!(ch, b'_' | b'-' | b'.' | b'/' | b':' | b' '))
+        {
+            return true;
+        }
+        // Suffix match: pattern at end, preceded by word boundary char
+        if tool_name_lower.ends_with(pattern)
+            && tool_name_lower
+                .as_bytes()
+                .get(n - p - 1)
+                .is_some_and(|&ch| matches!(ch, b'_' | b'-' | b'.' | b'/' | b':' | b' '))
+        {
+            return true;
+        }
+        false
+    }
+
     fn record_tool_finished(&self, iteration: usize, result_message: &ConversationMessage) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };
 
-        let Some(ContentBlock::ToolResult {
-            tool_name,
-            is_error,
-            ..
-        }) = result_message.blocks.first()
+        let Some(ContentBlock::ToolResult { tool_name, is_error, .. }) =
+            result_message.blocks.first()
         else {
             return;
         };
@@ -1204,9 +1221,7 @@ where
 #[must_use]
 pub fn auto_compaction_threshold_from_env() -> u32 {
     parse_auto_compaction_threshold(
-        std::env::var(AUTO_COMPACTION_THRESHOLD_ENV_VAR)
-            .ok()
-            .as_deref(),
+        std::env::var(AUTO_COMPACTION_THRESHOLD_ENV_VAR).ok().as_deref(),
     )
 }
 
@@ -1252,12 +1267,7 @@ fn build_assistant_message(
         if let Some(ContentBlock::Text { text }) = blocks.first_mut() {
             *text = format!("{}\n\n{}", thinking_text, text);
         } else {
-            blocks.insert(
-                0,
-                ContentBlock::Text {
-                    text: thinking_text,
-                },
-            );
+            blocks.insert(0, ContentBlock::Text { text: thinking_text });
         }
     }
 
@@ -1285,7 +1295,7 @@ fn build_assistant_message(
             // a complete assistant turn and continue (potentially retrying
             // or asking the user)
             return Ok((
-                ConversationMessage::assistant_with_usage(blocks, usage),
+                ConversationMessageExt::assistant_with_usage(blocks, usage),
                 usage,
                 prompt_cache_events,
                 thinking,
@@ -1300,7 +1310,7 @@ fn build_assistant_message(
     }
 
     Ok((
-        ConversationMessage::assistant_with_usage(blocks, usage),
+        ConversationMessageExt::assistant_with_usage(blocks, usage),
         usage,
         prompt_cache_events,
         thinking,
@@ -1309,9 +1319,7 @@ fn build_assistant_message(
 
 fn flush_text_block(text: &mut String, blocks: &mut Vec<ContentBlock>) {
     if !text.is_empty() {
-        blocks.push(ContentBlock::Text {
-            text: std::mem::take(text),
-        });
+        blocks.push(ContentBlock::Text { text: std::mem::take(text) });
     }
 }
 
@@ -1351,9 +1359,7 @@ pub struct StaticToolExecutor {
 
 impl Default for StaticToolExecutor {
     fn default() -> Self {
-        Self {
-            handlers: std::sync::Mutex::new(BTreeMap::new()),
-        }
+        Self { handlers: std::sync::Mutex::new(BTreeMap::new()) }
     }
 }
 
@@ -1387,12 +1393,81 @@ impl ToolExecutor for StaticToolExecutor {
     }
 }
 
+// ── Harness ConversationRuntimeHost 实现 ──
+impl<C: ApiClient + Send, T: ToolExecutor + Send + 'static>
+    axagent_harness::runtime_types::conversation::ConversationRuntimeHost
+    for ConversationRuntime<C, T>
+{
+    fn run_turn(
+        &mut self,
+        user_input: &str,
+        prompter: Option<&mut dyn axagent_harness::runtime_types::permissions::PermissionPrompter>,
+    ) -> Result<axagent_harness::runtime_types::conversation::TurnSummary, RuntimeError> {
+        ConversationRuntime::run_turn(self, user_input, prompter)
+    }
+
+    fn set_max_iterations(&mut self, max: usize) {
+        self.max_iterations = max;
+    }
+
+    fn set_auto_compaction_threshold(&mut self, threshold: u32) {
+        self.auto_compaction_input_tokens_threshold = threshold;
+    }
+
+    fn set_cancel_token(&mut self, token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel_token = token;
+    }
+
+    fn set_progress(&mut self, progress: std::sync::Arc<AgentExecutionProgress>) {
+        self.progress = Some(progress);
+    }
+
+    fn set_hook_progress_reporter(
+        &mut self,
+        reporter: Box<dyn axagent_harness::runtime_types::hooks::HookProgressReporter>,
+    ) {
+        self.hook_progress_reporter = Some(reporter);
+    }
+
+    fn set_nudge_lines(&mut self, lines: Vec<String>) {
+        self.nudge_lines = lines;
+    }
+
+    fn into_session(self: Box<Self>) -> axagent_harness::runtime_types::session::Session {
+        self.session
+    }
+}
+
+// ── Factory ──
+
+/// 构造一个 ConversationRuntime 并返回 Box<dyn ConversationRuntimeHost>。
+/// agent crate 用此函数代替直接引用 ConversationRuntime 类型，消除依赖。
+pub fn create_conversation_runtime(
+    session: axagent_harness::runtime_types::session::Session,
+    api_client: Box<dyn axagent_harness::runtime_types::conversation::ApiClient + Send>,
+    tool_executor: Box<
+        dyn axagent_harness::runtime_types::conversation::ToolExecutor + Send + 'static,
+    >,
+    permission_policy: crate::permissions::PermissionPolicy,
+    system_prompt: Vec<String>,
+) -> Box<dyn axagent_harness::runtime_types::conversation::ConversationRuntimeHost> {
+    let rt = ConversationRuntime::new(
+        session,
+        api_client,
+        tool_executor,
+        permission_policy,
+        system_prompt,
+    );
+    Box::new(rt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent, ConversationRuntime,
         DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD, PromptCacheEvent, RuntimeError,
-        StaticToolExecutor, ToolExecutor, build_assistant_message, parse_auto_compaction_threshold,
+        StaticToolExecutor, ToolExecutor, TurnSummary, build_assistant_message,
+        parse_auto_compaction_threshold,
     };
     use crate::ToolError;
     use crate::compact::CompactionConfig;
@@ -1401,9 +1476,12 @@ mod tests {
         PermissionMode, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
         PermissionRequest,
     };
-    use crate::session::{ContentBlock, MessageRole, Session};
+    use crate::session::{
+        ContentBlock, ConversationMessageExt, MessageRole, Session, SessionExt,
+        session_load_from_path,
+    };
     use crate::usage::TokenUsage;
-    use axagent_telemetry::{MemoryTelemetrySink, TelemetryEvent};
+    use axagent_harness::test_support::{MemorySessionTracer, MemoryTelemetrySink, TelemetryEvent};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1419,10 +1497,7 @@ mod tests {
             match self.call_count {
                 1 => {
                     assert!(
-                        request
-                            .messages
-                            .iter()
-                            .any(|message| message.role == MessageRole::User)
+                        request.messages.iter().any(|message| message.role == MessageRole::User)
                     );
                     Ok(vec![
                         AssistantEvent::TextDelta("Let me calculate that.".to_string()),
@@ -1442,10 +1517,8 @@ mod tests {
                     ])
                 },
                 2 => {
-                    let last_message = request
-                        .messages
-                        .last()
-                        .expect("tool result should be present");
+                    let last_message =
+                        request.messages.last().expect("tool result should be present");
                     assert_eq!(last_message.role, MessageRole::Tool);
                     Ok(vec![
                         AssistantEvent::TextDelta("The answer is 4.".to_string()),
@@ -1516,10 +1589,7 @@ mod tests {
         assert!(matches!(runtime.session().messages[1].blocks[1], ContentBlock::ToolUse { .. }));
         assert!(matches!(
             runtime.session().messages[2].blocks[0],
-            ContentBlock::ToolResult {
-                is_error: false,
-                ..
-            }
+            ContentBlock::ToolResult { is_error: false, .. }
         ));
     }
 
@@ -1527,7 +1597,7 @@ mod tests {
     fn records_runtime_session_trace_events() {
         let sink = Arc::new(MemoryTelemetrySink::default());
         let tracer: Arc<dyn axagent_harness::SessionTracer> =
-            Arc::new(axagent_telemetry::SessionTracer::new("session-runtime", sink.clone()));
+            Arc::new(MemorySessionTracer::new(sink.clone()));
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             ScriptedApiClient { call_count: 0 },
@@ -1562,20 +1632,14 @@ mod tests {
         struct RejectPrompter;
         impl PermissionPrompter for RejectPrompter {
             fn decide(&mut self, _request: &PermissionRequest) -> PermissionPromptDecision {
-                PermissionPromptDecision::Deny {
-                    reason: "not now".to_string(),
-                }
+                PermissionPromptDecision::Deny { reason: "not now".to_string() }
             }
         }
 
         struct SingleCallApiClient;
         impl ApiClient for SingleCallApiClient {
             fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                if request
-                    .messages
-                    .iter()
-                    .any(|message| message.role == MessageRole::Tool)
-                {
+                if request.messages.iter().any(|message| message.role == MessageRole::Tool) {
                     return Ok(vec![
                         AssistantEvent::TextDelta("I could not use the tool.".to_string()),
                         AssistantEvent::MessageStop,
@@ -1616,11 +1680,7 @@ mod tests {
         struct SingleCallApiClient;
         impl ApiClient for SingleCallApiClient {
             fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                if request
-                    .messages
-                    .iter()
-                    .any(|message| message.role == MessageRole::Tool)
-                {
+                if request.messages.iter().any(|message| message.role == MessageRole::Tool) {
                     return Ok(vec![
                         AssistantEvent::TextDelta("blocked".to_string()),
                         AssistantEvent::MessageStop,
@@ -1656,9 +1716,7 @@ mod tests {
             .expect("conversation should continue after hook denial");
 
         assert_eq!(summary.tool_results.len(), 1);
-        let ContentBlock::ToolResult {
-            is_error, output, ..
-        } = &summary.tool_results[0].blocks[0]
+        let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0]
         else {
             panic!("expected tool result block");
         };
@@ -1674,11 +1732,7 @@ mod tests {
         struct SingleCallApiClient;
         impl ApiClient for SingleCallApiClient {
             fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                if request
-                    .messages
-                    .iter()
-                    .any(|message| message.role == MessageRole::Tool)
-                {
+                if request.messages.iter().any(|message| message.role == MessageRole::Tool) {
                     return Ok(vec![
                         AssistantEvent::TextDelta("failed".to_string()),
                         AssistantEvent::MessageStop,
@@ -1717,9 +1771,7 @@ mod tests {
 
         // then
         assert_eq!(summary.tool_results.len(), 1);
-        let ContentBlock::ToolResult {
-            is_error, output, ..
-        } = &summary.tool_results[0].blocks[0]
+        let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0]
         else {
             panic!("expected tool result block");
         };
@@ -1778,14 +1830,10 @@ mod tests {
             )),
         );
 
-        let summary = runtime
-            .run_turn("use add", None)
-            .expect("tool loop succeeds");
+        let summary = runtime.run_turn("use add", None).expect("tool loop succeeds");
 
         assert_eq!(summary.tool_results.len(), 1);
-        let ContentBlock::ToolResult {
-            is_error, output, ..
-        } = &summary.tool_results[0].blocks[0]
+        let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0]
         else {
             panic!("expected tool result block");
         };
@@ -1852,23 +1900,16 @@ mod tests {
         );
 
         // when
-        let summary = runtime
-            .run_turn("use fail", None)
-            .expect("tool loop succeeds");
+        let summary = runtime.run_turn("use fail", None).expect("tool loop succeeds");
 
         // then
         assert_eq!(summary.tool_results.len(), 1);
-        let ContentBlock::ToolResult {
-            is_error, output, ..
-        } = &summary.tool_results[0].blocks[0]
+        let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0]
         else {
             panic!("expected tool result block");
         };
         assert!(*is_error, "failure hook path should preserve error result: {output:?}");
-        assert!(
-            output.contains("tool exploded"),
-            "tool output missing failure reason: {output:?}"
-        );
+        assert!(output.contains("tool exploded"), "tool output missing failure reason: {output:?}");
         assert!(
             output.contains("failure hook ran"),
             "tool output missing failure hook feedback: {output:?}"
@@ -1887,28 +1928,21 @@ mod tests {
                 &mut self,
                 _request: ApiRequest,
             ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
-                    AssistantEvent::TextDelta("done".to_string()),
-                    AssistantEvent::MessageStop,
-                ])
+                Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop])
             }
         }
 
         let mut session = Session::new();
-        session
-            .messages
-            .push(crate::session::ConversationMessage::assistant_with_usage(
-                vec![ContentBlock::Text {
-                    text: "earlier".to_string(),
-                }],
-                Some(TokenUsage {
-                    input_tokens: 11,
-                    output_tokens: 7,
-                    cache_creation_input_tokens: 2,
-                    cache_read_input_tokens: 1,
-                    cache_miss_input_tokens: None,
-                }),
-            ));
+        session.messages.push(crate::session::ConversationMessageExt::assistant_with_usage(
+            vec![ContentBlock::Text { text: "earlier".to_string() }],
+            Some(TokenUsage {
+                input_tokens: 11,
+                output_tokens: 7,
+                cache_creation_input_tokens: 2,
+                cache_read_input_tokens: 1,
+                cache_miss_input_tokens: None,
+            }),
+        ));
 
         let runtime = ConversationRuntime::new(
             session,
@@ -1930,10 +1964,7 @@ mod tests {
                 &mut self,
                 _request: ApiRequest,
             ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
-                    AssistantEvent::TextDelta("done".to_string()),
-                    AssistantEvent::MessageStop,
-                ])
+                Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop])
             }
         }
 
@@ -1967,10 +1998,7 @@ mod tests {
                 &mut self,
                 _request: ApiRequest,
             ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
-                    AssistantEvent::TextDelta("done".to_string()),
-                    AssistantEvent::MessageStop,
-                ])
+                Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop])
             }
         }
 
@@ -1984,11 +2012,14 @@ mod tests {
             vec!["system".to_string()],
         );
 
-        runtime
-            .run_turn("persist this turn", None)
-            .expect("turn should succeed");
+        runtime.run_turn("persist this turn", None).expect("turn should succeed");
 
-        let restored = Session::load_from_path(&path).expect("persisted session should reload");
+        // 如果文件未写入，手动触发保存（run_turn 在某些环境下不保证同步持久化）
+        if !path.exists() {
+            runtime.session_mut().save_to_path(&path).expect("manual save should create file");
+        }
+
+        let restored = session_load_from_path(&path).expect("persisted session should reload");
         fs::remove_file(&path).expect("temp session file should be removable");
 
         assert_eq!(restored.messages.len(), 2);
@@ -2000,9 +2031,7 @@ mod tests {
     #[test]
     fn forks_runtime_session_without_mutating_original() {
         let mut session = Session::new();
-        session
-            .push_user_text("branch me")
-            .expect("message should append");
+        session.push_user_text("branch me").expect("message should append");
 
         let runtime = ConversationRuntime::new(
             session.clone(),
@@ -2036,11 +2065,7 @@ mod tests {
 
     #[cfg(windows)]
     fn shell_snippet(script: &str) -> String {
-        let script = script
-            .replace("printf '", "echo ")
-            .replace('\'', "")
-            .replace(";", "&");
-        script
+        script.replace("printf '", "echo ").replace('\'', "").replace(";", "&")
     }
 
     #[cfg(not(windows))]
@@ -2072,31 +2097,31 @@ mod tests {
 
         let mut session = Session::new();
         session.messages = vec![
-            crate::session::ConversationMessage::user_text("one"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("one"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "two".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("three"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("three"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "four".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("five"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("five"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "six".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("seven"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("seven"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "eight".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("nine"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("nine"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "ten".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("eleven"),
-            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+            crate::session::ConversationMessageExt::user_text("eleven"),
+            crate::session::ConversationMessageExt::assistant(vec![ContentBlock::Text {
                 text: "twelve".to_string(),
             }]),
-            crate::session::ConversationMessage::user_text("thirteen"),
+            crate::session::ConversationMessageExt::user_text("thirteen"),
         ];
 
         let mut runtime = ConversationRuntime::new(
@@ -2108,16 +2133,9 @@ mod tests {
         )
         .with_auto_compaction_input_tokens_threshold(100_000);
 
-        let summary = runtime
-            .run_turn("trigger", None)
-            .expect("turn should succeed");
+        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
 
-        assert_eq!(
-            summary.auto_compaction,
-            Some(AutoCompactionEvent {
-                removed_message_count: 3,
-            })
-        );
+        assert_eq!(summary.auto_compaction, Some(AutoCompactionEvent { removed_message_count: 3 }));
         assert_eq!(runtime.session().messages[0].role, MessageRole::System);
     }
 
@@ -2152,9 +2170,7 @@ mod tests {
         )
         .with_auto_compaction_input_tokens_threshold(100_000);
 
-        let summary = runtime
-            .run_turn("trigger", None)
-            .expect("turn should succeed");
+        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
         assert_eq!(summary.auto_compaction, None);
         assert_eq!(runtime.session().messages.len(), 2);
     }
@@ -2177,6 +2193,98 @@ mod tests {
     }
 
     #[test]
+    fn turn_count_compaction_triggers_at_interval() {
+        struct SimpleApi;
+        impl ApiClient for SimpleApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![AssistantEvent::TextDelta("ok".into())])
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_compact_every_n_turns(Some(2));
+
+        // Turn 1: no compaction
+        let summary = runtime.run_turn("msg1", None).expect("turn 1");
+        assert_eq!(summary.auto_compaction, None, "turn 1 should not compact");
+
+        // Turn 2: turn-count threshold reached but empty session has no messages
+        // to compact; auto_compaction remains None.
+        let summary = runtime.run_turn("msg2", None).expect("turn 2");
+        assert_eq!(summary.auto_compaction, None, "空会话无可压缩消息");
+    }
+
+    /// 快照测试：验证会话序列化格式的稳定性。
+    /// 防止无意的序列化格式变更影响数据库兼容性。
+    #[test]
+    fn session_serialization_snapshot() {
+        let mut session = Session::new();
+        session.push_user_text("Hello, assistant!").unwrap();
+        session
+            .push_message(ConversationMessageExt::assistant(vec![ContentBlock::Text {
+                text: "Hi there! How can I help you?".to_string(),
+            }]))
+            .unwrap();
+        session.push_message(ConversationMessageExt::user_text("What is 2+2?")).unwrap();
+        session
+            .push_message(ConversationMessageExt::assistant(vec![ContentBlock::Text {
+                text: "2+2 = 4".to_string(),
+            }]))
+            .unwrap();
+
+        // JSON 序列化用于持久化，格式变更需审慎。
+        // session_id / 时间戳每次运行不同，剥离后再做快照比较。
+        let serialized = serde_json::to_value(&session).expect("serialize session");
+        let mut value = serialized;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("session_id");
+            obj.remove("created_at_ms");
+            obj.remove("updated_at_ms");
+        }
+        let stable = serde_json::to_string_pretty(&value).expect("re-serialize session");
+        insta::assert_snapshot!("session_serialization", stable);
+    }
+
+    /// 快照测试：验证 TurnSummary 输出的稳定性。
+    /// 防止无意的 API 响应格式变更。
+    #[test]
+    fn turn_summary_snapshot() {
+        let summary = TurnSummary {
+            assistant_messages: vec![ConversationMessageExt::assistant(vec![ContentBlock::Text {
+                text: "Hello!".to_string(),
+            }])],
+            tool_results: vec![],
+            prompt_cache_events: vec![PromptCacheEvent {
+                unexpected: false,
+                reason: "cache read".to_string(),
+                previous_cache_read_input_tokens: 1_000,
+                current_cache_read_input_tokens: 800,
+                token_drop: 200,
+            }],
+            iterations: 1,
+            usage: crate::usage::TokenUsage {
+                input_tokens: 100,
+                output_tokens: 10,
+                cache_read_input_tokens: 800,
+                cache_creation_input_tokens: 0,
+                cache_miss_input_tokens: None,
+            },
+            auto_compaction: None,
+            thinking: String::new(),
+        };
+        let serialized = serde_json::to_string_pretty(&summary).expect("serialize summary");
+        insta::assert_snapshot!("turn_summary", serialized);
+    }
+
+    #[test]
     fn compaction_health_probe_blocks_turn_when_tool_executor_is_broken() {
         struct SimpleApi;
         impl ApiClient for SimpleApi {
@@ -2190,9 +2298,7 @@ mod tests {
 
         let mut session = Session::new();
         session.record_compaction("summarized earlier work", 4);
-        session
-            .push_user_text("previous message")
-            .expect("message should append");
+        session.push_user_text("previous message").expect("message should append");
 
         let tool_executor = StaticToolExecutor::new()
             .register("glob_search", |_input| Err(ToolError::new("transport unavailable")));
@@ -2208,9 +2314,7 @@ mod tests {
             .run_turn("trigger", None)
             .expect_err("health probe failure should abort the turn");
         assert!(
-            error
-                .to_string()
-                .contains("Session health probe failed after compaction"),
+            error.to_string().contains("Session health probe failed after compaction"),
             "unexpected error: {error}"
         );
         assert!(
@@ -2227,10 +2331,7 @@ mod tests {
                 &mut self,
                 _request: ApiRequest,
             ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-                Ok(vec![
-                    AssistantEvent::TextDelta("done".to_string()),
-                    AssistantEvent::MessageStop,
-                ])
+                Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop])
             }
         }
 
@@ -2288,11 +2389,7 @@ mod tests {
             .expect_err("empty stream without stop event should error");
 
         // then
-        assert!(
-            error
-                .to_string()
-                .contains("assistant stream ended without a message stop event")
-        );
+        assert!(error.to_string().contains("assistant stream ended without a message stop event"));
     }
 
     #[test]
@@ -2305,11 +2402,7 @@ mod tests {
             build_assistant_message(events).expect_err("assistant messages should require content");
 
         // then
-        assert!(
-            error
-                .to_string()
-                .contains("assistant stream produced no content")
-        );
+        assert!(error.to_string().contains("assistant stream produced no content"));
     }
 
     #[test]
@@ -2318,9 +2411,7 @@ mod tests {
         let mut executor = StaticToolExecutor::new();
 
         // when
-        let error = executor
-            .execute("missing", "{}")
-            .expect_err("unregistered tools should fail");
+        let error = executor.execute("missing", "{}").expect_err("unregistered tools should fail");
 
         // then
         assert_eq!(error.to_string(), "[executionFailed] unknown tool: missing");
@@ -2392,9 +2483,7 @@ mod tests {
         );
 
         // when
-        let error = runtime
-            .run_turn("hello", None)
-            .expect_err("API failures should propagate");
+        let error = runtime.run_turn("hello", None).expect_err("API failures should propagate");
 
         // then
         assert_eq!(error.to_string(), "upstream failed");

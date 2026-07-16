@@ -10,10 +10,7 @@ pub async fn nudge_list(
 ) -> Result<Vec<serde_json::Value>, String> {
     let ns = app_state.nudge_service.lock().await;
     let pending = ns.get_pending_nudges(&session_id);
-    Ok(pending
-        .iter()
-        .filter_map(|n| serde_json::to_value(n).ok())
-        .collect())
+    Ok(pending.iter().filter_map(|n| serde_json::to_value(n).ok()).collect())
 }
 
 #[tauri::command]
@@ -41,7 +38,33 @@ pub async fn nudge_execute(
     nudge_id: String,
 ) -> Result<bool, String> {
     let mut ns = app_state.nudge_service.lock().await;
-    Ok(ns.take_nudge_action(&nudge_id, axagent_trajectory::NudgeAction::AddedToMemory))
+    let succeeded = ns.take_nudge_action(&nudge_id, axagent_trajectory::NudgeAction::AddedToMemory);
+
+    // 实际执行：将 nudge 写入 MemoryService
+    if succeeded {
+        // 获取 nudge 详情构造记忆内容
+        let recent = ns.get_recent_nudges(50);
+        let nudge_content: String = recent.iter().find(|n| n.id == nudge_id).map_or_else(
+            || format!("nudge {} executed", nudge_id),
+            |n| {
+                format!(
+                    "[Nudge] {}: {} (entity: {})",
+                    n.reason,
+                    n.suggested_action.as_deref().unwrap_or(""),
+                    n.entity_name
+                )
+            },
+        );
+        drop(ns); // 释放 nudge_service 锁，避免死锁
+
+        let ms = app_state.memory_service.write().await;
+        let result = ms.add_memory_with_dedup("nudge", &nudge_content).await;
+        if !result.success {
+            tracing::warn!("nudge_execute: failed to save to memory: {}", result.message);
+        }
+    }
+
+    Ok(succeeded)
 }
 
 #[tauri::command]
@@ -56,10 +79,7 @@ pub async fn nudge_closed_loop_list(
     app_state: State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let nudges = app_state.closed_loop_service.get_nudges();
-    Ok(nudges
-        .iter()
-        .filter_map(|n| serde_json::to_value(n).ok())
-        .collect())
+    Ok(nudges.iter().filter_map(|n| serde_json::to_value(n).ok()).collect())
 }
 
 #[tauri::command]
@@ -77,14 +97,8 @@ pub async fn skill_find_similar(
     topic: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let closed_loop = app_state.closed_loop_service.clone();
-    let similar = closed_loop
-        .find_similar_skills(&topic)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(similar
-        .iter()
-        .filter_map(|s| serde_json::to_value(s).ok())
-        .collect())
+    let similar = closed_loop.find_similar_skills(&topic).await.map_err(|e| e.to_string())?;
+    Ok(similar.iter().filter_map(|s| serde_json::to_value(s).ok()).collect())
 }
 
 #[tauri::command]

@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use axagent_harness::core_error::{AxAgentError, Result};
 
 use crate::auth::{ClientIpPolicy, KeyVerifyLimiter};
+use crate::qr_bind::QrBindStore;
 use crate::realtime_ticket::TicketStore;
 
 /// Shared state for Axum handlers (separate from Tauri AppState).
@@ -32,9 +33,17 @@ pub struct GatewayAppState {
     /// 平台层 trait 聚合（provider / settings / gateway_key / request_log / crypto）。
     /// 由 wiring 层构造，把 gateway 与 dao + crypto 解耦。
     pub adapter: Arc<dyn axagent_harness::PlatformAdapter>,
+    /// MCP server 元数据查询（消除 gateway→axagent-entities/SeaORM 违规）。
+    pub mcp_store: Arc<dyn axagent_harness::mcp_service::McpServerStore>,
+    /// MCP 工具发现与调用（消除 gateway→axagent-mcp 违规）。
+    pub mcp_client: Arc<dyn axagent_harness::mcp_service::McpClientService>,
+    /// Marketplace review service（消除 gateway→kit→dao 违规链）。
+    pub marketplace_service: Arc<dyn axagent_harness::marketplace::MarketplaceService>,
     /// In-memory store of single-use tickets for `/v1/realtime` WS auth
     /// (SECURITY P0-2.2). One per gateway instance.
     pub ticket_store: Arc<TicketStore>,
+    /// QR 绑定令牌存储（IM 渠道扫码绑定用，参考 nomifun QrTokenStore）。
+    pub qr_bind_store: QrBindStore,
     /// SECURITY (Phase 2 Task 2.3): per-IP 限流器，防御 prefix 爆破。
     /// 5 失败 → 60s 冷却（参见 spec 2.3）。
     pub key_verify_limiter: Arc<KeyVerifyLimiter>,
@@ -71,6 +80,52 @@ pub struct GatewayStartConfig {
 
 // ─── SSL redirect handler ─────────────────────────────────────────────────
 
+/// 从环境变量 `TRUSTED_PROXIES` 解析可信代理 IP 列表。
+///
+/// 格式：逗号分隔的 IP 字面量，例如 `TRUSTED_PROXIES=10.0.0.1,192.168.1.5`。
+/// 支持 IPv4 和 IPv6 单地址；CIDR 形式暂不支持（避免引入额外依赖 + CIDR 展开边界 bug）。
+///
+/// 未设置或解析为空时回退到 `ClientIpPolicy::trust_all()`，并打印一次 warn。
+pub(crate) fn client_ip_policy_from_env_or_default() -> ClientIpPolicy {
+    let raw = std::env::var("TRUSTED_PROXIES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(raw) = raw else {
+        tracing::warn!(
+            "TRUSTED_PROXIES 未设置，client_ip_policy 使用默认值（不信任任何代理）；生产部署建议显式配置 TRUSTED_PROXIES"
+        );
+        return ClientIpPolicy::default();
+    };
+
+    let mut proxies: Vec<std::net::IpAddr> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match token.parse::<std::net::IpAddr>() {
+            Ok(ip) => proxies.push(ip),
+            Err(_) => bad.push(token.to_string()),
+        }
+    }
+
+    if !bad.is_empty() {
+        tracing::warn!("TRUSTED_PROXIES 中以下项解析失败: {:?}（已忽略）", bad);
+    }
+
+    if proxies.is_empty() {
+        // SECURITY: 默认不信任任何代理，防止 X-Forwarded-For 伪造
+        // 生产部署必须配置 TRUSTED_PROXIES 环境变量
+        tracing::warn!(
+            "TRUSTED_PROXIES 未配置 — 网关不信任任何转发头，\
+             远程部署时请配置 TRUSTED_PROXIES 环境变量"
+        );
+        return ClientIpPolicy::trust_none();
+    }
+
+    tracing::info!("TRUSTED_PROXIES 已配置 {} 个可信代理", proxies.len());
+    ClientIpPolicy::default().with_trusted(proxies)
+}
+
 #[derive(Clone)]
 struct RedirectState {
     https_port: u16,
@@ -80,11 +135,8 @@ async fn ssl_redirect_handler(
     AxumState(state): AxumState<RedirectState>,
     req: Request<Body>,
 ) -> Response {
-    let host_header = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
+    let host_header =
+        req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
 
     // Strip any existing port from the Host header, handling bracketed IPv6.
     let bare_host = if host_header.starts_with('[') {
@@ -100,11 +152,7 @@ async fn ssl_redirect_handler(
         }
     };
 
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let path_and_query = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
 
     let location = format!("https://{}:{}{}", bare_host, state.https_port, path_and_query);
     // 307 preserves the request method (POST stays POST), unlike 302.
@@ -112,18 +160,16 @@ async fn ssl_redirect_handler(
 }
 
 fn create_redirect_router(https_port: u16) -> Router {
-    Router::new()
-        .fallback(ssl_redirect_handler)
-        .with_state(RedirectState { https_port })
+    Router::new().fallback(ssl_redirect_handler).with_state(RedirectState { https_port })
 }
 
 // ─── GatewayServer ────────────────────────────────────────────────────────
 
 pub struct GatewayServer {
-    http_handle: Handle,
+    http_handle: Handle<SocketAddr>,
     http_task: Option<JoinHandle<()>>,
     http_addr: SocketAddr,
-    https_handle: Option<Handle>,
+    https_handle: Option<Handle<SocketAddr>>,
     https_task: Option<JoinHandle<()>>,
     https_addr: Option<SocketAddr>,
     force_ssl: bool,
@@ -133,12 +179,16 @@ pub struct GatewayServer {
 
 impl GatewayServer {
     /// Start the gateway with a pre-built ProviderRegistry (from RuntimeHarness)
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_with_registry(
         pool: DatabaseConnection,
         master_key: [u8; 32],
         config: GatewayStartConfig,
         provider_registry: Arc<dyn axagent_harness::registry::ProviderRegistry>,
         adapter: Arc<dyn axagent_harness::PlatformAdapter>,
+        marketplace_service: Arc<dyn axagent_harness::marketplace::MarketplaceService>,
+        mcp_store: Arc<dyn axagent_harness::mcp_service::McpServerStore>,
+        mcp_client: Arc<dyn axagent_harness::mcp_service::McpClientService>,
     ) -> Result<Self> {
         let started_at = axagent_harness::util_fns::now_ts();
         let app_state = GatewayAppState {
@@ -147,10 +197,16 @@ impl GatewayServer {
             started_at,
             provider_registry,
             adapter,
+            marketplace_service,
+            mcp_store,
+            mcp_client,
             ticket_store: crate::realtime::default_ticket_store(),
+            qr_bind_store: crate::qr_bind::QrBindStore::new(),
             // SECURITY (Phase 2 Task 2.3): 5 失败 → 60s 冷却。
             key_verify_limiter: Arc::new(KeyVerifyLimiter::new(5, Duration::from_secs(60))),
-            client_ip_policy: Arc::new(ClientIpPolicy::trust_all()),
+            // P1-7: 默认从环境变量 `TRUSTED_PROXIES=ip1,ip2,...` 读取可信代理；
+            // 未配置时回退到 `trust_all()` 保留向后兼容，但打 warn 提醒生产环境收紧。
+            client_ip_policy: Arc::new(client_ip_policy_from_env_or_default()),
         };
         Self::start_inner(app_state, config).await
     }
@@ -179,11 +235,9 @@ impl GatewayServer {
         let https_binding: Option<HttpsBinding> = match &config.ssl {
             Some(ssl_cfg) => {
                 let https_bind: SocketAddr =
-                    format!("{}:{}", config.listen_address, ssl_cfg.ssl_port)
-                        .parse()
-                        .map_err(|e| {
-                            AxAgentError::Gateway(format!("Invalid HTTPS bind address: {}", e))
-                        })?;
+                    format!("{}:{}", config.listen_address, ssl_cfg.ssl_port).parse().map_err(
+                        |e| AxAgentError::Gateway(format!("Invalid HTTPS bind address: {}", e)),
+                    )?;
                 let listener = std::net::TcpListener::bind(https_bind).map_err(|e| {
                     AxAgentError::Gateway(format!("Failed to bind HTTPS port: {}", e))
                 })?;
@@ -199,11 +253,7 @@ impl GatewayServer {
                         .map_err(|e| {
                             AxAgentError::Gateway(format!("Failed to load TLS certificate: {}", e))
                         })?;
-                Some(HttpsBinding {
-                    listener,
-                    rustls,
-                    addr,
-                })
+                Some(HttpsBinding { listener, rustls, addr })
             },
             None => None,
         };
@@ -233,11 +283,12 @@ impl GatewayServer {
         // the gateway never ends up half-dead.
         let running = Arc::new(AtomicBool::new(true));
         let http_handle = Handle::new();
-        let https_handle: Option<Handle> = if https_binding.is_some() && https_router.is_some() {
-            Some(Handle::new())
-        } else {
-            None
-        };
+        let https_handle: Option<Handle<SocketAddr>> =
+            if https_binding.is_some() && https_router.is_some() {
+                Some(Handle::new())
+            } else {
+                None
+            };
         let http_task = {
             let server_handle = http_handle.clone();
             let running_flag = running.clone();
@@ -251,6 +302,7 @@ impl GatewayServer {
                 // 它做 per-IP 限流。无它则所有请求都被归到 "unknown"，
                 // 限流器退化为全局 —— 不可接受。
                 let result = axum_server::from_tcp(http_listener)
+                    .expect("axum-server: from_tcp 失败")
                     .handle(server_handle)
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                     .await;
@@ -282,6 +334,7 @@ impl GatewayServer {
                 let task = tokio::spawn(async move {
                     tracing::info!("Gateway HTTPS listener on https://{}", addr);
                     let result = axum_server::from_tcp_rustls(binding.listener, binding.rustls)
+                        .expect("axum-server: from_tcp_rustls 失败")
                         .handle(server_handle)
                         .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                         .await;
@@ -313,8 +366,7 @@ impl GatewayServer {
 
     pub async fn stop(&mut self) -> Result<()> {
         // Signal graceful shutdown on both listeners.
-        self.http_handle
-            .graceful_shutdown(Some(Duration::from_secs(5)));
+        self.http_handle.graceful_shutdown(Some(Duration::from_secs(5)));
         if let Some(ref h) = self.https_handle {
             h.graceful_shutdown(Some(Duration::from_secs(5)));
         }

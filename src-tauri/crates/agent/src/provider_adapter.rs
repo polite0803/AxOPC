@@ -2,15 +2,16 @@
 
 //! AxAgent Provider Adapter for ClawCode Runtime
 
+use axagent_harness::runtime_types::conversation::{
+    ApiClient, ApiRequest, AssistantEvent, PromptCacheEvent, RuntimeError,
+};
+use axagent_harness::types::MessageRole;
 use axagent_harness::types::{
     ChatContent, ChatMessage, ChatRequest, ChatTool, ContentPart, ImageUrl,
     TokenUsage as AxAgentTokenUsage, ToolCall, ToolCallFunction,
 };
+use axagent_harness::{ContentBlock, ConversationMessage, TokenUsage as RuntimeTokenUsage};
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
-use axagent_runtime_core::{
-    ApiClient, ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, MessageRole,
-    PromptCacheEvent, RuntimeError, TokenUsage as RuntimeTokenUsage,
-};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -232,12 +233,8 @@ impl AxAgentApiClient {
                 MessageRole::Tool => {
                     // Tool result messages: one ChatMessage per ToolResult block
                     for block in &message.blocks {
-                        if let ContentBlock::ToolResult {
-                            tool_use_id,
-                            output,
-                            is_error,
-                            ..
-                        } = block
+                        if let ContentBlock::ToolResult { tool_use_id, output, is_error, .. } =
+                            block
                         {
                             let content = if *is_error {
                                 format!("Error: {}", output)
@@ -375,29 +372,25 @@ impl AxAgentApiClient {
     }
 
     /// Convert AxAgent's TokenUsage to Runtime's TokenUsage
+    ///
+    /// 两个类型别名现在都指向 `axagent_harness::conversation_model::TokenUsage`，
+    /// 因此转换退化为直接拷贝（TokenUsage: Copy）。
     fn convert_usage(usage: &AxAgentTokenUsage) -> RuntimeTokenUsage {
-        RuntimeTokenUsage {
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            cache_creation_input_tokens: usage.cache_creation_tokens.unwrap_or(0),
-            cache_read_input_tokens: usage.cache_read_tokens.unwrap_or(0),
-            cache_miss_input_tokens: usage.cache_miss_tokens,
-        }
+        *usage
     }
 }
 
 impl ApiClient for AxAgentApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        // Apply request delay to avoid rate limits
+        // Apply request delay to avoid rate limits.
+        // `stream` 是同步 trait 方法，使用 `tokio::task::block_in_place`
+        // 通知 tokio 运行时当前线程即将阻塞，允许其将其他任务迁移到其他 worker。
         if let Some(delay_ms) = self.request_delay_ms
             && delay_ms > 0
         {
-            let delay = std::time::Duration::from_millis(delay_ms);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(tokio::time::sleep(delay));
-            } else {
-                std::thread::sleep(delay);
-            }
+            tokio::task::block_in_place(|| {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            });
         }
 
         // Convert Runtime's ApiRequest to AxAgent's ChatRequest
@@ -409,9 +402,7 @@ impl ApiClient for AxAgentApiClient {
         for prompt_text in &request.system_prompt {
             all_conv_messages.push(ConversationMessage {
                 role: MessageRole::System,
-                blocks: vec![ContentBlock::Text {
-                    text: prompt_text.clone(),
-                }],
+                blocks: vec![ContentBlock::Text { text: prompt_text.clone() }],
                 usage: None,
             });
         }
@@ -434,12 +425,12 @@ impl ApiClient for AxAgentApiClient {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
         // Call AxAgent's provider stream
         let mut stream =
-            self.adapter
-                .chat_stream(&self.ctx, chat_request, self.cancel_token.clone());
+            self.adapter.chat_stream(&self.ctx, chat_request, self.cancel_token.clone());
         let mut events = Vec::new();
         let on_event = self.on_event.clone();
 
@@ -488,9 +479,8 @@ impl ApiClient for AxAgentApiClient {
                             }
                             events.push(event);
 
-                            if let Some(cache_read) = usage.cache_read_tokens
-                                && cache_read > 0
-                            {
+                            if usage.cache_read_input_tokens > 0 {
+                                let cache_read = usage.cache_read_input_tokens;
                                 let cache_event = AssistantEvent::PromptCache(PromptCacheEvent {
                                     unexpected: false,
                                     reason: String::new(),
@@ -528,11 +518,11 @@ impl ApiClient for AxAgentApiClient {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             handle.spawn_blocking(move || {
-                let res = futures::executor::block_on(process_stream);
+                let res = tokio::runtime::Handle::current().block_on(process_stream);
                 let _ = tx.send(res);
             });
             tokio::task::block_in_place(|| {
-                futures::executor::block_on(async move {
+                tokio::runtime::Handle::current().block_on(async move {
                     rx.await.unwrap_or_else(|e| {
                         Err(RuntimeError::new(format!("stream task dropped: {e}")))
                     })
@@ -556,9 +546,7 @@ mod tests {
     fn make_test_messages() -> Vec<ConversationMessage> {
         vec![ConversationMessage {
             role: MessageRole::User,
-            blocks: vec![ContentBlock::Text {
-                text: "Hello".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "Hello".to_string() }],
             usage: None,
         }]
     }
@@ -575,9 +563,7 @@ mod tests {
     fn test_convert_messages_system() {
         let messages = vec![ConversationMessage {
             role: MessageRole::System,
-            blocks: vec![ContentBlock::Text {
-                text: "You are helpful".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "You are helpful".to_string() }],
             usage: None,
         }];
         let result = AxAgentApiClient::convert_messages(&messages, &[]);
@@ -589,9 +575,7 @@ mod tests {
     fn test_convert_messages_assistant_with_text() {
         let messages = vec![ConversationMessage {
             role: MessageRole::Assistant,
-            blocks: vec![ContentBlock::Text {
-                text: "Hi there".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "Hi there".to_string() }],
             usage: None,
         }];
         let result = AxAgentApiClient::convert_messages(&messages, &[]);
@@ -608,9 +592,7 @@ mod tests {
         let messages = vec![ConversationMessage {
             role: MessageRole::Assistant,
             blocks: vec![
-                ContentBlock::Text {
-                    text: "Let me check".to_string(),
-                },
+                ContentBlock::Text { text: "Let me check".to_string() },
                 ContentBlock::ToolUse {
                     id: "call_1".to_string(),
                     name: "search".to_string(),
@@ -649,9 +631,7 @@ mod tests {
     fn test_convert_messages_with_image_urls() {
         let messages = vec![ConversationMessage {
             role: MessageRole::User,
-            blocks: vec![ContentBlock::Text {
-                text: "Describe this image".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "Describe this image".to_string() }],
             usage: None,
         }];
         let image_urls = vec!["data:image/png;base64,abc".to_string()];
@@ -672,16 +652,12 @@ mod tests {
         let messages = vec![
             ConversationMessage {
                 role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "First".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "First".to_string() }],
                 usage: None,
             },
             ConversationMessage {
                 role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "Second".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "Second".to_string() }],
                 usage: None,
             },
         ];
@@ -721,12 +697,11 @@ mod tests {
     #[test]
     fn test_convert_usage() {
         let usage = AxAgentTokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            cache_miss_tokens: None,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_miss_input_tokens: None,
         };
         let runtime_usage = AxAgentApiClient::convert_usage(&usage);
         assert_eq!(runtime_usage.input_tokens, 100);
@@ -786,9 +761,7 @@ mod tests {
         let messages = vec![ConversationMessage {
             role: MessageRole::Assistant,
             blocks: vec![
-                ContentBlock::Text {
-                    text: "Let me search".to_string(),
-                },
+                ContentBlock::Text { text: "Let me search".to_string() },
                 ContentBlock::ToolUse {
                     id: "call_1".to_string(),
                     name: "search".to_string(),
@@ -838,9 +811,7 @@ mod tests {
     fn test_convert_messages_system_text() {
         let messages = vec![ConversationMessage {
             role: MessageRole::System,
-            blocks: vec![ContentBlock::Text {
-                text: "You are helpful".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "You are helpful".to_string() }],
             usage: None,
         }];
         let result = AxAgentApiClient::convert_messages(&messages, &[]);
@@ -857,9 +828,7 @@ mod tests {
     fn test_convert_messages_image_urls_with_empty_text() {
         let messages = vec![ConversationMessage {
             role: MessageRole::User,
-            blocks: vec![ContentBlock::Text {
-                text: String::new(),
-            }],
+            blocks: vec![ContentBlock::Text { text: String::new() }],
             usage: None,
         }];
         let image_urls = vec!["data:image/png;base64,abc".to_string()];
@@ -877,9 +846,7 @@ mod tests {
     fn test_convert_messages_image_urls_multiple() {
         let messages = vec![ConversationMessage {
             role: MessageRole::User,
-            blocks: vec![ContentBlock::Text {
-                text: "Compare these".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "Compare these".to_string() }],
             usage: None,
         }];
         let image_urls = vec![
@@ -902,9 +869,7 @@ mod tests {
     fn test_convert_messages_no_image_urls_on_system() {
         let messages = vec![ConversationMessage {
             role: MessageRole::System,
-            blocks: vec![ContentBlock::Text {
-                text: "System prompt".to_string(),
-            }],
+            blocks: vec![ContentBlock::Text { text: "System prompt".to_string() }],
             usage: None,
         }];
         let image_urls = vec!["data:image/png;base64,abc".to_string()];
@@ -939,12 +904,11 @@ mod tests {
     #[test]
     fn test_convert_usage_fields() {
         let usage = AxAgentTokenUsage {
-            prompt_tokens: 500,
-            completion_tokens: 250,
-            total_tokens: 750,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            cache_miss_tokens: None,
+            input_tokens: 500,
+            output_tokens: 250,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_miss_input_tokens: None,
         };
         let runtime_usage = AxAgentApiClient::convert_usage(&usage);
         assert_eq!(runtime_usage.input_tokens, 500);
@@ -958,23 +922,17 @@ mod tests {
         let messages = vec![
             ConversationMessage {
                 role: MessageRole::System,
-                blocks: vec![ContentBlock::Text {
-                    text: "System".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "System".to_string() }],
                 usage: None,
             },
             ConversationMessage {
                 role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "Hello".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "Hello".to_string() }],
                 usage: None,
             },
             ConversationMessage {
                 role: MessageRole::Assistant,
-                blocks: vec![ContentBlock::Text {
-                    text: "Hi".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "Hi".to_string() }],
                 usage: None,
             },
             ConversationMessage {
@@ -1017,9 +975,7 @@ mod tests {
                     output: "result".to_string(),
                     is_error: false,
                 },
-                ContentBlock::Text {
-                    text: "extra text".to_string(),
-                },
+                ContentBlock::Text { text: "extra text".to_string() },
             ],
             usage: None,
         }];
@@ -1033,12 +989,8 @@ mod tests {
         let messages = vec![ConversationMessage {
             role: MessageRole::User,
             blocks: vec![
-                ContentBlock::Text {
-                    text: "Hello".to_string(),
-                },
-                ContentBlock::Text {
-                    text: " World".to_string(),
-                },
+                ContentBlock::Text { text: "Hello".to_string() },
+                ContentBlock::Text { text: " World".to_string() },
             ],
             usage: None,
         }];

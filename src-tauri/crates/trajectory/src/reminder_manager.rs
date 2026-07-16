@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![allow(dead_code)]
-
 use crate::proactive_assistant::{
     ProactiveAssistant, RecurrenceFrequency, Reminder, ReminderRecurrence,
 };
@@ -10,14 +8,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ReminderSchedule {
+pub struct ReminderSchedule {
     pub reminder_id: String,
     pub next_trigger: DateTime<Utc>,
     pub recurrence: Option<ReminderRecurrence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ReminderNotification {
+pub struct ReminderNotification {
     pub notification_id: String,
     pub reminder: Reminder,
     pub triggered_at: DateTime<Utc>,
@@ -25,7 +23,7 @@ pub(crate) struct ReminderNotification {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ReminderManagerConfig {
+pub struct ReminderManagerConfig {
     pub enabled: bool,
     pub max_active_reminders: usize,
     pub snooze_duration_minutes: i64,
@@ -45,7 +43,7 @@ impl Default for ReminderManagerConfig {
     }
 }
 
-pub(crate) struct ReminderManager {
+pub struct ReminderManager {
     config: ReminderManagerConfig,
     reminders: HashMap<String, Reminder>,
     schedules: HashMap<String, ReminderSchedule>,
@@ -98,9 +96,7 @@ impl ReminderManager {
 
     pub fn add_reminder(&mut self, reminder: Reminder) -> Result<(), ReminderError> {
         if self.reminders.len() >= self.config.max_active_reminders {
-            return Err(ReminderError::LimitReached {
-                max: self.config.max_active_reminders,
-            });
+            return Err(ReminderError::LimitReached { max: self.config.max_active_reminders });
         }
 
         let schedule = self.calculate_next_schedule(&reminder);
@@ -132,10 +128,7 @@ impl ReminderManager {
 
     pub fn get_due_reminders(&self) -> Vec<&Reminder> {
         let now = Utc::now();
-        self.reminders
-            .values()
-            .filter(|r| !r.completed && r.scheduled_at <= now)
-            .collect()
+        self.reminders.values().filter(|r| !r.completed && r.scheduled_at <= now).collect()
     }
 
     pub fn complete_reminder(&mut self, id: &str) -> Result<Reminder, ReminderError> {
@@ -264,10 +257,7 @@ impl ReminderManager {
     }
 
     pub fn get_pending_notifications(&self) -> Vec<&ReminderNotification> {
-        self.notifications
-            .iter()
-            .filter(|n| !n.acknowledged)
-            .collect()
+        self.notifications.iter().filter(|n| !n.acknowledged).collect()
     }
 
     pub fn cleanup_completed(&mut self) {
@@ -299,10 +289,86 @@ impl ReminderManager {
             }
         }
     }
+
+    // ── 持久化 ────────────────────────────────────────────────────
+
+    /// 持久化快照（可序列化）
+    fn to_snapshot(&self) -> ReminderSnapshot {
+        ReminderSnapshot {
+            config: self.config.clone(),
+            reminders: self.reminders.values().cloned().collect(),
+            schedules: self.schedules.values().cloned().collect(),
+            notifications: self.notifications.clone(),
+            completed_history: self.completed_history.clone(),
+        }
+    }
+
+    /// 从快照恢复
+    fn from_snapshot(snapshot: ReminderSnapshot) -> Self {
+        let mut reminders = HashMap::new();
+        let mut schedules = HashMap::new();
+        for r in snapshot.reminders {
+            let schedule = ReminderSchedule {
+                reminder_id: r.id.clone(),
+                next_trigger: r.scheduled_at,
+                recurrence: r.recurrence.clone(),
+            };
+            schedules.insert(r.id.clone(), schedule);
+            reminders.insert(r.id.clone(), r);
+        }
+        Self {
+            config: snapshot.config,
+            reminders,
+            schedules,
+            notifications: snapshot.notifications,
+            completed_history: snapshot.completed_history,
+        }
+    }
+
+    /// 保存到 JSON 文件
+    pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let snapshot = self.to_snapshot();
+        let json = serde_json::to_string_pretty(&snapshot)
+            .map_err(|e| format!("序列化提醒数据失败: {e}"))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建提醒数据目录失败: {e}"))?;
+        }
+        std::fs::write(path, json).map_err(|e| format!("写入提醒数据失败: {e}"))?;
+        tracing::info!(path = %path.display(), "ReminderManager 已保存");
+        Ok(())
+    }
+
+    /// 从 JSON 文件加载
+    pub fn load_from_file(path: &std::path::Path) -> Result<Self, String> {
+        if !path.exists() {
+            tracing::info!(path = %path.display(), "提醒数据文件不存在，使用空状态");
+            return Ok(Self::new());
+        }
+        let json = std::fs::read_to_string(path).map_err(|e| format!("读取提醒数据失败: {e}"))?;
+        let snapshot: ReminderSnapshot =
+            serde_json::from_str(&json).map_err(|e| format!("解析提醒数据失败: {e}"))?;
+        tracing::info!(
+            path = %path.display(),
+            reminders = snapshot.reminders.len(),
+            notifications = snapshot.notifications.len(),
+            "ReminderManager 已加载",
+        );
+        Ok(Self::from_snapshot(snapshot))
+    }
+}
+
+/// 可序列化的 ReminderManager 快照
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReminderSnapshot {
+    config: ReminderManagerConfig,
+    reminders: Vec<Reminder>,
+    schedules: Vec<ReminderSchedule>,
+    notifications: Vec<ReminderNotification>,
+    completed_history: Vec<Reminder>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum ReminderError {
+pub enum ReminderError {
     NotFound,
     LimitReached { max: usize },
     AlreadyCompleted,

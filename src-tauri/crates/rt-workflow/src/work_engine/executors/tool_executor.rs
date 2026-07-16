@@ -14,8 +14,8 @@ use crate::work_engine::node_executor_trait::{
     NodeError, NodeExecutorTrait, NodeOutput, error_code,
 };
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
 use axagent_harness::tool::ToolContext;
+use axagent_harness::workflow_types::WorkflowNode;
 use std::pin::Pin;
 use std::sync::Arc;
 use tracing;
@@ -74,15 +74,11 @@ impl NodeExecutorTrait for ToolExecutor {
 
         // 解析输入映射
         let resolved_args: serde_json::Value =
-            tool_node
-                .config
-                .input_mapping
-                .iter()
-                .fold(serde_json::json!({}), |mut acc, (k, v)| {
-                    let resolved = resolve_var_path(v, context);
-                    acc[k] = resolved.unwrap_or(serde_json::Value::Null);
-                    acc
-                });
+            tool_node.config.input_mapping.iter().fold(serde_json::json!({}), |mut acc, (k, v)| {
+                let resolved = resolve_var_path(v, context);
+                acc[k] = resolved.unwrap_or(serde_json::Value::Null);
+                acc
+            });
 
         let tool_name = &tool_node.config.tool_name;
 
@@ -132,6 +128,7 @@ impl NodeExecutorTrait for ToolExecutor {
                     "node_id": node.base_id(),
                 }),
                 output_var: Some(tool_node.config.output_var.clone()),
+                control: None,
             });
         }
 
@@ -140,25 +137,18 @@ impl NodeExecutorTrait for ToolExecutor {
             .callbacks
             .as_ref()
             .and_then(|cbs| cbs.tool_handlers.get(tool_name).cloned())
-            .or_else(|| {
-                context
-                    .callbacks
-                    .as_ref()
-                    .and_then(|cbs| cbs.tool_fallback.clone())
-            });
+            .or_else(|| context.callbacks.as_ref().and_then(|cbs| cbs.tool_fallback.clone()));
 
         let output = if let Some(ref cb) = cb {
             tracing::warn!(
                 "[ToolExecutor] 工具 '{tool_name}' 通过回调路径执行（ToolRegistry 未配置）"
             );
-            cb(tool_name.clone(), resolved_args.clone())
-                .await
-                .map_err(|e| {
-                    NodeError::exec_failed(
-                        error_code::TOOL_CALL_FAILED,
-                        format!("Tool call failed: {e}"),
-                    )
-                })?
+            cb(tool_name.clone(), resolved_args.clone()).await.map_err(|e| {
+                NodeError::exec_failed(
+                    error_code::TOOL_CALL_FAILED,
+                    format!("Tool call failed: {e}"),
+                )
+            })?
         } else {
             return Err(NodeError::exec_failed(
                 error_code::TOOL_CALL_FAILED,
@@ -176,6 +166,7 @@ impl NodeExecutorTrait for ToolExecutor {
                 "node_id": node.base_id(),
             }),
             output_var: Some(tool_node.config.output_var.clone()),
+            control: None,
         })
     }
 }

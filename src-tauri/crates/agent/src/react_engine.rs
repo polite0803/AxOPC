@@ -2,14 +2,15 @@
 
 use crate::action_executor::ActionExecutor;
 use crate::cycle_detector::CycleDetector;
-use crate::reasoning_state::{ActionType, ReActConfig, ReasoningContext, ReasoningState};
+pub use crate::reasoning_state::ReActConfig;
+use crate::reasoning_state::{ActionType, ReasoningContext, ReasoningState};
 use crate::self_verifier::{SelfVerifier, VerificationResult};
 use crate::thought_chain::{Action, ChainSummary, ThoughtChain, ThoughtEvent, ThoughtStep};
-use axagent_core::token_budget::{TokenBudgetDecision, TokenBudgetTracker};
-use axagent_core::token_counter::estimate_tokens;
+use axagent_harness::kit_bridge::{KitTokenBudgetDecision, KitTokenBudgetTracker};
+use axagent_harness::llm_execution::{LlmCallConfig, SharedLlmExecutionService};
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
+use axagent_harness::util_fns::estimate_tokens;
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
-use axagent_runtime_core::{LlmCallConfig, execute_llm};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -257,8 +258,10 @@ pub struct LlmDrivenReasoningProvider {
     ctx: ProviderRequestContext,
     model: String,
     fallback: DefaultReasoningProvider,
-    /// 中心化 LLM 调用配置（可选，设置后走 execute_llm 路径）
+    /// 中心化 LLM 调用配置（可选，设置后走 harness LlmExecutionService 路径）
     llm_call_config: Option<LlmCallConfig>,
+    /// Harness 层 LLM 执行服务（与 llm_call_config 配套使用）
+    llm_service: Option<SharedLlmExecutionService>,
 }
 
 impl LlmDrivenReasoningProvider {
@@ -273,12 +276,18 @@ impl LlmDrivenReasoningProvider {
             model,
             fallback: DefaultReasoningProvider::new(),
             llm_call_config: None,
+            llm_service: None,
         }
     }
 
-    /// 注入中心化 LLM 调用配置
-    pub fn with_llm_call_config(mut self, config: LlmCallConfig) -> Self {
+    /// 注入中心化 LLM 调用配置与执行服务
+    pub fn with_llm_call_config(
+        mut self,
+        config: LlmCallConfig,
+        service: SharedLlmExecutionService,
+    ) -> Self {
         self.llm_call_config = Some(config);
+        self.llm_service = Some(service);
         self
     }
 
@@ -314,47 +323,28 @@ impl LlmDrivenReasoningProvider {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        // ── 中心化路径：如果配置了 LlmCallConfig，走 execute_llm() ──
-        if let Some(ref config) = self.llm_call_config {
-            return match execute_llm(&*self.adapter, &self.ctx, request, config).await {
-                Ok(result) => Ok(result.response.content),
+        // ── 中心化路径：如果配置了 LlmCallConfig + LlmExecutionService，走 harness 路径 ──
+        if let (Some(config), Some(svc)) = (&self.llm_call_config, &self.llm_service) {
+            let messages = serde_json::to_value(&request)
+                .map_err(|e| ReActError::LlmReasoningError(e.to_string()))?;
+            return match svc.execute(&*self.adapter, &self.ctx, messages, config).await {
+                Ok(result) => Ok(result.content),
                 Err(e) => Err(ReActError::LlmReasoningError(e)),
             };
         }
 
-        // ── 旧路径：直接 adapter.chat() ──
-        const MAX_RETRIES: usize = 2;
-        let mut last_error: Option<String> = None;
-
-        for attempt in 0..=MAX_RETRIES {
-            match self.adapter.chat(&self.ctx, request.clone()).await {
-                Ok(response) => return Ok(response.content),
-                Err(e) => {
-                    let err_str = e.to_string();
-                    let is_retryable = err_str.contains("timeout")
-                        || err_str.contains("connection")
-                        || err_str.contains("reset")
-                        || err_str.contains("429")
-                        || err_str.contains("503")
-                        || err_str.contains("502")
-                        || err_str.contains("rate limit");
-
-                    if !is_retryable || attempt >= MAX_RETRIES {
-                        return Err(ReActError::LlmReasoningError(err_str));
-                    }
-
-                    last_error = Some(err_str);
-                    let delay = std::time::Duration::from_millis(500 * 2u64.pow(attempt as u32));
-                    tokio::time::sleep(delay).await;
-                },
-            }
+        // ── 旧路径：通过 execute_llm() 统一入口（含重试/超时/PromptGuard） ──
+        let llm_config = axagent_harness::LlmCallConfig {
+            retry_policy: Some(axagent_harness::retry_policy::RetryPolicy::default_llm()),
+            ..Default::default()
+        };
+        match axagent_harness::execute_llm(&*self.adapter, &self.ctx, request, &llm_config).await {
+            Ok(result) => Ok(result.response.content),
+            Err(e) => Err(ReActError::LlmReasoningError(e)),
         }
-
-        Err(ReActError::LlmReasoningError(
-            last_error.unwrap_or_else(|| "LLM call failed after retries".to_string()),
-        ))
     }
 
     fn parse_action_from_response(&self, response: &str) -> Option<Action> {
@@ -381,11 +371,7 @@ impl LlmDrivenReasoningProvider {
 
         let parsed: ActionResponse = serde_json::from_str(&json_str).ok()?;
 
-        let action_type = parsed
-            .action_type
-            .as_deref()
-            .unwrap_or("plan")
-            .to_lowercase();
+        let action_type = parsed.action_type.as_deref().unwrap_or("plan").to_lowercase();
 
         match action_type.as_str() {
             "tool_call" | "toolcall" => {
@@ -419,13 +405,7 @@ impl LlmDrivenReasoningProvider {
                     tool_name: None,
                     tool_input: None,
                     llm_prompt: parsed.llm_prompt.or_else(|| {
-                        Some(
-                            parsed
-                                .tool_name
-                                .as_deref()
-                                .unwrap_or("execute plan")
-                                .to_string(),
-                        )
+                        Some(parsed.tool_name.as_deref().unwrap_or("execute plan").to_string())
                     }),
                     requires_confirmation: false,
                 })
@@ -440,13 +420,8 @@ impl LlmDrivenReasoningProvider {
             let remainder = &response[start + "tool_call:".len()..];
             let tool_name = remainder.lines().next().unwrap_or("").trim().to_string();
             if !tool_name.is_empty() {
-                let tool_input = remainder
-                    .lines()
-                    .skip(1)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string();
+                let tool_input =
+                    remainder.lines().skip(1).collect::<Vec<_>>().join("\n").trim().to_string();
                 return Some(Action {
                     action_type: ActionType::ToolCall,
                     tool_name: Some(tool_name),
@@ -631,7 +606,7 @@ pub struct ReActEngine {
     verifier: Arc<SelfVerifier>,
     config: ReActConfig,
     event_sender: broadcast::Sender<ThoughtEvent>,
-    token_budget: TokenBudgetTracker,
+    token_budget: Box<dyn KitTokenBudgetTracker>,
     reasoning_provider: Arc<dyn LlmReasoningProvider>,
     planner: Option<Arc<tokio::sync::Mutex<crate::hierarchical_planner::HierarchicalPlanner>>>,
     cycle_detector: Option<CycleDetector>,
@@ -652,7 +627,7 @@ impl ReActEngine {
             verifier,
             config: ReActConfig::default(),
             event_sender,
-            token_budget: TokenBudgetTracker::new(),
+            token_budget: Box::new(crate::noop_kit::NoopTokenBudgetTracker),
             reasoning_provider: Arc::new(DefaultReasoningProvider::new()),
             planner: None,
             cycle_detector: None,
@@ -665,6 +640,11 @@ impl ReActEngine {
 
     pub fn with_config(mut self, config: ReActConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_token_budget(mut self, budget: Box<dyn KitTokenBudgetTracker>) -> Self {
+        self.token_budget = budget;
         self
     }
 
@@ -713,6 +693,7 @@ impl ReActEngine {
         self.event_sender.subscribe()
     }
 
+    #[tracing::instrument(skip(self, user_input))]
     pub async fn run(&mut self, user_input: &str) -> ReActResult {
         let start = std::time::Instant::now();
         let mut chain = ThoughtChain::new();
@@ -764,9 +745,8 @@ impl ReActEngine {
                 );
             }
 
-            let step_result: Result<(ReasoningState, bool), ReActError> = self
-                .process_state(user_input, state, &mut chain, &mut context)
-                .await;
+            let step_result: Result<(ReasoningState, bool), ReActError> =
+                self.process_state(user_input, state, &mut chain, &mut context).await;
 
             match step_result {
                 Ok((new_state, should_continue)) => {
@@ -812,14 +792,14 @@ impl ReActEngine {
                             .check(self.config.token_budget_limit, estimated_tokens);
 
                         match decision {
-                            TokenBudgetDecision::Continue { nudge_message, .. } => {
+                            KitTokenBudgetDecision::Continue { nudge_message, .. } => {
                                 if context.iteration > 0 && context.iteration.is_multiple_of(5) {
                                     let step =
                                         ThoughtStep::new(ReasoningState::Reflecting, nudge_message);
                                     chain.add_step(step);
                                 }
                             },
-                            TokenBudgetDecision::Stop { completion_event } => {
+                            KitTokenBudgetDecision::Stop { completion_event } => {
                                 if let Some(event) = completion_event {
                                     let reason = if event.diminishing_returns {
                                         format!(
@@ -1071,9 +1051,8 @@ impl ReActEngine {
                 );
             }
 
-            let step_result: Result<(ReasoningState, bool), ReActError> = self
-                .process_state(user_input, state, &mut chain, &mut context)
-                .await;
+            let step_result: Result<(ReasoningState, bool), ReActError> =
+                self.process_state(user_input, state, &mut chain, &mut context).await;
 
             match step_result {
                 Ok((new_state, should_continue)) => {
@@ -1197,38 +1176,26 @@ impl ReActEngine {
                 self.extract_sub_goals(user_input, context);
 
                 self.emit(ThoughtEvent::StepCompleted(
-                    chain
-                        .latest_step()
-                        .expect("step just added via add_step")
-                        .clone(),
+                    chain.latest_step().expect("step just added via add_step").clone(),
                 ));
 
                 Ok((ReasoningState::Thinking, true))
             },
 
             ReasoningState::Thinking => {
-                let reasoning = self
-                    .reasoning_provider
-                    .think(user_input, context, chain)
-                    .await?;
+                let reasoning = self.reasoning_provider.think(user_input, context, chain).await?;
                 let step = ThoughtStep::new(ReasoningState::Thinking, reasoning);
                 chain.add_step(step);
 
                 self.emit(ThoughtEvent::StepCompleted(
-                    chain
-                        .latest_step()
-                        .expect("step just added via add_step")
-                        .clone(),
+                    chain.latest_step().expect("step just added via add_step").clone(),
                 ));
 
                 Ok((ReasoningState::Planning, true))
             },
 
             ReasoningState::Planning => {
-                let action = self
-                    .reasoning_provider
-                    .plan(user_input, context, chain)
-                    .await?;
+                let action = self.reasoning_provider.plan(user_input, context, chain).await?;
                 let reasoning = format!(
                     "Creating plan: {}",
                     action.llm_prompt.as_deref().unwrap_or("execute action")
@@ -1237,10 +1204,7 @@ impl ReActEngine {
                 chain.add_step(step);
 
                 self.emit(ThoughtEvent::StepCompleted(
-                    chain
-                        .latest_step()
-                        .expect("step just added via add_step")
-                        .clone(),
+                    chain.latest_step().expect("step just added via add_step").clone(),
                 ));
 
                 Ok((ReasoningState::Acting, true))
@@ -1341,10 +1305,7 @@ impl ReActEngine {
                 chain.add_step(step);
 
                 self.emit(ThoughtEvent::StepCompleted(
-                    chain
-                        .latest_step()
-                        .expect("step just added via add_step")
-                        .clone(),
+                    chain.latest_step().expect("step just added via add_step").clone(),
                 ));
 
                 self.adjust_strategy(context);
@@ -1397,10 +1358,7 @@ impl ReActEngine {
                 }
 
                 self.emit(ThoughtEvent::StepCompleted(
-                    chain
-                        .latest_step()
-                        .expect("step just added via add_step")
-                        .clone(),
+                    chain.latest_step().expect("step just added via add_step").clone(),
                 ));
 
                 Ok((ReasoningState::Finished, true))
@@ -1463,7 +1421,8 @@ fn truncate_string(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+        let end = max_len.saturating_sub(3);
+        format!("{}...", &s[..end])
     }
 }
 
@@ -1561,10 +1520,7 @@ mod tests {
         let mut context = ReasoningContext::new("Test input");
         context.set_goal("Test goal".to_string());
         let chain = ThoughtChain::new();
-        let result = provider
-            .think("Test input", &context, &chain)
-            .await
-            .unwrap();
+        let result = provider.think("Test input", &context, &chain).await.unwrap();
         assert!(result.contains("Test goal"));
     }
 
@@ -1573,10 +1529,7 @@ mod tests {
         let provider = DefaultReasoningProvider::new();
         let mut context = ReasoningContext::new("Test input");
         let chain = ThoughtChain::new();
-        let action = provider
-            .plan("Test input", &mut context, &chain)
-            .await
-            .unwrap();
+        let action = provider.plan("Test input", &mut context, &chain).await.unwrap();
         assert_eq!(action.action_type, ActionType::Plan);
         assert!(action.llm_prompt.is_some());
     }
@@ -1659,5 +1612,57 @@ mod tests {
         if result.success {
             assert!(!result.final_response.is_empty());
         }
+    }
+
+    // ── extract_json_from_response ─────────────────────────────────────
+
+    #[test]
+    fn test_extract_json_empty() {
+        assert!(extract_json_from_response("").is_empty());
+    }
+
+    #[test]
+    fn test_extract_json_plain() {
+        let input = r#"{"key": "value"}"#;
+        assert_eq!(extract_json_from_response(input), input);
+    }
+
+    #[test]
+    fn test_extract_json_from_json_block() {
+        let input = "```json\n{\"name\": \"test\", \"val\": 42}\n```";
+        assert_eq!(extract_json_from_response(input), r#"{"name": "test", "val": 42}"#);
+    }
+
+    #[test]
+    fn test_extract_json_from_generic_block() {
+        let input = "```\n{\"result\": \"ok\"}\n```";
+        assert_eq!(extract_json_from_response(input), r#"{"result": "ok"}"#);
+    }
+
+    #[test]
+    fn test_extract_json_unclosed_block() {
+        let input = "```json\n{\"incomplete\": true}";
+        assert_eq!(extract_json_from_response(input), "{\"incomplete\": true}");
+    }
+
+    #[test]
+    fn test_extract_json_nested() {
+        let input = "```json\n{\"a\": {\"b\": [1,2,3]}}\n```";
+        assert_eq!(extract_json_from_response(input), r#"{"a": {"b": [1,2,3]}}"#);
+    }
+
+    // ── estimate_chain_tokens ───────────────────────────────────────────
+
+    #[test]
+    fn test_estimate_chain_tokens_empty() {
+        let chain = ThoughtChain::new();
+        assert_eq!(estimate_chain_tokens(&chain), 0);
+    }
+
+    #[test]
+    fn test_truncate_string_edge_cases() {
+        assert_eq!(truncate_string("exact", 5), "exact");
+        assert_eq!(truncate_string("longer string", 6), "lon...");
+        assert_eq!(truncate_string("", 5), "");
     }
 }

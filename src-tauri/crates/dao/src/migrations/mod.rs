@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Versioned schema migration framework.
 //!
 //! Phase 2 引入的迁移系统：取代旧 `ddl.rs::run_initialization` 的 "drop
@@ -19,19 +20,17 @@
 //! `migrations::run_migrations`，确保所有已有 call sites 继续工作。
 //! 旧 DROP seaql_migrations 行为已删除（无 seaql 依赖）。
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
 
-pub mod v001_initial;
-pub mod v002_indices;
-pub mod v003_drop_dead_tables;
-pub mod v004_dynamic_ui;
-pub mod v005_index_queue;
-pub mod v006_vec_collections;
-pub mod v007_opc_tables;
-pub mod v008_opc_ext;
+pub mod pg_ddl;
+pub mod v100_consolidated;
+// OPC 业务迁移从 v200 起编号，给上游（v100 之后可能继续 v101/v102…）预留充足缓冲，
+// 避免上游新增迁移文件时与 AxOPC 的自定义迁移发生版本号碰撞。
+pub mod v200_opc_tables;
+pub mod v201_opc_ext;
 
 /// 当前 schema 版本号。每次新增 migration 时必须累加此常量。
-pub const CURRENT_VERSION: i32 = 8;
+pub const CURRENT_VERSION: i32 = 201;
 
 /// 迁移函数签名：所有 `up()` 都遵循这个接口。
 ///
@@ -59,44 +58,19 @@ struct Migration {
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
-        version: 1,
-        description: "v001_initial: full DDL snapshot migrated from ddl.rs",
-        up: |db| Box::pin(v001_initial::up(db)),
+        version: 100,
+        description: "v100_consolidated: consolidated DDL snapshot with all ALTER passes (REAL→DOUBLE PRECISION + INTEGER→BOOLEAN) and route_history + active_domains columns",
+        up: |db| Box::pin(v100_consolidated::up(db)),
     },
     Migration {
-        version: 2,
-        description: "v002_indices: add critical query indices",
-        up: |db| Box::pin(v002_indices::up(db)),
+        version: 200,
+        description: "v200_opc_tables: opc_invoices, opc_customers, opc_projects",
+        up: |db| Box::pin(v200_opc_tables::up(db)),
     },
     Migration {
-        version: 3,
-        description: "v003_drop_dead_tables: drop unused categories/apps/context_packs",
-        up: |db| Box::pin(v003_drop_dead_tables::up(db)),
-    },
-    Migration {
-        version: 4,
-        description: "v004_dynamic_ui: tables for standalone dynamic UI system",
-        up: |db| Box::pin(v004_dynamic_ui::up(db)),
-    },
-    Migration {
-        version: 5,
-        description: "v005_index_queue: persistent index job queue with retry/progress",
-        up: |db| Box::pin(v005_index_queue::up(db)),
-    },
-    Migration {
-        version: 6,
-        description: "v006_vec_collections: vector collection metadata registry",
-        up: |db| Box::pin(v006_vec_collections::up(db)),
-    },
-    Migration {
-        version: 7,
-        description: "v007_opc_tables: opc_invoices, opc_customers, opc_projects",
-        up: |db| Box::pin(v007_opc_tables::up(db)),
-    },
-    Migration {
-        version: 8,
-        description: "v008_opc_ext: opc_landing/contacts/blog/kpi/revenue/automation/followup",
-        up: |db| Box::pin(v008_opc_ext::up(db)),
+        version: 201,
+        description: "v201_opc_ext: opc_landing/contacts/blog/kpi/revenue/automation/followup",
+        up: |db| Box::pin(v201_opc_ext::up(db)),
     },
 ];
 
@@ -110,7 +84,9 @@ const MIGRATIONS: &[Migration] = &[
 /// 所以顶层 API 接收 `&DatabaseConnection`；ddl.rs shim 已经更新
 /// 成强类型。
 pub async fn run_migrations(db: &sea_orm::DatabaseConnection) -> Result<(), DbErr> {
-    // 1) 确保 version tracking 表存在
+    let backend = db.get_database_backend();
+
+    // 1) 确保 version tracking 表存在（ANSI DDL，SQLite/PG 通用）
     db.execute_unprepared(
         "CREATE TABLE IF NOT EXISTS axagent_schema_version (\
          version INTEGER NOT NULL PRIMARY KEY, \
@@ -129,7 +105,7 @@ pub async fn run_migrations(db: &sea_orm::DatabaseConnection) -> Result<(), DbEr
         }
         // db.clone() 是 Arc +1，up() 内部 await 时持有一个 owned 副本。
         (m.up)(db.clone()).await?;
-        record_version(db, m.version, m.description).await?;
+        record_version(db, backend, m.version, m.description).await?;
     }
 
     Ok(())
@@ -138,7 +114,7 @@ pub async fn run_migrations(db: &sea_orm::DatabaseConnection) -> Result<(), DbEr
 async fn read_max_version(db: &sea_orm::DatabaseConnection) -> Result<i32, DbErr> {
     let row = db
         .query_one_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
+            db.get_database_backend(),
             "SELECT COALESCE(MAX(version), 0) AS v FROM axagent_schema_version",
         ))
         .await?;
@@ -154,23 +130,31 @@ async fn read_max_version(db: &sea_orm::DatabaseConnection) -> Result<i32, DbErr
 
 async fn record_version(
     db: &sea_orm::DatabaseConnection,
+    backend: DbBackend,
     version: i32,
     description: &str,
 ) -> Result<(), DbErr> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
 
-    db.execute_unprepared(&format!(
-        "INSERT OR IGNORE INTO axagent_schema_version (version, applied_at, description) \
-         VALUES ({}, {}, '{}')",
-        version,
-        now,
-        description.replace('\'', "''"),
-    ))
-    .await?;
+    // 参数化查询：避免 format! 拼接 SQL 带来的注入风险与转义负担。
+    // SQLite 用 `INSERT OR IGNORE`；PostgreSQL 用 `ON CONFLICT DO NOTHING`
+    // （二者语义等价：版本号冲突时静默跳过，保证幂等）。
+    let stmt = if backend == DbBackend::Postgres {
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO axagent_schema_version (version, applied_at, description) \
+             VALUES ($1, $2, $3) ON CONFLICT (version) DO NOTHING",
+            [version.into(), now.into(), description.into()],
+        )
+    } else {
+        Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT OR IGNORE INTO axagent_schema_version (version, applied_at, description) VALUES (?, ?, ?)",
+            [version.into(), now.into(), description.into()],
+        )
+    };
+    db.execute_raw(stmt).await?;
     Ok(())
 }
 
@@ -181,12 +165,8 @@ mod tests {
 
     #[tokio::test]
     async fn migrations_apply_cleanly_on_fresh_db() {
-        let db = Database::connect("sqlite::memory:")
-            .await
-            .expect("in-memory db");
-        run_migrations(&db)
-            .await
-            .expect("v1-v3 should apply on fresh db");
+        let db = Database::connect("sqlite::memory:").await.expect("in-memory db");
+        run_migrations(&db).await.expect("v1-v3 should apply on fresh db");
 
         // 验证关键表存在
         for table in &[
@@ -199,12 +179,10 @@ mod tests {
             "axagent_schema_version",
         ] {
             let row = db
-                .query_one_raw(Statement::from_string(
-                    DatabaseBackend::Sqlite,
-                    &format!(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='{}'",
-                        table
-                    ),
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    [(*table).into()],
                 ))
                 .await
                 .unwrap();
@@ -214,12 +192,10 @@ mod tests {
         // 死表应已被 v003 删除
         for dead in &["categories", "apps", "context_packs"] {
             let row = db
-                .query_one_raw(Statement::from_string(
-                    DatabaseBackend::Sqlite,
-                    &format!(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='{}'",
-                        dead
-                    ),
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    [(*dead).into()],
                 ))
                 .await
                 .unwrap();
@@ -229,29 +205,25 @@ mod tests {
 
     #[tokio::test]
     async fn migrations_are_idempotent() {
-        let db = Database::connect("sqlite::memory:")
-            .await
-            .expect("in-memory db");
+        let db = Database::connect("sqlite::memory:").await.expect("in-memory db");
         run_migrations(&db).await.unwrap();
         // 第二次跑：所有 migration 都在 `applied_max >= m.version` 路径被 skip
-        run_migrations(&db)
-            .await
-            .expect("second run should be a no-op, not an error");
+        run_migrations(&db).await.expect("second run should be a no-op, not an error");
 
         let max: i32 = read_max_version(&db).await.unwrap();
         assert_eq!(max, CURRENT_VERSION, "version should be {}", CURRENT_VERSION);
 
-        // schema_version 表应只有 5 行
+        // schema_version 表行数应等于已注册迁移数量（v100 + OPC 自定义迁移）
         let count_row = db
             .query_one_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
+                DbBackend::Sqlite,
                 "SELECT COUNT(*) AS cnt FROM axagent_schema_version",
             ))
             .await
             .unwrap()
             .expect("count row");
         let cnt: i32 = count_row.try_get_by("cnt").unwrap();
-        assert_eq!(cnt, 6, "schema_version should have exactly 6 rows");
+        assert_eq!(cnt, MIGRATIONS.len() as i32, "schema_version should have one row per registered migration");
     }
 
     /// 防回归：v002 引入的索引必须真实存在。
@@ -270,12 +242,10 @@ mod tests {
             "idx_messages_branch",
         ] {
             let row = db
-                .query_one_raw(Statement::from_string(
-                    DatabaseBackend::Sqlite,
-                    &format!(
-                        "SELECT name FROM sqlite_master WHERE type='index' AND name='{}'",
-                        idx
-                    ),
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name=?",
+                    [(*idx).into()],
                 ))
                 .await
                 .unwrap();
@@ -283,15 +253,13 @@ mod tests {
         }
     }
 
-    /// v001 中 v001_initial 的 `up` 也应单独 idempotent：单独跑
+    /// v100 consolidated 的 `up` 也应单独 idempotent：单独跑
     /// 一次，重复跑不报错（所有 CREATE 都用 IF NOT EXISTS）。
     #[tokio::test]
-    async fn v001_is_self_idempotent() {
+    async fn v100_is_self_idempotent() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        // 不走 run_migrations，直接跑 v001
-        v001_initial::up(db.clone()).await.unwrap();
-        v001_initial::up(db)
-            .await
-            .expect("v001 must be re-runnable in isolation");
+        // 不走 run_migrations，直接跑 v100
+        v100_consolidated::up(db.clone()).await.unwrap();
+        v100_consolidated::up(db).await.expect("v100 must be re-runnable in isolation");
     }
 }

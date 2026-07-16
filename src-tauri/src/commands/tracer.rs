@@ -101,6 +101,9 @@ pub struct FeedbackRecord {
 
 // ── Global state ──
 
+/// 内存反馈记录的最大容量。超过此值时丢弃最旧记录，避免无限增长内存泄漏。
+const MAX_FEEDBACK_RECORDS: usize = 1000;
+
 lazy_static::lazy_static! {
     static ref TRACE_STORAGE: Mutex<InMemoryTraceStorage> =
         Mutex::new(InMemoryTraceStorage::new());
@@ -113,9 +116,7 @@ lazy_static::lazy_static! {
 #[command]
 pub fn tracer_start_span(request: StartSpanRequest) -> Result<String, String> {
     let span_id = uuid::Uuid::new_v4().to_string();
-    let trace_id = request
-        .trace_id
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let trace_id = request.trace_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let mut span = Span::new(
         span_id.clone(),
@@ -154,9 +155,7 @@ pub fn tracer_record_error(request: RecordErrorRequest) -> Result<(), String> {
 
 #[command]
 pub fn tracer_record_span(request: RecordSpanRequest) -> Result<(), String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     let span_status: SpanStatus = match request.span.status.as_str() {
         "ok" => SpanStatus::Ok,
@@ -217,17 +216,13 @@ pub fn tracer_record_span(request: RecordSpanRequest) -> Result<(), String> {
 
 #[command]
 pub fn tracer_list_traces(filter: TraceFilter) -> Result<Vec<TraceSummary>, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
     storage.list(&filter).map_err(|e| format!("{}", e))
 }
 
 #[command]
 pub fn tracer_get_trace(trace_id: String) -> Result<Option<TraceExport>, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
     storage.get(&trace_id).map_err(|e| format!("{}", e))
 }
 
@@ -239,9 +234,7 @@ pub fn tracer_get_span(_span_id: String) -> Result<Option<Span>, String> {
 
 #[command]
 pub fn tracer_get_metrics(trace_id: String) -> Result<Option<TraceMetrics>, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     let trace = storage.get(&trace_id).map_err(|e| format!("{}", e))?;
     match trace {
@@ -276,9 +269,7 @@ pub fn tracer_get_metrics(trace_id: String) -> Result<Option<TraceMetrics>, Stri
 
 #[command]
 pub fn tracer_export_traces(trace_ids: Vec<String>, _format: String) -> Result<Vec<u8>, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     let mut exports = Vec::new();
     for id in &trace_ids {
@@ -292,9 +283,7 @@ pub fn tracer_export_traces(trace_ids: Vec<String>, _format: String) -> Result<V
 
 #[command]
 pub fn tracer_delete_trace(trace_id: String) -> Result<(), String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
     storage.delete(&trace_id).map_err(|e| format!("{}", e))
 }
 
@@ -308,9 +297,7 @@ pub fn tracer_delete_old_traces(_older_than_days: u32) -> Result<u64, String> {
 
 #[command]
 pub fn tracer_get_bottlenecks(trace_id: String) -> Result<BottleneckResult, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     let trace = storage
         .get(&trace_id)
@@ -351,18 +338,10 @@ pub fn tracer_get_bottlenecks(trace_id: String) -> Result<BottleneckResult, Stri
         if let Some(v) = span.attributes.get("input_tokens").and_then(|v| v.as_u64()) {
             total_input += v;
         }
-        if let Some(v) = span
-            .attributes
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-        {
+        if let Some(v) = span.attributes.get("output_tokens").and_then(|v| v.as_u64()) {
             total_output += v;
         }
-        if let Some(v) = span
-            .attributes
-            .get("cache_read_tokens")
-            .and_then(|v| v.as_u64())
-        {
+        if let Some(v) = span.attributes.get("cache_read_tokens").and_then(|v| v.as_u64()) {
             total_cache += v;
         }
     }
@@ -404,20 +383,14 @@ pub fn tracer_get_bottlenecks(trace_id: String) -> Result<BottleneckResult, Stri
         })
         .collect();
 
-    Ok(BottleneckResult {
-        time_distribution,
-        token_distribution: token_items,
-        failure_modes,
-    })
+    Ok(BottleneckResult { time_distribution, token_distribution: token_items, failure_modes })
 }
 
 // ── Phase 3: Improvement suggestions ──
 
 #[command]
 pub fn tracer_generate_suggestions(trace_id: String) -> Result<Vec<SuggestionItem>, String> {
-    let storage = TRACE_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let storage = TRACE_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     let trace = storage
         .get(&trace_id)
@@ -428,11 +401,8 @@ pub fn tracer_generate_suggestions(trace_id: String) -> Result<Vec<SuggestionIte
     let mut id_counter: u32 = 0;
 
     // Check for serial tool calls that could be parallel
-    let tool_spans: Vec<&Span> = trace
-        .spans
-        .iter()
-        .filter(|s| matches!(s.span_type, SpanType::Tool))
-        .collect();
+    let tool_spans: Vec<&Span> =
+        trace.spans.iter().filter(|s| matches!(s.span_type, SpanType::Tool)).collect();
 
     if tool_spans.len() >= 2 {
         let total_tool_time: u64 = tool_spans.iter().filter_map(|s| s.duration_ms).sum();
@@ -477,11 +447,7 @@ pub fn tracer_generate_suggestions(trace_id: String) -> Result<Vec<SuggestionIte
     }
 
     // Check for long spans
-    if let Some(longest) = trace
-        .spans
-        .iter()
-        .max_by_key(|s| s.duration_ms.unwrap_or(0))
-    {
+    if let Some(longest) = trace.spans.iter().max_by_key(|s| s.duration_ms.unwrap_or(0)) {
         if let Some(dur) = longest.duration_ms {
             let total: u64 = trace.spans.iter().filter_map(|s| s.duration_ms).sum();
             if total > 0 && dur as f64 / total as f64 > 0.5 {
@@ -509,6 +475,7 @@ pub fn tracer_generate_suggestions(trace_id: String) -> Result<Vec<SuggestionIte
 
 #[command]
 pub fn tracer_submit_feedback(
+    app_state: tauri::State<'_, crate::AppState>,
     trace_id: String,
     rating: String,
     comment: Option<String>,
@@ -521,38 +488,44 @@ pub fn tracer_submit_feedback(
     };
 
     // 1. 持久化落盘
-    let mut feedback = FEEDBACK_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let mut feedback = FEEDBACK_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
     feedback.push(record);
+    // 容量限制：超过上限时丢弃最旧记录，保留最近 MAX_FEEDBACK_RECORDS 条
+    if feedback.len() > MAX_FEEDBACK_RECORDS {
+        feedback.truncate(MAX_FEEDBACK_RECORDS);
+    }
 
     let count = feedback.len();
     tracing::info!("Feedback submitted (total: {})", count);
 
     // 2. 通过 ExperiencePipeline 将反馈转为经验写入 ExperiencePool
     if let Ok(rating_val) = rating.parse::<u8>() {
-        let pipeline = super::shared_state::SHARED_PIPELINE.clone();
+        let pipeline = super::_shared_state::SHARED_PIPELINE.clone();
         let trace = trace_id.clone();
         let comment_clone = comment.clone();
         tokio::task::spawn(async move {
             let mut pipeline = pipeline.write().await;
+            pipeline.process_feedback(&trace, rating_val, comment_clone.as_deref()).await;
+            // 桥接：反馈同时驱动 Reflection→Experience 链路，
+            // 为后续接入完整 Reflector 保留数据格式兼容性
             pipeline
-                .process_feedback(&trace, rating_val, comment_clone.as_deref())
+                .bridge_feedback_to_reflection(&trace, rating_val, comment_clone.as_deref())
                 .await;
         });
     }
 
     // 3. 通过 FeedbackOrchestrator 检查是否触发自动优化
     if let Ok(rating_val) = rating.parse::<u8>() {
-        let orchestrator = super::shared_state::SHARED_ORCHESTRATOR.clone();
-        let optimizer = super::shared_state::SHARED_OPTIMIZER.clone();
+        let orchestrator = super::_shared_state::SHARED_ORCHESTRATOR.clone();
+        let optimizer = super::_shared_state::SHARED_OPTIMIZER.clone();
+        // P1: 克隆 AppState 中 Evolution 闭环所需字段的 Arc 引用，
+        // 让 spawned task 可以独立访问 trajectory_storage 和 skill_evolution_engine
+        let trajectory_storage = app_state.trajectory_storage.clone();
+        let skill_evolution_engine = app_state.skill_evolution_engine.clone();
         tokio::task::spawn(async move {
             let action = orchestrator.record_feedback(rating_val);
             match action {
-                axagent_agent::OrchestratorAction::TriggerRLTraining {
-                    reason,
-                    negative_count,
-                } => {
+                axagent_agent::OrchestratorAction::TriggerRLTraining { reason, negative_count } => {
                     tracing::info!(
                         "[FeedbackOrchestrator] TriggerRLTraining: {} ({} negatives)",
                         reason,
@@ -581,7 +554,59 @@ pub fn tracer_submit_feedback(
                         reason,
                         positive_count
                     );
-                    // TODO(Phase3): 触发技能进化评估
+                    // P1: 触发技能进化评估
+                    let skills = trajectory_storage.get_skills().await.unwrap_or_default();
+                    let trajectories =
+                        trajectory_storage.get_trajectories(Some(30)).await.unwrap_or_default();
+                    let test_refs: Vec<&axagent_trajectory::Trajectory> =
+                        trajectories.iter().collect();
+                    let mut engine = skill_evolution_engine.lock().await;
+                    // 筛选需要进化的 skill：连续失败 >=3 或 (使用次数 >=3 且成功率 <0.5)
+                    for skill in skills.iter().filter(|s| {
+                        s.consecutive_failures >= 3 || (s.total_usages >= 3 && s.success_rate < 0.5)
+                    }) {
+                        tracing::info!(
+                            skill_id = %skill.id,
+                            consecutive_failures = skill.consecutive_failures,
+                            "[FeedbackOrchestrator] 自动进化 skill"
+                        );
+                        match engine.run(skill, &test_refs).await {
+                            Some(modification)
+                                if modification
+                                    .validation_result
+                                    .as_ref()
+                                    .is_some_and(|v| v.success) =>
+                            {
+                                let mut updated = skill.clone();
+                                updated.content = modification.new_content.clone();
+                                updated.quality_score = modification.confidence;
+                                if let Err(e) = trajectory_storage.save_skill(&updated).await {
+                                    tracing::warn!(
+                                        skill_id = %skill.id,
+                                        error = %e,
+                                        "[FeedbackOrchestrator] 保存进化后的 skill 失败"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        skill_id = %skill.id,
+                                        "[FeedbackOrchestrator] skill 进化成功"
+                                    );
+                                }
+                            },
+                            Some(_) => {
+                                tracing::info!(
+                                    skill_id = %skill.id,
+                                    "[FeedbackOrchestrator] skill 进化未改善"
+                                );
+                            },
+                            None => {
+                                tracing::info!(
+                                    skill_id = %skill.id,
+                                    "[FeedbackOrchestrator] skill 进化未产生结果"
+                                );
+                            },
+                        }
+                    }
                 },
                 axagent_agent::OrchestratorAction::TriggerPoolSizeCheck { pool_size } => {
                     tracing::info!("[FeedbackOrchestrator] PoolSizeCheck: pool_size={}", pool_size);
@@ -611,17 +636,44 @@ pub fn tracer_submit_feedback(
 
 #[command]
 pub fn tracer_get_feedback(trace_id: Option<String>) -> Result<Vec<FeedbackRecord>, String> {
-    let feedback = FEEDBACK_STORAGE
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
+    let feedback = FEEDBACK_STORAGE.lock().map_err(|e| format!("Lock error: {}", e))?;
 
     if let Some(ref tid) = trace_id {
-        Ok(feedback
-            .iter()
-            .filter(|r| r.trace_id == *tid)
-            .cloned()
-            .collect())
+        Ok(feedback.iter().filter(|r| r.trace_id == *tid).cloned().collect())
     } else {
         Ok(feedback.clone())
     }
+}
+
+/// 从前端 GlobalErrorBoundary 接收前端错误并记录到 tracing 系统。
+#[derive(Debug, Deserialize)]
+pub struct FrontendErrorPayload {
+    pub message: String,
+    pub stack: String,
+    pub component_stack: Option<String>,
+    pub url: String,
+    pub timestamp: i64,
+}
+
+#[command]
+pub fn telemetry_report_error(error: FrontendErrorPayload) -> Result<(), String> {
+    tracing::error!(
+        target: "frontend_error",
+        url = %error.url,
+        timestamp = %error.timestamp,
+        "Frontend error: {} | componentStack: {} | stack: {}",
+        error.message,
+        error.component_stack.as_deref().unwrap_or(""),
+        error.stack,
+    );
+
+    // InMemoryTraceStorage 无 record_error 方法，改用 tracing 日志
+    tracing::error!(
+        target: "frontend_error",
+        error_type = "frontend_global_error",
+        message = %error.message,
+        stack = %error.stack,
+    );
+
+    Ok(())
 }

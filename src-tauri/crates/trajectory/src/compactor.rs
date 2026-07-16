@@ -62,12 +62,6 @@ impl Ord for ImportanceOrd {
     }
 }
 
-#[allow(dead_code)]
-fn estimate_token_count(text: &str) -> usize {
-    text.len().div_ceil(4)
-}
-
-#[allow(dead_code)]
 fn extract_key_terms(text: &str) -> Vec<String> {
     let stop_words: HashSet<&str> = [
         "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
@@ -84,9 +78,7 @@ fn extract_key_terms(text: &str) -> Vec<String> {
     .collect();
 
     let lowercase_text = text.to_lowercase();
-    let words: Vec<&str> = lowercase_text
-        .split(|c: char| !c.is_alphanumeric())
-        .collect();
+    let words: Vec<&str> = lowercase_text.split(|c: char| !c.is_alphanumeric()).collect();
     let mut word_freq: HashMap<String, usize> = HashMap::new();
 
     for word in words {
@@ -101,7 +93,6 @@ fn extract_key_terms(text: &str) -> Vec<String> {
     entries.into_iter().take(20).map(|(w, _)| w).collect()
 }
 
-#[allow(dead_code)]
 fn score_message_importance(message: &MessageRecord) -> MessageImportance {
     let mut score: f64 = 0.0;
     let mut reasons: Vec<String> = Vec::new();
@@ -147,14 +138,9 @@ fn score_message_importance(message: &MessageRecord) -> MessageImportance {
         reasons.push("包含代码响应".to_string());
     }
 
-    MessageImportance {
-        message: message.clone(),
-        score,
-        reasons,
-    }
+    MessageImportance { message: message.clone(), score, reasons }
 }
 
-#[allow(dead_code)]
 pub struct SessionCompactor {
     preserve_top_n: usize,
     min_importance_score: f64,
@@ -166,13 +152,9 @@ impl Default for SessionCompactor {
     }
 }
 
-#[allow(dead_code)]
 impl SessionCompactor {
     pub fn new() -> Self {
-        Self {
-            preserve_top_n: 50,
-            min_importance_score: 1.0,
-        }
+        Self { preserve_top_n: 50, min_importance_score: 1.0 }
     }
 
     pub fn with_preserve_count(mut self, n: usize) -> Self {
@@ -190,11 +172,8 @@ impl SessionCompactor {
     }
 
     pub fn extract_entities(&self, messages: &[MessageRecord]) -> Vec<String> {
-        let all_content: String = messages
-            .iter()
-            .map(|m| m.content.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let all_content: String =
+            messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>().join(" ");
 
         extract_key_terms(&all_content)
     }
@@ -244,12 +223,7 @@ impl SessionCompactor {
         if !integrity.is_valid {
             tracing::warn!(
                 "Compression integrity check failed: {:?}",
-                integrity
-                    .checks
-                    .iter()
-                    .filter(|c| !c.passed)
-                    .map(|c| &c.name)
-                    .collect::<Vec<_>>()
+                integrity.checks.iter().filter(|c| !c.passed).map(|c| &c.name).collect::<Vec<_>>()
             );
         }
 
@@ -391,13 +365,7 @@ pub struct IntegrityCheckResult {
     pub checks: Vec<IntegrityCheck>,
 }
 
-/// A single integrity check result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IntegrityCheck {
-    pub name: String,
-    pub passed: bool,
-    pub detail: String,
-}
+pub use axagent_harness::IntegrityCheck;
 
 /// Verify the integrity of a compressed session against the original.
 ///
@@ -416,9 +384,7 @@ pub fn verify_compression_integrity(
     let mut checks = Vec::new();
 
     // Check 1: Message ordering — timestamps should be non-decreasing
-    let ordering_ok = compressed
-        .windows(2)
-        .all(|w| w[0].timestamp <= w[1].timestamp);
+    let ordering_ok = compressed.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
     checks.push(IntegrityCheck {
         name: "message_ordering".to_string(),
         passed: ordering_ok,
@@ -431,11 +397,8 @@ pub fn verify_compression_integrity(
 
     // Check 2: Key entity preservation — at least 50% of key entities should appear in compressed
     if !key_entities.is_empty() {
-        let compressed_text: String = compressed
-            .iter()
-            .map(|m| m.content.to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let compressed_text: String =
+            compressed.iter().map(|m| m.content.to_lowercase()).collect::<Vec<_>>().join(" ");
         let preserved_entities: Vec<&String> = key_entities
             .iter()
             .filter(|entity| compressed_text.contains(&entity.to_lowercase()))

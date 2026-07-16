@@ -3,6 +3,7 @@
 import { ExpertSelector } from "@/components/chat/ExpertSelector";
 import { ModelSelect } from "@/components/shared/ModelSelect";
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import {
   useAgentStore,
   useKnowledgeStore,
@@ -13,7 +14,7 @@ import {
 import { usePromptTemplateStore } from "@/stores";
 import { useExpertStore } from "@/stores/feature/expertStore";
 import type { CreateAgentProfileInput, PromptTemplate } from "@/types";
-import { Button, Divider, Input, InputNumber, message, Modal, Select, Tag, theme } from "antd";
+import { Button, Divider, Input, InputNumber, Modal, Select, Tag, theme } from "antd";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AIAssistButton, useNodeAIAssist } from "../../Hooks";
@@ -206,17 +207,15 @@ export const AgentPropertyPanel: React.FC<AgentPropertyPanelProps> = ({
       loadAgentProfiles();
     }
     const roles = getAllRoles();
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setGlobalRoles(roles.map((r) => ({ id: r.id, name: r.name })));
-  }, [agentProfilesLoaded, loadAgentProfiles, getAllRoles]);
+    setTimeout(() => setGlobalRoles(roles.map((r) => ({ id: r.id, name: r.name }))), 0);
+  }, [agentProfilesLoaded, loadAgentProfiles, getAllRoles, setGlobalRoles]);
 
   // 从已选 profile 中恢复角色选择（独立 effect，确保 selectedExpert 就绪后同步）
   useEffect(() => {
     if (selectedExpert?.agentRole) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setSelectedRoleId(selectedExpert.agentRole);
+      setTimeout(() => setSelectedRoleId(selectedExpert.agentRole), 0);
     }
-  }, [selectedExpert?.agentRole]);
+  }, [selectedExpert?.agentRole, setSelectedRoleId]);
 
   useEffect(() => {
     if (toolGroups.length === 0) {
@@ -891,7 +890,7 @@ export const AgentPropertyPanel: React.FC<AgentPropertyPanelProps> = ({
                       rows={4}
                       style={{
                         width: "100%",
-                        fontFamily: "monospace",
+                        fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)",
                         fontSize: 11,
                       }}
                       placeholder={t("workflow.props.toolParametersPlaceholder")}
@@ -1072,7 +1071,7 @@ export const AgentPropertyPanel: React.FC<AgentPropertyPanelProps> = ({
           value={promptEditor.prompt}
           onChange={(e) => setPromptEditor((prev) => ({ ...prev, prompt: e.target.value }))}
           rows={12}
-          style={{ fontFamily: "monospace", fontSize: 13 }}
+          style={{ fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)", fontSize: 13 }}
         />
       </Modal>
 

@@ -8,11 +8,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axagent_core::file_authorizer::FileAuthorizer;
-use axagent_core::vector_store::VectorStore;
 use axagent_runtime::harness::RuntimeHarness;
+use axagent_search::vector_store::VectorStore;
+use axagent_storage::file_authorizer::FileAuthorizer;
 
-#[allow(dead_code)]
 pub struct InfraState {
     /// Harness 容器（统一管理核心基础设施注入）
     pub harness: RuntimeHarness,
@@ -22,7 +21,6 @@ pub struct InfraState {
     pub app_data_dir: PathBuf,
 }
 
-#[allow(dead_code)]
 impl InfraState {
     pub fn new(
         harness: RuntimeHarness,
@@ -31,12 +29,6 @@ impl InfraState {
         file_authorizer: Arc<FileAuthorizer>,
         app_data_dir: PathBuf,
     ) -> Self {
-        Self {
-            harness,
-            vector_store,
-            indexing_semaphore,
-            file_authorizer,
-            app_data_dir,
-        }
+        Self { harness, vector_store, indexing_semaphore, file_authorizer, app_data_dir }
     }
 }

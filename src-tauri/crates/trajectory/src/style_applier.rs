@@ -19,9 +19,6 @@ static MULTI_LINE_COMMENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/\*[\s\S]*?\*/").expect("MULTI_LINE_COMMENT_RE is valid"));
 static HEADING_MARKUP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#+\s+").expect("HEADING_MARKUP_RE is valid"));
-#[allow(dead_code)]
-static BOLD_HEADERS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+)$").expect("BOLD_HEADERS_RE is valid"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeStyleTemplate {
@@ -39,13 +36,8 @@ pub struct StylePattern {
     pub usage_count: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum StylePatternType {
-    Naming,
-    Formatting,
-    Structure,
-    Comment,
-}
+// StylePatternType 权威定义在 axagent-harness（多 Idiom 变体，默认序列化一致），此处 re-export 复用。
+pub use axagent_harness::StylePatternType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeTemplate {
@@ -444,11 +436,7 @@ impl StyleApplier {
     }
 
     pub fn create_template(&self, name: &str, patterns: Vec<StylePattern>) -> CodeStyleTemplate {
-        CodeStyleTemplate {
-            name: name.to_string(),
-            patterns,
-            templates: Vec::new(),
-        }
+        CodeStyleTemplate { name: name.to_string(), patterns, templates: Vec::new() }
     }
 
     pub fn apply_template(&self, code: &str, template: &CodeStyleTemplate) -> String {
@@ -481,85 +469,5 @@ impl StyleApplier {
 impl Default for StyleApplier {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) struct DocumentStyleApplicator {
-    pub profile: DocumentStyleProfile,
-}
-
-#[allow(dead_code)]
-impl DocumentStyleApplicator {
-    pub fn new(profile: DocumentStyleProfile) -> Self {
-        Self { profile }
-    }
-
-    pub fn apply_to_message(&self, message: &str) -> String {
-        let mut result = message.to_string();
-
-        result = self.apply_formatting(&result);
-        result = self.apply_structure(&result);
-
-        result
-    }
-
-    fn apply_formatting(&self, content: &str) -> String {
-        match self.profile.preferred_format {
-            DocumentFormat::Markdown => self.apply_markdown_formatting(content),
-            DocumentFormat::Structured => self.apply_structured_formatting(content),
-            DocumentFormat::PlainText => content.to_string(),
-        }
-    }
-
-    fn apply_markdown_formatting(&self, content: &str) -> String {
-        let mut result = content.to_string();
-
-        if self.profile.formality_level > 0.7 && !result.contains("**") {
-            result = self.make_bold_headers(&result);
-        }
-
-        result
-    }
-
-    fn apply_structured_formatting(&self, content: &str) -> String {
-        let mut result = Vec::new();
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('-') && !trimmed.starts_with('*') {
-                result.push(format!("- {}", trimmed));
-            } else {
-                result.push(line.to_string());
-            }
-        }
-
-        result.join("\n")
-    }
-
-    fn apply_structure(&self, content: &str) -> String {
-        if self.profile.structure_level < 0.3 {
-            return content.to_string();
-        }
-
-        let lines: Vec<&str> = content.lines().collect();
-
-        if lines.len() > 3 && !lines[0].starts_with('#') {
-            let title = lines[0];
-            let formatted_title = format!("# {}", title);
-            return format!("{}\n{}", formatted_title, content);
-        }
-
-        content.to_string()
-    }
-
-    fn make_bold_headers(&self, content: &str) -> String {
-        BOLD_HEADERS_RE
-            .replace_all(content, |caps: &regex::Captures| {
-                let hashes = &caps[1];
-                let title = &caps[2];
-                format!("{} **{}**", hashes, title)
-            })
-            .to_string()
     }
 }

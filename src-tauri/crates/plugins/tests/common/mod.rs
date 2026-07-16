@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! 测试工具和 fixture 生成器。
+//!
+//! 多个 test binary 共享同一份工具模块,但每个 test 只用其中一部分,
+//! 因此允许 `common` 模块内出现未使用的辅助函数。
+
+#![allow(dead_code)]
 
 use axagent_plugins::PluginManifest;
 use serde_json::json;
@@ -13,10 +18,8 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("plugin-test-{label}-{nanos}"));
         std::fs::create_dir_all(&path).expect("failed to create temp dir");
         TempDir { path }
@@ -32,7 +35,6 @@ impl TempDir {
     }
 
     /// 写入一个恶意 plugin.json（语法错误或 JSON 不合法）。
-    #[allow(dead_code)]
     pub fn write_malformed_plugin_json(&self) -> PathBuf {
         let plugin_dir = self.path.join("malformed-plugin");
         std::fs::create_dir_all(&plugin_dir).expect("failed to create malformed dir");
@@ -50,7 +52,6 @@ impl Drop for TempDir {
 }
 
 /// 生成一个最小有效的 plugin.json content
-#[allow(dead_code)]
 pub fn minimal_plugin_json(name: &str, version: &str) -> String {
     let json = json!({
         "name": name,
@@ -66,7 +67,6 @@ pub fn minimal_plugin_json(name: &str, version: &str) -> String {
 }
 
 /// 尝试从 fixture 目录加载 manifest 并返回 result。
-#[allow(dead_code)]
 pub fn load_manifest(dir: &Path) -> Result<PluginManifest, axagent_plugins::PluginError> {
     axagent_plugins::load_plugin_from_directory(dir)
 }

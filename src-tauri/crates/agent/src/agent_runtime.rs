@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use axagent_runtime_core::{
-    ApiClient, ConversationRuntime, PermissionMode, PermissionPolicy, Session, ToolExecutor,
-};
+use axagent_harness::SharedFeatureFlagProvider;
+use axagent_harness::runtime_types::conversation::ConversationRuntimeHost;
+use axagent_harness::runtime_types::permissions::PermissionPrompter;
+use axagent_harness::runtime_types::session::Session;
 use tokio::sync::broadcast;
 
 use crate::proactive_mode::ProactiveMode;
@@ -43,6 +44,7 @@ pub struct AgentRuntimeConfig {
     pub system_prompt: String,
     pub max_iterations: usize,
     pub timeout_secs: u64,
+    pub permission_prompter: Option<Box<dyn PermissionPrompter>>,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -50,106 +52,41 @@ impl Default for AgentRuntimeConfig {
         Self {
             role: "executor".to_string(),
             system_prompt: String::new(),
-            max_iterations: 50,
+            max_iterations: axagent_harness::constants::DEFAULT_MAX_ITERATIONS,
             timeout_secs: 300,
+            permission_prompter: None,
         }
     }
 }
 
-pub struct AgentRuntime<C, T>
-where
-    C: ApiClient + Send,
-    T: ToolExecutor + Send + 'static,
-{
+pub struct AgentRuntime {
     session: Session,
-    conversation_runtime: ConversationRuntime<C, T>,
+    conversation_runtime: Box<dyn ConversationRuntimeHost>,
     config: AgentRuntimeConfig,
     event_sender: broadcast::Sender<AgentEvent>,
     /// 主动模式（可选）
     proactive: Option<ProactiveMode>,
 }
 
-impl<C, T> AgentRuntime<C, T>
-where
-    C: ApiClient + Send,
-    T: ToolExecutor + Send + 'static,
-{
+impl AgentRuntime {
     pub fn new(
         config: AgentRuntimeConfig,
         session: Session,
-        api_client: C,
-        tool_executor: T,
+        runtime_host: Box<dyn ConversationRuntimeHost>,
+        feature_flags: SharedFeatureFlagProvider,
     ) -> Self {
         let (event_sender, _) = broadcast::channel(100);
 
-        let permission_policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite);
-
-        // Fork session 重建：检查是否有父 agent 的 fork 上下文
-        let mut forked_session = session.clone();
-        let system_prompts = if let Some(fork_data) =
-            axagent_runtime_core::fork_bridge::take_fork_session(&forked_session.session_id)
-        {
-            let mut sp = fork_data.parent_system_prompt;
-            if let Some(child_sp) = fork_data.child_system_prompt {
-                sp.push(child_sp);
-            }
-            if !fork_data.parent_messages_json.is_empty()
-                && let Ok(parent_msgs) = serde_json::from_str::<
-                    Vec<axagent_runtime_core::ConversationMessage>,
-                >(&fork_data.parent_messages_json)
-            {
-                forked_session.messages = parent_msgs;
-            }
-            sp
-        } else if config.system_prompt.is_empty() {
-            let personality_prompt = crate::personality::PersonalityManager::get_active()
-                .ok()
-                .flatten()
-                .map(|p| p.system_prompt_injection())
-                .unwrap_or_default();
-            if personality_prompt.is_empty() {
-                Vec::new()
-            } else {
-                vec![personality_prompt]
-            }
-        } else {
-            let personality_prompt = crate::personality::PersonalityManager::get_active()
-                .ok()
-                .flatten()
-                .map(|p| p.system_prompt_injection())
-                .unwrap_or_default();
-            if personality_prompt.is_empty() {
-                vec![config.system_prompt.clone()]
-            } else {
-                vec![personality_prompt, config.system_prompt.clone()]
-            }
-        };
-
-        let conversation_runtime = ConversationRuntime::new(
-            forked_session,
-            api_client,
-            tool_executor,
-            permission_policy,
-            system_prompts,
-        )
-        .with_max_iterations(config.max_iterations);
-
         // 根据 feature flag 启用主动模式
-        let proactive = if ProactiveMode::is_enabled() {
-            let mut pm = ProactiveMode::new();
+        let proactive = if ProactiveMode::is_enabled_static(&*feature_flags) {
+            let mut pm = ProactiveMode::new(feature_flags.clone());
             pm.activate();
             Some(pm)
         } else {
             None
         };
 
-        Self {
-            session,
-            conversation_runtime,
-            config,
-            event_sender,
-            proactive,
-        }
+        Self { session, conversation_runtime: runtime_host, config, event_sender, proactive }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -215,7 +152,14 @@ where
             },
         }
 
-        let preprocessed = crate::slash_command::apply_slash_command_for_agent(input);
+        // 加载激活的人格并注入到系统提示词
+        let personality_prompt = crate::personality::PersonalityManager::get_active()
+            .ok()
+            .flatten()
+            .map(|p| p.system_prompt_injection());
+
+        let processor = crate::noop_kit::NoopSlashCommandProcessor;
+        let preprocessed = crate::slash_command::apply_slash_command_for_agent(input, &processor);
 
         // 主动模式：检查是否应该注入 tick
         let effective_input = if let Some(ref mut proactive) = self.proactive {
@@ -231,7 +175,21 @@ where
             preprocessed.modified_text
         };
 
-        let result = self.conversation_runtime.run_turn(&effective_input, None);
+        // 将人格内容注入到 effective_input 之前（作为系统指令段）
+        let effective_input = match &personality_prompt {
+            Some(p) => format!("{}\n\n{}", p, effective_input),
+            None => effective_input,
+        };
+
+        // Take ownership of the prompter so the reference doesn't borrow self.config
+        // while self.conversation_runtime is simultaneously borrowed by run_turn.
+        let mut prompter_box = self.config.permission_prompter.take();
+        let result = if let Some(ref mut p) = prompter_box {
+            self.conversation_runtime.run_turn(&effective_input, Some(&mut **p))
+        } else {
+            self.conversation_runtime.run_turn(&effective_input, None)
+        };
+        self.config.permission_prompter = prompter_box;
 
         if let Some(ref mut proactive) = self.proactive {
             proactive.resume();
@@ -246,16 +204,14 @@ where
                         self.config.max_iterations
                     );
                 }
-                self.emit(AgentEvent::TurnCompleted {
-                    iteration: summary.iterations,
-                });
+                self.emit(AgentEvent::TurnCompleted { iteration: summary.iterations });
 
                 let response = summary
                     .assistant_messages
                     .last()
                     .and_then(|msg| {
                         msg.blocks.iter().find_map(|block| {
-                            if let axagent_runtime_core::ContentBlock::Text { text } = block {
+                            if let axagent_harness::ContentBlock::Text { text } = block {
                                 Some(text.clone())
                             } else {
                                 None
@@ -266,19 +222,13 @@ where
 
                 let tool_call_count = summary.tool_results.len();
 
-                Ok(AgentOutput {
-                    response,
-                    iterations: summary.iterations,
-                    tool_call_count,
-                })
+                Ok(AgentOutput { response, iterations: summary.iterations, tool_call_count })
             },
             Err(e) => {
                 if let Some(ref mut proactive) = self.proactive {
                     proactive.on_api_error();
                 }
-                self.emit(AgentEvent::Error {
-                    error: e.to_string(),
-                });
+                self.emit(AgentEvent::Error { error: e.to_string() });
                 Err(AgentRuntimeError::RuntimeError(format!(
                     "Agent '{}' error (timeout_secs={}): {}",
                     self.config.role, self.config.timeout_secs, e
@@ -322,11 +272,7 @@ mod tests {
 
     #[test]
     fn test_agent_output_zero_values() {
-        let output = AgentOutput {
-            response: String::new(),
-            iterations: 0,
-            tool_call_count: 0,
-        };
+        let output = AgentOutput { response: String::new(), iterations: 0, tool_call_count: 0 };
         assert!(output.response.is_empty());
         assert_eq!(output.iterations, 0);
         assert_eq!(output.tool_call_count, 0);
@@ -348,6 +294,7 @@ mod tests {
             system_prompt: "You are a planner".to_string(),
             max_iterations: 100,
             timeout_secs: 600,
+            permission_prompter: None,
         };
         assert_eq!(config.role, "planner");
         assert_eq!(config.system_prompt, "You are a planner");
@@ -374,10 +321,7 @@ mod tests {
             tool_use_id: "id-1".to_string(),
         };
         match &event {
-            AgentEvent::ToolUse {
-                tool_name,
-                tool_use_id,
-            } => {
+            AgentEvent::ToolUse { tool_name, tool_use_id } => {
                 assert_eq!(tool_name, "read_file");
                 assert_eq!(tool_use_id, "id-1");
             },
@@ -387,15 +331,9 @@ mod tests {
 
     #[test]
     fn test_agent_event_tool_result() {
-        let event = AgentEvent::ToolResult {
-            tool_use_id: "id-1".to_string(),
-            is_error: false,
-        };
+        let event = AgentEvent::ToolResult { tool_use_id: "id-1".to_string(), is_error: false };
         match &event {
-            AgentEvent::ToolResult {
-                tool_use_id,
-                is_error,
-            } => {
+            AgentEvent::ToolResult { tool_use_id, is_error } => {
                 assert_eq!(tool_use_id, "id-1");
                 assert!(!is_error);
             },
@@ -405,10 +343,7 @@ mod tests {
 
     #[test]
     fn test_agent_event_tool_result_error() {
-        let event = AgentEvent::ToolResult {
-            tool_use_id: "id-2".to_string(),
-            is_error: true,
-        };
+        let event = AgentEvent::ToolResult { tool_use_id: "id-2".to_string(), is_error: true };
         match &event {
             AgentEvent::ToolResult { is_error, .. } => {
                 assert!(is_error);
@@ -419,9 +354,7 @@ mod tests {
 
     #[test]
     fn test_agent_event_error() {
-        let event = AgentEvent::Error {
-            error: "something failed".to_string(),
-        };
+        let event = AgentEvent::Error { error: "something failed".to_string() };
         match &event {
             AgentEvent::Error { error } => {
                 assert_eq!(error, "something failed");
@@ -456,11 +389,8 @@ mod tests {
 
     #[test]
     fn test_agent_output_clone() {
-        let output = AgentOutput {
-            response: "clone me".to_string(),
-            iterations: 2,
-            tool_call_count: 1,
-        };
+        let output =
+            AgentOutput { response: "clone me".to_string(), iterations: 2, tool_call_count: 1 };
         let cloned = output.clone();
         assert_eq!(cloned.response, "clone me");
         assert_eq!(cloned.iterations, 2);
@@ -469,11 +399,8 @@ mod tests {
 
     #[test]
     fn test_agent_output_debug() {
-        let output = AgentOutput {
-            response: "debug".to_string(),
-            iterations: 1,
-            tool_call_count: 0,
-        };
+        let output =
+            AgentOutput { response: "debug".to_string(), iterations: 1, tool_call_count: 0 };
         let debug_str = format!("{:?}", output);
         assert!(debug_str.contains("debug"));
     }
@@ -518,11 +445,7 @@ mod tests {
 
     #[test]
     fn test_agent_output_default_response() {
-        let output = AgentOutput {
-            response: String::new(),
-            iterations: 0,
-            tool_call_count: 0,
-        };
+        let output = AgentOutput { response: String::new(), iterations: 0, tool_call_count: 0 };
         assert!(output.response.is_empty());
         assert_eq!(output.iterations, 0);
         assert_eq!(output.tool_call_count, 0);
@@ -534,11 +457,7 @@ mod tests {
             tool_name: "write_file".to_string(),
             tool_use_id: "tool-123".to_string(),
         };
-        if let AgentEvent::ToolUse {
-            tool_name,
-            tool_use_id,
-        } = event
-        {
+        if let AgentEvent::ToolUse { tool_name, tool_use_id } = event {
             assert_eq!(tool_name, "write_file");
             assert_eq!(tool_use_id, "tool-123");
         }
@@ -546,15 +465,8 @@ mod tests {
 
     #[test]
     fn test_agent_event_tool_result_fields() {
-        let event = AgentEvent::ToolResult {
-            tool_use_id: "tool-456".to_string(),
-            is_error: true,
-        };
-        if let AgentEvent::ToolResult {
-            tool_use_id,
-            is_error,
-        } = event
-        {
+        let event = AgentEvent::ToolResult { tool_use_id: "tool-456".to_string(), is_error: true };
+        if let AgentEvent::ToolResult { tool_use_id, is_error } = event {
             assert_eq!(tool_use_id, "tool-456");
             assert!(is_error);
         }
@@ -562,9 +474,7 @@ mod tests {
 
     #[test]
     fn test_agent_event_error_field() {
-        let event = AgentEvent::Error {
-            error: "API timeout".to_string(),
-        };
+        let event = AgentEvent::Error { error: "API timeout".to_string() };
         if let AgentEvent::Error { error } = event {
             assert_eq!(error, "API timeout");
         }
@@ -602,11 +512,8 @@ mod tests {
 
     #[test]
     fn test_agent_output_clone_equality() {
-        let output = AgentOutput {
-            response: "hello".to_string(),
-            iterations: 3,
-            tool_call_count: 2,
-        };
+        let output =
+            AgentOutput { response: "hello".to_string(), iterations: 3, tool_call_count: 2 };
         let cloned = output.clone();
         assert_eq!(cloned.response, output.response);
         assert_eq!(cloned.iterations, output.iterations);
@@ -615,11 +522,8 @@ mod tests {
 
     #[test]
     fn test_agent_output_debug_format() {
-        let output = AgentOutput {
-            response: "test".to_string(),
-            iterations: 1,
-            tool_call_count: 0,
-        };
+        let output =
+            AgentOutput { response: "test".to_string(), iterations: 1, tool_call_count: 0 };
         let debug = format!("{:?}", output);
         assert!(debug.contains("test"));
         assert!(debug.contains("response"));
@@ -630,17 +534,9 @@ mod tests {
         let events = vec![
             AgentEvent::TurnStarted { iteration: 0 },
             AgentEvent::TurnCompleted { iteration: 1 },
-            AgentEvent::ToolUse {
-                tool_name: "t".to_string(),
-                tool_use_id: "id".to_string(),
-            },
-            AgentEvent::ToolResult {
-                tool_use_id: "id".to_string(),
-                is_error: false,
-            },
-            AgentEvent::Error {
-                error: "e".to_string(),
-            },
+            AgentEvent::ToolUse { tool_name: "t".to_string(), tool_use_id: "id".to_string() },
+            AgentEvent::ToolResult { tool_use_id: "id".to_string(), is_error: false },
+            AgentEvent::Error { error: "e".to_string() },
             AgentEvent::ProactiveTick,
         ];
         let cloned = events.clone();
@@ -664,6 +560,7 @@ mod tests {
             system_prompt: "Plan tasks".to_string(),
             max_iterations: 100,
             timeout_secs: 600,
+            permission_prompter: None,
         };
         assert_eq!(config.role, "planner");
         assert_eq!(config.system_prompt, "Plan tasks");

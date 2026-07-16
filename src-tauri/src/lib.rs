@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 // SPDX-License-Identifier: AGPL-3.0-only
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::collapsible_if)]
@@ -11,17 +10,21 @@ mod context_manager;
 mod index_queue;
 mod indexing;
 mod indexing_triggers;
-mod init;
+pub mod init;
+pub use init::{create_app_state, init_database_with_dir};
 mod knowledge_integration;
 mod memory_extract;
 
 #[macro_use]
 mod register_commands;
 
-mod paths;
+pub mod paths;
+pub use paths::axagent_home;
 mod semantic_cache;
 mod smart_router;
 pub mod state;
+
+#[macro_use]
 mod util;
 
 #[cfg(not(mobile))]
@@ -40,10 +43,46 @@ mod windows_utils;
 
 #[allow(clippy::disallowed_types)]
 mod app_state;
+mod config_validator;
 
 use tauri::{Emitter, Manager};
 
 pub use app_state::AppState;
+
+/// 在独立线程中创建 current_thread tokio runtime 并执行 async 任务。
+///
+/// 消除 setup 阶段 7 处重复的 `Builder::new_current_thread().enable_all().build()` 模式。
+/// 不能在 Tauri 的 tokio runtime 内直接 block_on，需要在独立线程+独立 runtime 中执行。
+fn spawn_block_on<F, T>(task_name: &'static str, f: F) -> std::thread::Result<T>
+where
+    F: Send + 'static + std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let msg = format!("Fatal: tokio runtime creation failed for {task_name}: {e}");
+                // m6: 非 Android 平台 report_fatal_error 可能为空实现，
+                // 额外写入 crash 日志文件确保崩溃原因可追溯。
+                android_utils::report_fatal_error(&msg);
+                #[cfg(not(target_os = "android"))]
+                {
+                    eprintln!("{msg}");
+                    if let Ok(mut log_dir) =
+                        std::env::var("APPDATA").or_else(|_| std::env::var("HOME"))
+                    {
+                        log_dir.push_str("/axagent-crash.log");
+                        let _ = std::fs::write(&log_dir, &msg);
+                    }
+                }
+                panic!("{msg}");
+            },
+        };
+        rt.block_on(f)
+    })
+    .join()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -84,6 +123,9 @@ pub fn run() {
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
             )
+            .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+                "%Y-%m-%dT%H:%M:%S%.3f%z".into(),
+            ))
             .init();
     }
 
@@ -118,13 +160,8 @@ pub fn run() {
     }
 
     // ── TLS crypto provider ──
-    if rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
-        let ring_ok = rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_ok();
+    if rustls::crypto::aws_lc_rs::default_provider().install_default().is_err() {
+        let ring_ok = rustls::crypto::ring::default_provider().install_default().is_ok();
         if !ring_ok {
             #[cfg(target_os = "android")]
             tracing::error!(
@@ -191,20 +228,14 @@ pub fn run() {
 
             android_utils::mark_startup_phase("db_init_start");
 
-            let db_result = match std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new()
-                    .or_else(|e| {
-                        tracing::warn!("Failed to create multi-threaded runtime for DB init: {} — falling back to current-thread", e);
-                        tokio::runtime::Builder::new_current_thread().enable_all().build()
-                    })
-                    .unwrap_or_else(|e| {
-                        android_utils::report_fatal_error(&format!("Failed to create db init runtime: {}", e));
-                        panic!("Fatal: db init runtime creation failed: {}", e);
-                    });
-                rt.block_on(init::init_database_with_dir(app_dir))
-            }).join() {
-                Ok(Ok(result)) => result,
-                Ok(Err(e)) => {
+            // 直接使用 Tauri 主 runtime 初始化数据库（无需 spawn_block_on）。
+            // sqlx 连接池的 background task 必须创建在长寿命 runtime 上，否则
+            //   spawn_block_on 的临时 current_thread runtime 被 drop 后，连接池
+            //   内部任务孤儿化 → 后续 acquire() 触发 acquire_timeout(15s) 超时，
+            //   精确导致启动时 15 秒空白。
+            let db_result = match tauri::async_runtime::block_on(init::init_database_with_dir(app_dir.clone())) {
+                Ok(result) => result,
+                Err(e) => {
                     tracing::error!("Database initialization failed: {}", e);
                     android_utils::report_fatal_error(&format!("Database init failed: {}", e));
                     #[cfg(target_os = "windows")]
@@ -213,39 +244,17 @@ pub fn run() {
                     }
                     panic!("Fatal: database initialization failed: {}", e);
                 }
-                Err(e) => {
-                    tracing::error!("DB init thread panicked: {:?}", e);
-                    android_utils::report_fatal_error(&format!("DB init thread panicked: {:?}", e));
-                    panic!("Fatal: DB init thread panicked: {:?}", e);
-                }
             };
 
             android_utils::mark_startup_phase("db_init_done");
 
-            // 在独立线程中运行初始化，避免在 Tauri 的 tokio runtime 内创建嵌套 Runtime
             android_utils::mark_startup_phase("state_init_start");
-            let state = match std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new()
-                    .or_else(|e| {
-                        tracing::warn!("Failed to create multi-threaded runtime for state init: {} — falling back to current-thread", e);
-                        tokio::runtime::Builder::new_current_thread().enable_all().build()
-                    })
-                    .unwrap_or_else(|e| {
-                        android_utils::report_fatal_error(&format!("Failed to create state init runtime: {}", e));
-                        panic!("Fatal: state init runtime creation failed: {}", e);
-                    });
-                rt.block_on(init::state::create_app_state(db_result))
-            }).join() {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
+            let state = match tauri::async_runtime::block_on(init::state::create_app_state(db_result)) {
+                Ok(s) => s,
+                Err(e) => {
                     tracing::error!("App state init returned error: {}", e);
                     android_utils::report_fatal_error(&format!("App state init failed: {}", e));
                     return Ok(());
-                }
-                Err(e) => {
-                    tracing::error!("App state init thread panicked: {:?}", e);
-                    android_utils::report_fatal_error(&format!("App state init thread panicked: {:?}", e));
-                    panic!("Fatal: App state init thread panicked: {:?}", e);
                 }
             };
 
@@ -256,26 +265,33 @@ pub fn run() {
             let state = app.state::<AppState>();
             let sea_db = state.harness.db().clone();
 
-            let sea_db2 = sea_db.clone();
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new()
-                    .or_else(|e| {
-                        tracing::warn!("Failed to create multi-threaded runtime for session reset: {} — falling back to current-thread", e);
-                        tokio::runtime::Builder::new_current_thread().enable_all().build()
-                    })
-                    .unwrap_or_else(|e| {
-                        android_utils::report_fatal_error(&format!("Failed to create session reset runtime: {}", e));
-                        panic!("Fatal: session reset runtime creation failed: {}", e);
-                    });
-                rt.block_on(async {
-                    let _ = axagent_core::repo::agent_session::reset_running_sessions(&sea_db2).await;
-                });
-            }).join().unwrap_or_else(|e| {
-                tracing::error!("Session reset thread panicked: {:?}", e);
-            });
+            // 直接在 Tauri 主 runtime 上 reset 会话（同上：避免连接池跨 runtime 孤儿化）
+            if let Err(e) = tauri::async_runtime::block_on(async {
+                axagent_dao::repo::agent_session::reset_running_sessions(&sea_db).await
+            }) {
+                tracing::error!("Session reset failed: {:?}", e);
+            }
 
             // Initialize pricing configuration from pricing.toml
             commands::agent::init_pricing_config(app.handle());
+
+            // 注入 Orchestrator 流式报告器（绑定 AppHandle 以便推送事件到前端）
+            {
+                let reporter = commands::orchestrator::create_stream_reporter(app.handle().clone());
+                let stream_reporter = state.stream_reporter.clone();
+                tauri::async_runtime::block_on(async {
+                    *stream_reporter.write().await = Some(reporter);
+                });
+            }
+
+            // m7: validate agent_roles.yaml schema at startup
+            {
+                let config_dir = app_dir.join("config");
+                let roles_path = config_dir.join("agent_roles.yaml");
+                if roles_path.exists() {
+                    config_validator::validate_agent_roles(&roles_path.to_string_lossy());
+                }
+            }
 
             if let Some(home) = dirs::home_dir() {
                 let user_md_path = home.join(".axinvest").join("USER.md");
@@ -283,23 +299,13 @@ pub fn run() {
                     if let Ok(content) = std::fs::read_to_string(&user_md_path) {
                         if let Some(profile) = axagent_trajectory::UserProfile::from_user_md(&content) {
                             let user_profile = state.user_profile.clone();
-                            std::thread::spawn(move || {
-                                let rt = tokio::runtime::Runtime::new()
-                                    .or_else(|e| {
-                                        tracing::warn!("Failed to create multi-threaded runtime for user profile: {} — falling back to current-thread", e);
-                                        tokio::runtime::Builder::new_current_thread().enable_all().build()
-                                    })
-                                    .unwrap_or_else(|e| {
-                                        android_utils::report_fatal_error(&format!("Failed to create tokio runtime: {}", e));
-                                        panic!("Fatal: user profile runtime creation failed: {}", e);
-                                    });
-                                rt.block_on(async {
-                                    let mut p = user_profile.write().await;
-                                    *p = profile;
-                                    tracing::info!("[user-profile] Loaded profile from USER.md ({} preferences, {} expertise domains)",
-                                        p.preferences.len(), p.expertise.len());
-                                });
-                            }).join().unwrap_or_else(|e| {
+                            spawn_block_on("user_profile", async move {
+                                let mut p = user_profile.write().await;
+                                *p = profile;
+                                tracing::info!("[user-profile] Loaded profile from USER.md ({} preferences, {} expertise domains)",
+                                    p.preferences.len(), p.expertise.len());
+                            })
+                            .unwrap_or_else(|e| {
                                 tracing::error!("User profile thread panicked: {:?}", e);
                             });
                         }
@@ -311,49 +317,39 @@ pub fn run() {
                 if !persisted.is_empty() {
                     let pattern_count = persisted.len();
                     let pattern_learner = state.pattern_learner.clone();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Runtime::new()
-                            .or_else(|e| {
-                                tracing::warn!("Failed to create multi-threaded runtime for pattern learner: {} — falling back to current-thread", e);
-                                tokio::runtime::Builder::new_current_thread().enable_all().build()
-                            })
-                            .unwrap_or_else(|e| {
-                                android_utils::report_fatal_error(&format!("Failed to create tokio runtime: {}", e));
-                                panic!("Fatal: pattern learner runtime creation failed: {}", e);
+                    spawn_block_on("pattern_learner", async move {
+                        let mut pl = pattern_learner.write().await;
+                        for pattern in &persisted {
+                            pl.learn_from_trajectory(&axagent_trajectory::Trajectory {
+                                id: pattern.id.clone(),
+                                session_id: String::new(),
+                                user_id: String::new(),
+                                topic: pattern.name.clone(),
+                                summary: pattern.description.clone(),
+                                outcome: if pattern.success_rate >= 0.5 {
+                                    axagent_trajectory::TrajectoryOutcome::Success
+                                } else {
+                                    axagent_trajectory::TrajectoryOutcome::Failure
+                                },
+                                duration_ms: 0,
+                                quality: axagent_trajectory::TrajectoryQuality {
+                                    overall: pattern.average_quality,
+                                    task_completion: pattern.average_quality,
+                                    tool_efficiency: pattern.average_quality,
+                                    reasoning_quality: pattern.average_quality,
+                                    user_satisfaction: pattern.average_quality,
+                                },
+                                value_score: pattern.average_value_score,
+                                patterns: vec![],
+                                steps: vec![],
+                                rewards: vec![],
+                                created_at: pattern.created_at,
+                                replay_count: 0,
+                                last_replay_at: None,
                             });
-                        rt.block_on(async {
-                            let mut pl = pattern_learner.write().await;
-                            for pattern in &persisted {
-                                pl.learn_from_trajectory(&axagent_trajectory::Trajectory {
-                                    id: pattern.id.clone(),
-                                    session_id: String::new(),
-                                    user_id: String::new(),
-                                    topic: pattern.name.clone(),
-                                    summary: pattern.description.clone(),
-                                    outcome: if pattern.success_rate >= 0.5 {
-                                        axagent_trajectory::TrajectoryOutcome::Success
-                                    } else {
-                                        axagent_trajectory::TrajectoryOutcome::Failure
-                                    },
-                                    duration_ms: 0,
-                                    quality: axagent_trajectory::TrajectoryQuality {
-                                        overall: pattern.average_quality,
-                                        task_completion: pattern.average_quality,
-                                        tool_efficiency: pattern.average_quality,
-                                        reasoning_quality: pattern.average_quality,
-                                        user_satisfaction: pattern.average_quality,
-                                    },
-                                    value_score: pattern.average_value_score,
-                                    patterns: vec![],
-                                    steps: vec![],
-                                    rewards: vec![],
-                                    created_at: pattern.created_at,
-                                    replay_count: 0,
-                                    last_replay_at: None,
-                                });
-                            }
-                        });
-                    }).join().unwrap_or_else(|e| {
+                        }
+                    })
+                    .unwrap_or_else(|e| {
                         tracing::error!("Pattern learner thread panicked: {:?}", e);
                     });
                     tracing::info!("[P5] Loaded {} persisted patterns into PatternLearner", pattern_count);
@@ -397,24 +393,13 @@ pub fn run() {
             if let Some(ref sync_engine) = state.sync_engine {
                 tracing::info!("[mobile] Starting cloud sync engine...");
                 let engine = sync_engine.clone();
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new()
-                        .or_else(|e| {
-                            tracing::warn!("Failed to create multi-threaded runtime for cloud sync: {} — falling back to current-thread", e);
-                            tokio::runtime::Builder::new_current_thread().enable_all().build()
-                        })
-                        .unwrap_or_else(|e| {
-                            android_utils::report_fatal_error(&format!("Failed to create cloud sync runtime: {}", e));
-                            panic!("Fatal: cloud sync runtime creation failed: {}", e);
-                        });
-                    rt.block_on(async {
-                        match engine.backend.check_connection().await {
-                            Ok(true) => tracing::info!("[mobile] Cloud sync backend connected"),
-                            Ok(false) => tracing::warn!("[mobile] Cloud sync backend unreachable"),
-                            Err(e) => tracing::warn!("[mobile] Cloud sync connection check failed: {}", e),
-                        }
-                    });
-                }).join().unwrap_or_else(|e| {
+                spawn_block_on("cloud_sync", async move {
+                    match engine.backend.check_connection().await {
+                        Ok(true) => tracing::info!("[mobile] Cloud sync backend connected"),
+                        Ok(false) => tracing::warn!("[mobile] Cloud sync backend unreachable"),
+                        Err(e) => tracing::warn!("[mobile] Cloud sync connection check failed: {}", e),
+                    }
+                }).unwrap_or_else(|e| {
                     tracing::error!("Mobile sync thread panicked: {:?}", e);
                 });
             }
@@ -423,16 +408,12 @@ pub fn run() {
             #[cfg(not(mobile))]
             let tray_language = {
                 let db = state.harness.db().clone();
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| {
-                                android_utils::report_fatal_error(&format!("Failed to create tokio runtime: {}", e));
-                                panic!("Fatal: tray language runtime creation failed: {}", e);
-                            });
-                    rt.block_on(axagent_core::repo::settings::get_settings(&db))
-                        .map(|s| s.language)
-                        .unwrap_or_else(|_| "en".to_string())
-                }).join().unwrap_or_else(|e| {
-                    tracing::error!("Tray language thread panicked: {:?}", e);
+                tauri::async_runtime::block_on(
+                    axagent_dao::repo::settings::get_settings(&db),
+                )
+                .map(|s| s.language)
+                .unwrap_or_else(|e| {
+                    tracing::error!("Failed to get tray language: {}", e);
                     "en".to_string()
                 })
             };
@@ -555,7 +536,8 @@ pub fn run() {
             }
         }
 
-        // 优雅关闭：通知后台任务停止并等待完成 (S-39)
+        // 优雅关闭：先关闭所有 WebView 窗口，让 WebView2 有时间完成内部清理，
+        // 避免退出时出现 "Failed to unregister class Chrome_WidgetWin_0. Error = 1412" 错误。
         if let tauri::RunEvent::Exit = _event {
             let state = _app.state::<AppState>();
             state.shutdown_token.cancel();
@@ -564,76 +546,86 @@ pub fn run() {
             }
             tracing::info!("[shutdown] 正在停止后台任务...");
 
-            let rt_handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
-                tokio::runtime::Runtime::new()
-                    .expect("Failed to create runtime for cleanup")
-                    .handle()
-                    .clone()
-            });
-
-            let timeout = std::time::Duration::from_secs(5);
-            let await_handle = |handle: &std::sync::Arc<
-                tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-            >,
-                                name: &str| {
-                let mut guard = rt_handle.block_on(handle.lock());
-                if let Some(mut h) = guard.take() {
-                    match rt_handle.block_on(async { tokio::time::timeout(timeout, &mut h).await })
-                    {
-                        Ok(Ok(())) => tracing::info!("[shutdown] {} 已优雅停止", name),
-                        Ok(Err(e)) => tracing::warn!("[shutdown] {} join 错误: {}", name, e),
-                        Err(_) => {
-                            tracing::warn!("[shutdown] {} 超时 ({:?})，强制中止", name, timeout);
-                            h.abort();
-                        },
-                    }
+            // 显式关闭所有 WebView 窗口，确保 WebView2 在 HWND 有效时完成窗口类注销，
+            // 避免 Chromium 内部在窗口已销毁后尝试 UnregisterClass 导致 ERROR_INVALID_WINDOW_HANDLE (1412)。
+            let windows: Vec<_> = _app.webview_windows().keys().cloned().collect();
+            for label in &windows {
+                if let Some(w) = _app.get_webview_window(label) {
+                    tracing::info!("[shutdown] 正在关闭窗口: {}", label);
+                    let _ = w.close();
                 }
-            };
-
-            await_handle(&state.auto_backup_handle, "auto_backup");
-            await_handle(&state.webdav_sync_handle, "webdav_sync");
-            await_handle(&state.api_server_handle, "api_server");
-            await_handle(&state.trajectory_cleanup_handle, "trajectory_cleanup");
-
-            // 停止所有插件（MCP 服务、agents、skills）
-            tracing::info!("[shutdown] 正在停止插件...");
-            let plugin_manager = state.plugin_manager.clone();
-            rt_handle.block_on(async move {
-                match tauri::async_runtime::spawn_blocking(move || {
-                    let mut manager = plugin_manager.blocking_write();
-                    manager.stop_all_plugins();
-                })
-                .await
-                {
-                    Ok(()) => tracing::info!("[shutdown] 所有插件已停止"),
-                    Err(e) => tracing::warn!("[shutdown] 插件停止任务异常: {e}"),
-                }
-            });
-
-            // 停止 Dashboard 插件
-            if let Some(registry) = state.dashboard_registry.clone() {
-                tracing::info!("[shutdown] 正在卸载 Dashboard 插件...");
-                rt_handle.block_on(async move {
-                    let plugins = registry.list_plugins().await;
-                    for plugin_info in plugins {
-                        if let Err(e) = registry.unregister(&plugin_info.id).await {
-                            tracing::warn!(
-                                "[shutdown] 卸载 Dashboard 插件 {} 失败: {e}",
-                                plugin_info.id
-                            );
-                        }
-                    }
-                    tracing::info!("[shutdown] Dashboard 插件已卸载");
-                });
             }
 
-            // 集中式 TaskManager 兜底清理
-            rt_handle.block_on(
-                state
-                    .task_manager
-                    .shutdown(std::time::Duration::from_secs(5)),
-            );
-            tracing::info!("[shutdown] 退出完成");
+            // 在独立线程中创建 current_thread runtime 执行清理，
+            // 避免在已有 tokio runtime 中调用 block_on 导致 panic。
+            // 即使当前线程已在 runtime 中，新线程中创建独立 runtime 是安全的。
+            let auto_backup_handle = state.auto_backup_handle.clone();
+            let webdav_sync_handle = state.webdav_sync_handle.clone();
+            let api_server_handle = state.api_server_handle.clone();
+            let trajectory_cleanup_handle = state.trajectory_cleanup_handle.clone();
+            let plugin_manager = state.plugin_manager.clone();
+            let dashboard_registry = state.dashboard_registry.clone();
+            let task_manager = state.task_manager.clone();
+
+            let shutdown_result = spawn_block_on("shutdown", async move {
+                let timeout = std::time::Duration::from_secs(5);
+
+                macro_rules! await_handle {
+                    ($handle:expr, $name:expr) => {
+                            let mut guard = $handle.lock().await;
+                            if let Some(mut h) = guard.take() {
+                                match tokio::time::timeout(timeout, &mut h).await {
+                                    Ok(Ok(())) => tracing::info!("[shutdown] {} 已优雅停止", $name),
+                                    Ok(Err(e)) => tracing::warn!("[shutdown] {} join 错误: {}", $name, e),
+                                    Err(_) => {
+                                        tracing::warn!("[shutdown] {} 超时 ({:?})，强制中止", $name, timeout);
+                                        h.abort();
+                                    },
+                                }
+                            }
+                        };
+                    }
+
+                    await_handle!(auto_backup_handle, "auto_backup");
+                    await_handle!(webdav_sync_handle, "webdav_sync");
+                    await_handle!(api_server_handle, "api_server");
+                    await_handle!(trajectory_cleanup_handle, "trajectory_cleanup");
+
+                    // 停止所有插件（MCP 服务、agents、skills）
+                    tracing::info!("[shutdown] 正在停止插件...");
+                    match tokio::task::spawn_blocking(move || {
+                        let mut manager = plugin_manager.blocking_write();
+                        manager.stop_all_plugins();
+                    })
+                    .await
+                    {
+                        Ok(()) => tracing::info!("[shutdown] 所有插件已停止"),
+                        Err(e) => tracing::warn!("[shutdown] 插件停止任务异常: {e}"),
+                    }
+
+                    // 停止 Dashboard 插件
+                    if let Some(registry) = dashboard_registry {
+                        tracing::info!("[shutdown] 正在卸载 Dashboard 插件...");
+                        let plugins = registry.list_plugins().await;
+                        for plugin_info in plugins {
+                            if let Err(e) = registry.unregister(&plugin_info.id).await {
+                                tracing::warn!(
+                                    "[shutdown] 卸载 Dashboard 插件 {} 失败: {e}",
+                                    plugin_info.id
+                                );
+                            }
+                        }
+                        tracing::info!("[shutdown] Dashboard 插件已卸载");
+                    }
+
+                    // 集中式 TaskManager 兜底清理
+                    task_manager.shutdown(std::time::Duration::from_secs(5)).await;
+                    tracing::info!("[shutdown] 退出完成");
+                });
+
+            if let Err(e) = shutdown_result {
+                tracing::error!("[shutdown] 清理线程 panic: {:?}", e);
+            }
         }
     });
 }

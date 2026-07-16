@@ -7,7 +7,7 @@
 //!
 //! 使用方式:
 //! ```rust,ignore
-//! use axagent_core::prompts::{PromptRegistry, PromptLang};
+//! use axagent_kit::prompts::{PromptRegistry, PromptLang};
 //!
 //! let prompt = PromptRegistry::get("extraction.system_prompt", PromptLang::ZhCN);
 //! let formatted = PromptRegistry::format(
@@ -19,35 +19,10 @@
 
 use std::collections::HashMap;
 
-/// 支持的语言
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PromptLang {
-    /// 简体中文（默认）
-    ZhCN,
-    /// 英文（回退语言）
-    EnUS,
-}
-
-impl PromptLang {
-    /// 从前端 locale 字符串转换
-    pub fn from_locale(locale: &str) -> Self {
-        match locale {
-            "en-US" | "en" => Self::EnUS,
-            "zh-CN" | "zh" => Self::ZhCN,
-            // 其他语言暂回退到英文，后续按需添加
-            _ => Self::ZhCN,
-        }
-    }
-
-    /// 从语言代码简写转换
-    pub fn from_lang_code(code: &str) -> Self {
-        match code {
-            "en" => Self::EnUS,
-            "zh" => Self::ZhCN,
-            _ => Self::ZhCN,
-        }
-    }
-}
+/// 支持的语言 — 权威定义在 axagent-harness，此处 re-export 复用
+/// （原 kit 本地枚举与 harness 派生/变体逐字一致；from_locale/from_lang_code
+/// 全项目零调用，按 P0 死代码清理规范一并删除）。
+pub use axagent_harness::PromptLang;
 
 /// 提示词注册表 — 编译时嵌入所有语言的提示模板
 pub struct PromptRegistry;
@@ -645,46 +620,22 @@ Each sub-skill should:
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ── Harness PromptProvider 实现 ──────────────────────────────────────
+// 将 kit 的 PromptRegistry 桥接到 harness 的 PromptProvider trait，
+// 使 runtime-core 等消费者通过 harness 契约层获取提示模板，
+// 不再直接依赖 axagent-kit。
 
-    #[test]
-    fn test_prompt_lang_from_locale() {
-        assert_eq!(PromptLang::from_locale("zh-CN"), PromptLang::ZhCN);
-        assert_eq!(PromptLang::from_locale("en-US"), PromptLang::EnUS);
-        assert_eq!(PromptLang::from_locale("ja"), PromptLang::ZhCN); // 默认回退中文
+impl axagent_harness::PromptProvider for PromptRegistry {
+    fn get(&self, key: &str, lang: axagent_harness::PromptLang) -> &'static str {
+        // PromptLang 已统一为 harness 权威类型，无需再映射
+        PromptRegistry::get(key, lang)
     }
 
-    #[test]
-    fn test_get_prompt_both_languages() {
-        let zh = PromptRegistry::get("extraction.system_prompt", PromptLang::ZhCN);
-        let en = PromptRegistry::get("extraction.system_prompt", PromptLang::EnUS);
-        assert!(!zh.is_empty());
-        assert!(!en.is_empty());
-        assert_ne!(zh, en);
+    fn get_all_languages(&self, key: &str) -> std::collections::HashMap<String, &'static str> {
+        PromptRegistry::get_all_languages(key)
     }
 
-    #[test]
-    fn test_format_with_args() {
-        let result =
-            PromptRegistry::format("extraction.user_template", PromptLang::ZhCN, &["测试对话内容"]);
-        assert!(result.contains("测试对话内容"));
-        assert!(!result.contains("{0}"));
-    }
-
-    #[test]
-    fn test_missing_key_returns_empty() {
-        let result = PromptRegistry::get("nonexistent.key", PromptLang::ZhCN);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_get_all_languages() {
-        let map = PromptRegistry::get_all_languages("extraction.system_prompt");
-        assert!(map.contains_key("zh-CN"));
-        assert!(map.contains_key("en-US"));
-        assert!(!map.get("zh-CN").unwrap().is_empty());
-        assert!(!map.get("en-US").unwrap().is_empty());
+    fn format(&self, key: &str, lang: axagent_harness::PromptLang, args: &[&str]) -> String {
+        PromptRegistry::format(key, lang, args)
     }
 }

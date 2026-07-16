@@ -74,9 +74,9 @@ impl RemoteSessionContext {
     #[must_use]
     pub fn from_env_map(env_map: &BTreeMap<String, String>) -> Self {
         Self {
-            enabled: env_truthy(env_map.get("CLAUDE_CODE_REMOTE")),
+            enabled: env_truthy(env_map.get("AXAGENT_REMOTE")),
             session_id: env_map
-                .get("CLAUDE_CODE_REMOTE_SESSION_ID")
+                .get("AXAGENT_REMOTE_SESSION_ID")
                 .filter(|value| !value.is_empty())
                 .cloned(),
             base_url: env_map
@@ -151,12 +151,7 @@ impl UpstreamProxyBootstrap {
 impl UpstreamProxyState {
     #[must_use]
     pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            proxy_url: None,
-            ca_bundle_path: None,
-            no_proxy: no_proxy_list(),
-        }
+        Self { enabled: false, proxy_url: None, ca_bundle_path: None, no_proxy: no_proxy_list() }
     }
 
     #[must_use]
@@ -228,11 +223,7 @@ pub fn inherited_upstream_proxy_env(
     }
     UPSTREAM_PROXY_ENV_KEYS
         .iter()
-        .filter_map(|key| {
-            env_map
-                .get(*key)
-                .map(|value| ((*key).to_string(), value.clone()))
-        })
+        .filter_map(|key| env_map.get(*key).map(|value| ((*key).to_string(), value.clone())))
         .collect()
 }
 
@@ -271,8 +262,8 @@ mod tests {
     #[test]
     fn remote_context_reads_env_state() {
         let env = BTreeMap::from([
-            ("CLAUDE_CODE_REMOTE".to_string(), "true".to_string()),
-            ("CLAUDE_CODE_REMOTE_SESSION_ID".to_string(), "session-123".to_string()),
+            ("AXAGENT_REMOTE".to_string(), "true".to_string()),
+            ("AXAGENT_REMOTE_SESSION_ID".to_string(), "session-123".to_string()),
             ("ANTHROPIC_BASE_URL".to_string(), "https://remote.test".to_string()),
         ]);
         let context = RemoteSessionContext::from_env_map(&env);
@@ -284,7 +275,7 @@ mod tests {
     #[test]
     fn bootstrap_fails_open_when_token_or_session_is_missing() {
         let env = BTreeMap::from([
-            ("CLAUDE_CODE_REMOTE".to_string(), "1".to_string()),
+            ("AXAGENT_REMOTE".to_string(), "1".to_string()),
             ("CCR_UPSTREAM_PROXY_ENABLED".to_string(), "true".to_string()),
         ]);
         let bootstrap = UpstreamProxyBootstrap::from_env_map(&env);
@@ -300,9 +291,9 @@ mod tests {
         fs::write(&token_path, "secret-token\n").expect("write token");
 
         let env = BTreeMap::from([
-            ("CLAUDE_CODE_REMOTE".to_string(), "1".to_string()),
+            ("AXAGENT_REMOTE".to_string(), "1".to_string()),
             ("CCR_UPSTREAM_PROXY_ENABLED".to_string(), "true".to_string()),
-            ("CLAUDE_CODE_REMOTE_SESSION_ID".to_string(), "session-123".to_string()),
+            ("AXAGENT_REMOTE_SESSION_ID".to_string(), "session-123".to_string()),
             ("ANTHROPIC_BASE_URL".to_string(), "https://remote.test".to_string()),
             ("CCR_SESSION_TOKEN_PATH".to_string(), token_path.to_string_lossy().into_owned()),
             (

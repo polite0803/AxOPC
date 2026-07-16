@@ -8,7 +8,7 @@
 //! - Event:    调用 TriggerManager 注册事件订阅
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::{
+use axagent_harness::workflow_types::{
     EventTriggerConfig, ScheduleTriggerConfig, TriggerType, WebhookTriggerConfig, WorkflowNode,
 };
 
@@ -50,10 +50,7 @@ impl NodeExecutorTrait for TriggerExecutor {
         let trigger_type = trigger_node.config.trigger_type.clone();
 
         // 获取 TriggerManager（若未注入则降级为旧版直通行为）
-        let tm = context
-            .callbacks
-            .as_ref()
-            .and_then(|cb| cb.trigger_manager.as_ref());
+        let tm = context.callbacks.as_ref().and_then(|cb| cb.trigger_manager.as_ref());
 
         match trigger_type {
             TriggerType::Manual => {
@@ -61,6 +58,7 @@ impl NodeExecutorTrait for TriggerExecutor {
                 Ok(NodeOutput {
                     output: build_output("manual", &trigger_node.config.config),
                     output_var: None,
+                    control: None,
                 })
             },
             TriggerType::Schedule => {
@@ -85,6 +83,7 @@ impl NodeExecutorTrait for TriggerExecutor {
                 Ok(NodeOutput {
                     output: build_output("schedule", &trigger_node.config.config),
                     output_var: None,
+                    control: None,
                 })
             },
             TriggerType::Webhook => {
@@ -104,6 +103,7 @@ impl NodeExecutorTrait for TriggerExecutor {
                 Ok(NodeOutput {
                     output: build_output("webhook", &trigger_node.config.config),
                     output_var: None,
+                    control: None,
                 })
             },
             TriggerType::Event => {
@@ -111,12 +111,12 @@ impl NodeExecutorTrait for TriggerExecutor {
                     serde_json::from_value::<EventTriggerConfig>(trigger_node.config.config.clone())
                     && let Some(tm) = tm
                 {
-                    tm.register_event(trigger_node.base.id.as_str(), &cfg.event_type)
-                        .await;
+                    tm.register_event(trigger_node.base.id.as_str(), &cfg.event_type).await;
                 }
                 Ok(NodeOutput {
                     output: build_output("event", &trigger_node.config.config),
                     output_var: None,
+                    control: None,
                 })
             },
         }

@@ -3,6 +3,9 @@
 import { LANG_OPTIONS } from "@/lib/constants";
 import { invoke, isTauri, logIpcError } from "@/lib/invoke";
 import { useSettingsStore } from "@/stores";
+import { useProviderStore, useVoicePreferenceStore } from "@/stores";
+import type { TtsVoice } from "@/stores/feature/voicePreferenceStore";
+import { TTS_VOICES } from "@/stores/feature/voicePreferenceStore";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Button, Divider, Switch, Typography } from "antd";
 import { FolderOpen, X } from "lucide-react";
@@ -17,6 +20,13 @@ export function GeneralSettings() {
   const inTauri = isTauri();
   const settings = useSettingsStore((s) => s.settings);
   const saveSettings = useSettingsStore((s) => s.saveSettings);
+  const providers = useProviderStore((s) => s.providers);
+  const ttsVoice = useVoicePreferenceStore((s) => s.ttsVoice);
+  const sttProviderId = useVoicePreferenceStore((s) => s.sttProviderId);
+  const ttsProviderId = useVoicePreferenceStore((s) => s.ttsProviderId);
+  const setTtsVoice = useVoicePreferenceStore((s) => s.setTtsVoice);
+  const setSttProviderId = useVoicePreferenceStore((s) => s.setSttProviderId);
+  const setTtsProviderId = useVoicePreferenceStore((s) => s.setTtsProviderId);
 
   const handleLanguageChange = (language: string) => {
     i18n.changeLanguage(language);
@@ -29,7 +39,7 @@ export function GeneralSettings() {
     <div className="p-6 pb-12">
       {/* Language */}
       <SettingsGroup title={t("settings.groupLanguage")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:language">
           <span>{t("settings.language")}</span>
           <SettingsSelect
             value={i18n.language}
@@ -54,7 +64,7 @@ export function GeneralSettings() {
 
       {/* Startup */}
       <SettingsGroup title={t("settings.groupStartup")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:autoStart">
           <span>{t("settings.autoStart")}</span>
           <Switch
             id="general-settings-switch-60"
@@ -78,7 +88,7 @@ export function GeneralSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:showOnStart">
           <span>{t("settings.showOnStart")}</span>
           <Switch
             id="general-settings-switch-61"
@@ -87,7 +97,7 @@ export function GeneralSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:alwaysOnTop">
           <span>{t("desktop.alwaysOnTop")}</span>
           <Switch
             id="general-settings-switch-62"
@@ -104,7 +114,7 @@ export function GeneralSettings() {
           />
         </div>
         <Divider style={{ margin: "4px 0" }} />
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:startMinimized">
           <span>{t("desktop.startMinimized")}</span>
           <Switch
             id="general-settings-switch-63"
@@ -117,7 +127,7 @@ export function GeneralSettings() {
 
       {/* Tray & Window */}
       <SettingsGroup title={t("settings.groupTray")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="general:minimizeToTray">
           <span>{t("settings.minimizeToTray")}</span>
           <Switch
             id="general-settings-switch-64"
@@ -136,7 +146,11 @@ export function GeneralSettings() {
 
       {/* Workspace */}
       <SettingsGroup title={t("settings.groupWorkspace")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div
+          style={rowStyle}
+          className="flex items-center justify-between"
+          data-search-key="general:defaultWorkspaceDir"
+        >
           <span>{t("settings.defaultWorkspaceDir")}</span>
           <div className="flex items-center gap-2">
             {settings.default_workspace_dir
@@ -180,6 +194,46 @@ export function GeneralSettings() {
                 </Button>
               )}
           </div>
+        </div>
+      </SettingsGroup>
+
+      {/* Voice Settings */}
+      <SettingsGroup title={t("settings.groupVoice")}>
+        <div style={rowStyle} className="flex items-center justify-between">
+          <span>{t("voice.voiceType")}</span>
+          <SettingsSelect
+            value={ttsVoice}
+            onChange={(v) => setTtsVoice(v as TtsVoice)}
+            options={TTS_VOICES.map((v) => ({ label: v, value: v }))}
+          />
+        </div>
+        <Divider style={{ margin: "4px 0" }} />
+        <div style={rowStyle} className="flex items-center justify-between">
+          <span>{t("voice.sttProvider")}</span>
+          <SettingsSelect
+            value={sttProviderId}
+            onChange={(v) => setSttProviderId(v)}
+            options={[
+              { label: t("voice.providerAuto"), value: "" },
+              ...providers
+                .filter((p) => p.enabled)
+                .map((p) => ({ label: p.name, value: p.id })),
+            ]}
+          />
+        </div>
+        <Divider style={{ margin: "4px 0" }} />
+        <div style={rowStyle} className="flex items-center justify-between">
+          <span>{t("voice.ttsProvider")}</span>
+          <SettingsSelect
+            value={ttsProviderId}
+            onChange={(v) => setTtsProviderId(v)}
+            options={[
+              { label: t("voice.providerAuto"), value: "" },
+              ...providers
+                .filter((p) => p.enabled)
+                .map((p) => ({ label: p.name, value: p.id })),
+            ]}
+          />
         </div>
       </SettingsGroup>
     </div>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 
 use super::dispatcher::NodeDispatcher;
 use super::execution_state::ExecutionState;
@@ -20,9 +20,7 @@ impl Default for NodeExecutor {
 
 impl NodeExecutor {
     pub fn new() -> Self {
-        Self {
-            dispatcher: NodeDispatcher::new(),
-        }
+        Self { dispatcher: NodeDispatcher::new() }
     }
 
     pub async fn execute_node(

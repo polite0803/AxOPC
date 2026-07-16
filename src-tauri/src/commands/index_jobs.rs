@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
-use axagent_core::repo::index_jobs::{
+use axagent_dao::repo::index_jobs::{
     self, INDEX_JOB_STATUS_CANCELLED, INDEX_JOB_STATUS_COMPLETED, INDEX_JOB_STATUS_FAILED,
     INDEX_JOB_STATUS_PENDING, INDEX_JOB_STATUS_PROCESSING, IndexJob, JOB_TYPE_INDEX_DOCUMENT,
     JOB_TYPE_INDEX_MEMORY, JOB_TYPE_INDEX_WIKI_NOTE,
@@ -80,12 +80,7 @@ pub async fn index_jobs_stats(state: State<'_, AppState>) -> Result<IndexQueueSt
     let failed = index_jobs::count_jobs_by_status(db, INDEX_JOB_STATUS_FAILED)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(IndexQueueStats {
-        pending,
-        running,
-        completed,
-        failed,
-    })
+    Ok(IndexQueueStats { pending, running, completed, failed })
 }
 
 #[tauri::command]
@@ -97,9 +92,7 @@ pub async fn index_jobs_retry(
     index_jobs::reset_job_for_retry(state.harness.db(), &job_id)
         .await
         .map_err(|e| e.to_string())?;
-    let job = index_jobs::get_job(state.harness.db(), &job_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let job = index_jobs::get_job(state.harness.db(), &job_id).await.map_err(|e| e.to_string())?;
     let _ = app.emit(
         "index-job-updated",
         serde_json::json!({ "jobId": job_id, "status": INDEX_JOB_STATUS_PENDING }),
@@ -113,12 +106,8 @@ pub async fn index_jobs_cancel(
     app: AppHandle,
     job_id: String,
 ) -> Result<IndexJob, String> {
-    index_jobs::cancel_job(state.harness.db(), &job_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let job = index_jobs::get_job(state.harness.db(), &job_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    index_jobs::cancel_job(state.harness.db(), &job_id).await.map_err(|e| e.to_string())?;
+    let job = index_jobs::get_job(state.harness.db(), &job_id).await.map_err(|e| e.to_string())?;
     let _ = app.emit(
         "index-job-updated",
         serde_json::json!({ "jobId": job_id, "status": INDEX_JOB_STATUS_CANCELLED }),
@@ -140,9 +129,7 @@ pub async fn index_jobs_retry_all_failed(state: State<'_, AppState>) -> Result<u
 
 #[tauri::command]
 pub async fn index_jobs_clear_completed(state: State<'_, AppState>) -> Result<u64, String> {
-    index_jobs::cleanup_completed_jobs(state.harness.db(), 0)
-        .await
-        .map_err(|e| e.to_string())
+    index_jobs::cleanup_completed_jobs(state.harness.db(), 0).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -154,13 +141,12 @@ pub async fn index_jobs_reindex_collection(
 ) -> Result<u64, String> {
     match source_type.as_str() {
         "kb" => {
-            let docs =
-                axagent_core::repo::knowledge::list_documents(state.harness.db(), &source_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let docs = axagent_dao::repo::knowledge::list_documents(state.harness.db(), &source_id)
+                .await
+                .map_err(|e| e.to_string())?;
             let count = docs.len() as u64;
             for doc in docs {
-                let _ = axagent_core::repo::knowledge::update_document_status(
+                let _ = axagent_dao::repo::knowledge::update_document_status(
                     state.harness.db(),
                     &doc.id,
                     "pending",
@@ -180,7 +166,7 @@ pub async fn index_jobs_reindex_collection(
             Ok(count)
         },
         "memory" => {
-            let items = axagent_core::repo::memory::list_namespaces(state.harness.db())
+            let items = axagent_dao::repo::memory::list_namespaces(state.harness.db())
                 .await
                 .map_err(|e| e.to_string())?;
             let count = items.len() as u64;
@@ -199,7 +185,7 @@ pub async fn index_jobs_reindex_collection(
             Ok(count)
         },
         "wiki" => {
-            let notes = axagent_core::repo::note::list_notes(state.harness.db(), &source_id)
+            let notes = axagent_dao::repo::note::list_notes(state.harness.db(), &source_id)
                 .await
                 .map_err(|e| e.to_string())?;
             let count = notes.len() as u64;

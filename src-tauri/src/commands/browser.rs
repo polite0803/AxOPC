@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #[cfg(not(target_os = "android"))]
-use axagent_core::browser_automation::{ExtractedElement, NavigateResult, ScreenshotResult};
+use axagent_kit::browser_automation::{
+    ExtractedElement, NavigateResult, PlaywrightClient, ScreenshotResult, validate_browser_url,
+};
 #[cfg(not(target_os = "android"))]
 use tauri::State;
 
 #[cfg(not(target_os = "android"))]
 use crate::AppState;
+#[cfg(not(target_os = "android"))]
+use crate::commands::error::ErrorCategory;
 #[cfg(not(target_os = "android"))]
 use crate::commands::error::ErrorResponse;
 #[cfg(not(target_os = "android"))]
@@ -15,10 +19,13 @@ use crate::commands::error_code::browser as browser_err;
 #[cfg(not(target_os = "android"))]
 async fn ensure_browser_client(state: &AppState) -> Result<(), String> {
     let mut client_guard = state.browser_client.lock().await;
-    if client_guard.is_none() {
-        let client = axagent_core::browser_automation::PlaywrightClient::launch()
-            .await
-            .map_err(|e| e.to_string())?;
+    // 健康检查：若已有实例但子进程已退出，则重建（修复 #14）
+    let needs_launch = match client_guard.as_mut() {
+        Some(c) => !c.is_alive(),
+        None => true,
+    };
+    if needs_launch {
+        let client = PlaywrightClient::launch().await.map_err(|e| e.to_string())?;
         *client_guard = Some(client);
     }
     Ok(())
@@ -30,11 +37,19 @@ pub async fn browser_navigate(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<NavigateResult, String> {
+    // SECURITY (S4): SSRF 防护 — 统一调用可复用的校验函数。
+    // 仅允许 http/https，且禁止内网/回环/链路本地/保留地址（含 IPv4 映射 IPv6、
+    // 0.0.0.0/8，并对域名做 DNS 解析校验），见 axagent_kit::browser_automation::validate_browser_url。
+    if let Err(detail) = validate_browser_url(&url) {
+        return Err(ErrorResponse::new(browser_err::ADDRESS_NOT_ALLOWED)
+            .with_detail(detail)
+            .with_category(ErrorCategory::PermissionDenied)
+            .into());
+    }
+
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
     client.navigate(&url).await.map_err(|e| e.to_string())
 }
 
@@ -46,13 +61,8 @@ pub async fn browser_screenshot(
 ) -> Result<ScreenshotResult, String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .screenshot(full_page.unwrap_or(false))
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.screenshot(full_page.unwrap_or(false)).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -60,9 +70,7 @@ pub async fn browser_screenshot(
 pub async fn browser_click(state: State<'_, AppState>, selector: String) -> Result<(), String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
     client.click(&selector).await.map_err(|e| e.to_string())
 }
 
@@ -75,13 +83,8 @@ pub async fn browser_fill(
 ) -> Result<(), String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .fill(&selector, &value)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.fill(&selector, &value).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -93,13 +96,8 @@ pub async fn browser_type(
 ) -> Result<(), String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .type_text(&selector, &text)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.type_text(&selector, &text).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -110,13 +108,8 @@ pub async fn browser_extract_text(
 ) -> Result<String, String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .extract_text(&selector)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.extract_text(&selector).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -127,13 +120,8 @@ pub async fn browser_extract_all(
 ) -> Result<Vec<ExtractedElement>, String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .extract_all(&selector)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.extract_all(&selector).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -141,9 +129,7 @@ pub async fn browser_extract_all(
 pub async fn browser_get_content(state: State<'_, AppState>) -> Result<String, String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
     client.get_content().await.map_err(|e| e.to_string())
 }
 
@@ -156,13 +142,8 @@ pub async fn browser_wait_for(
 ) -> Result<(), String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .wait_for(&selector, timeout)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.wait_for(&selector, timeout).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -174,13 +155,8 @@ pub async fn browser_select(
 ) -> Result<(), String> {
     ensure_browser_client(&state).await?;
     let mut guard = state.browser_client.lock().await;
-    let client = guard
-        .as_mut()
-        .ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
-    client
-        .select_option(&selector, &value)
-        .await
-        .map_err(|e| e.to_string())
+    let client = guard.as_mut().ok_or(ErrorResponse::new(browser_err::NOT_INITIALIZED))?;
+    client.select_option(&selector, &value).await.map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]

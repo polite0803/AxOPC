@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import EngineDetailPanel from "@/components/settings/EngineDetailPanel";
+import { EngineDetailPanel } from "@/components/settings/EngineDetailPanel";
 import { useEvolutionStore } from "@/stores/feature/evolutionStore";
 import type { EngineStatus } from "@/stores/feature/evolutionStore";
 import { Badge, Button, Card, Col, Row, Space, Statistic, Switch, Typography } from "antd";
@@ -138,7 +138,7 @@ export function EvolutionSettings() {
                       <Statistic
                         title={s.label}
                         value={s.value}
-                        valueStyle={{ fontSize: 14 }}
+                        styles={{ content: { fontSize: 14 } }}
                       />
                     </Col>
                   ))}

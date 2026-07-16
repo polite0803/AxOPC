@@ -3,6 +3,7 @@
 import { pushNotification } from "@/components/layout/NotificationBell";
 import i18n from "@/i18n";
 import { invoke, listen, logIpcError, type UnlistenFn } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import { useConversationStore } from "@/stores/domain/conversationStore";
 import { useStreamStore } from "@/stores/domain/streamStore";
 import { deriveLegacyStreamFields, getStreamingMessageId } from "@/stores/domain/streamStore";
@@ -11,7 +12,6 @@ import type {
   AgentDoneEvent,
   AgentErrorEvent,
   AgentPoolItem,
-  AgentPoolSummary,
   AgentProfile,
   AgentRateLimitEvent,
   AgentSession,
@@ -25,12 +25,10 @@ import type {
   ToolStartEvent,
   ToolUseEvent,
   UpdateAgentProfileInput,
-  WorkerMessage,
 } from "@/types";
 import type { ToolExecution } from "@/types";
-import { message } from "antd";
 import { create } from "zustand";
-import { setupExecutionEventListeners } from "./executionStore";
+import { setupExecutionEventListeners, useExecutionStore } from "./executionStore";
 
 interface QueryStats {
   numTurns?: number;
@@ -58,43 +56,28 @@ interface AgentStore {
   // Session cache (truth lives in backend DB)
   sessions: Record<string, AgentSession>;
 
-  // Runtime state
-  agentStatus: Record<string, string>; // conversationId → status message
+  // Runtime state (unique to agentStore — execution state delegated to executionStore)
   pendingPermissions: Record<string, PermissionRequestEvent>; // toolUseId → request
   pendingAskUser: Record<string, AskUserEvent>; // askId → request
-  toolCalls: Record<string, ToolCallState>; // toolUseId or execId → state
-  sdkIdToExecId: Record<string, string>; // SDK toolUseId → DB execution ID mapping
   queryStats: Record<string, QueryStats>; // assistantMessageId → cost stats
   rateLimitInfo: Record<string, AgentRateLimitEvent>; // conversationId → rate limit event
   pausedConversations: Set<string>; // conversationIds that are paused
   subAgentCards: Record<string, SubAgentCardData>; // cardId → card data
 
-  // 执行进度追踪
-  currentToolCall: CurrentToolCall | null; // 当前正在执行的工具调用
+  // 执行进度追踪（仅 agentStore 独有的标志——agentPool/agentStatus/sdkIdToExecId 由 executionStore 管理）
   isExecuting: Record<string, boolean>; // conversationId → 是否正在执行工具
   executingConversationIds: string[]; // 当前有工具在执行的对话 ID 列表（有序）
+  currentToolCall: { toolName: string; toolUseId: string; conversationId: string; startedAt: number } | null;
+  sdkIdToExecId: Record<string, string>;
+  toolCalls: Record<string, ToolCallState>;
+  agentStatus: Record<string, string>;
+  agentPool: Record<string, AgentPoolItem[]>;
 
   // Workflow match suggestion for conversation-type sessions
   workflowMatchSuggestion: WorkflowMatchSuggestion | null;
   setWorkflowMatchSuggestion: (
     suggestion: WorkflowMatchSuggestion | null,
   ) => void;
-
-  // Unified Agent Pool — 子Agent + 工作者 + 工作流步骤
-  agentPool: Record<string, AgentPoolItem[]>; // conversationId → pool items
-
-  // Pool actions
-  upsertPoolItem: (item: AgentPoolItem) => void;
-  removePoolItem: (conversationId: string, itemId: string) => void;
-  getPoolSummary: (conversationId: string) => AgentPoolSummary;
-  handleWorkerEvent: (event: {
-    conversationId: string;
-    workerId: string;
-    taskId: string;
-    messageType: string;
-    content: string;
-    status?: string;
-  }) => void;
 
   // 队友管理
   addTeammateMessage: (
@@ -125,6 +108,7 @@ interface AgentStore {
   handleToolResult: (event: ToolResultEvent) => void;
   handlePermissionRequest: (event: PermissionRequestEvent) => void;
   handlePermissionResolved: (toolUseId: string, decision: string) => void;
+  handlePermissionTimeout: (event: { conversationId: string; requestId: string; toolName: string }) => void;
   handleAskUser: (event: AskUserEvent) => void;
   handleAskUserResolved: (askId: string) => void;
   respondAskUser: (askId: string, answer: string) => Promise<void>;
@@ -171,41 +155,41 @@ interface AgentStore {
 
 export const useAgentStore = create<AgentStore>((set, get) => ({
   sessions: {},
-  agentStatus: {},
   pendingPermissions: {},
   pendingAskUser: {},
-  toolCalls: {},
-  sdkIdToExecId: {},
   queryStats: {},
   rateLimitInfo: {},
   pausedConversations: new Set<string>(),
   subAgentCards: {},
-  currentToolCall: null,
   isExecuting: {},
   executingConversationIds: [],
+  currentToolCall: null,
+  sdkIdToExecId: {},
+  toolCalls: {},
+  agentStatus: {},
+  agentPool: {},
 
   // --- Agent Profile state ---
   profiles: [],
   loaded: false,
-  agentPool: {},
   workflowMatchSuggestion: null,
 
   setWorkflowMatchSuggestion: (suggestion) => set({ workflowMatchSuggestion: suggestion }),
 
-  // --- AgentPool actions ---
+  // --- AgentPool actions delegated to executionStore ---
 
-  upsertPoolItem: (item) => {
-    set((s) => {
-      const pool = [...(s.agentPool[item.conversationId] || [])];
-      const idx = pool.findIndex((p) => p.id === item.id);
-      if (idx >= 0) {
-        pool[idx] = { ...pool[idx], ...item };
-      } else {
-        pool.push(item);
-      }
-      return { agentPool: { ...s.agentPool, [item.conversationId]: pool } };
-    });
-  },
+  upsertPoolItem: () => {/* 由 executionStore 管理 */},
+  removePoolItem: () => {/* 由 executionStore 管理 */},
+  getPoolSummary: () => ({
+    totalItems: 0,
+    subAgents: 0,
+    workers: 0,
+    workflowSteps: 0,
+    completedItems: 0,
+    failedItems: 0,
+    runningItems: 0,
+  }),
+  handleWorkerEvent: () => {/* 由 executionStore 管理 */},
 
   async loadProfiles(): Promise<void> {
     try {
@@ -263,163 +247,21 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
 
   clearConversationUI: (conversationId) => {
     set((s) => ({
-      currentToolCall: s.currentToolCall?.conversationId === conversationId
-        ? null
-        : s.currentToolCall,
+      // currentToolCall 由 executionStore 管理
       workflowMatchSuggestion: s.workflowMatchSuggestion?.conversationId === conversationId
         ? null
         : s.workflowMatchSuggestion,
     }));
   },
 
-  removePoolItem: (conversationId, itemId) => {
-    set((s) => {
-      const pool = (s.agentPool[conversationId] || []).filter(
-        (p) => p.id !== itemId,
-      );
-      return { agentPool: { ...s.agentPool, [conversationId]: pool } };
-    });
-  },
-
-  getPoolSummary: (conversationId) => {
-    const pool = get().agentPool[conversationId] || [];
-    const total = pool.length;
-    const completed = pool.filter((p) => p.status === "completed").length;
-    const running = pool.filter((p) => p.status === "running").length;
-    const pending = pool.filter((p) => p.status === "pending").length;
-    const failed = pool.filter((p) => p.status === "failed").length;
-    return {
-      total,
-      completed,
-      running,
-      pending,
-      failed,
-      pctComplete: total > 0 ? Math.round((completed / total) * 100) : 0,
-    };
-  },
-
-  handleWorkerEvent: (event) => {
-    const poolId = `worker-${event.workerId}`;
-    const msg: WorkerMessage = {
-      workerId: event.workerId,
-      taskId: event.taskId,
-      messageType: (event.messageType
-        || "progress") as WorkerMessage["messageType"],
-      content: event.content,
-      timestamp: Date.now(),
-    };
-
-    set((s) => {
-      const pool = [...(s.agentPool[event.conversationId] || [])];
-      const idx = pool.findIndex((p) => p.id === poolId);
-
-      const statusMap: Record<string, AgentPoolItem["status"]> = {
-        progress: "running",
-        result: "completed",
-        completion: "completed",
-        error: "failed",
-      };
-
-      const newStatus = (event.status
-        || statusMap[event.messageType]
-        || "running") as AgentPoolItem["status"];
-
-      if (idx >= 0) {
-        const existing = pool[idx];
-        pool[idx] = {
-          ...existing,
-          status: newStatus,
-          summary: event.messageType === "progress" ? event.content : existing.summary,
-          error: event.messageType === "error" ? event.content : existing.error,
-          messages: [...(existing.messages || []), msg],
-          duration: existing.startedAt
-            ? Date.now() - existing.startedAt
-            : undefined,
-        };
-      } else {
-        pool.push({
-          id: poolId,
-          conversationId: event.conversationId,
-          type: "worker",
-          name: event.workerId,
-          status: "running",
-          taskDescription: event.taskId,
-          messages: [msg],
-          startedAt: Date.now(),
-        });
-      }
-
-      return { agentPool: { ...s.agentPool, [event.conversationId]: pool } };
-    });
-  },
-
   // ── 队友管理 ──
 
-  addTeammateMessage: (conversationId, agentId, message) => {
-    set((s) => {
-      const pool = [...(s.agentPool[conversationId] || [])];
-      const idx = pool.findIndex((p) => p.id === agentId);
-
-      const workerMsg: WorkerMessage = {
-        workerId: agentId,
-        taskId: "",
-        messageType: "progress",
-        content: message,
-        timestamp: Date.now(),
-      };
-
-      if (idx >= 0) {
-        const existing = pool[idx];
-        pool[idx] = {
-          ...existing,
-          messages: [...(existing.messages || []), workerMsg],
-          currentTask: existing.currentTask
-            ? `${existing.currentTask} — ${message}`
-            : message,
-        };
-      } else {
-        pool.push({
-          id: agentId,
-          conversationId,
-          type: "worker",
-          name: agentId,
-          status: "running",
-          currentTask: message,
-          messages: [workerMsg],
-          startedAt: Date.now(),
-        });
-      }
-
-      return { agentPool: { ...s.agentPool, [conversationId]: pool } };
-    });
+  addTeammateMessage: () => {
+    // 由 executionStore 管理
   },
 
-  updateTeammateTask: (conversationId, agentId, task) => {
-    set((s) => {
-      const pool = [...(s.agentPool[conversationId] || [])];
-      const idx = pool.findIndex((p) => p.id === agentId);
-
-      if (idx >= 0) {
-        const existing = pool[idx];
-        pool[idx] = {
-          ...existing,
-          currentTask: task || undefined,
-          status: task ? "running" : existing.status,
-        };
-      } else {
-        pool.push({
-          id: agentId,
-          conversationId,
-          type: "worker",
-          name: agentId,
-          status: "running",
-          currentTask: task || undefined,
-          startedAt: Date.now(),
-        });
-      }
-
-      return { agentPool: { ...s.agentPool, [conversationId]: pool } };
-    });
+  updateTeammateTask: () => {
+    // 由 executionStore 管理
   },
 
   fetchSession: async (conversationId) => {
@@ -491,24 +333,6 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
 
   handleToolUse: (event) => {
     set((s) => {
-      const toolCall: ToolCallState = {
-        toolUseId: event.toolUseId,
-        toolName: event.toolName,
-        input: event.input,
-        assistantMessageId: event.assistantMessageId,
-        executionStatus: "queued",
-      };
-      const updates: Record<string, ToolCallState> = {
-        [event.toolUseId]: toolCall,
-      };
-      const idMap = { ...s.sdkIdToExecId };
-      if (event.executionId) {
-        updates[event.executionId] = {
-          ...toolCall,
-          toolUseId: event.executionId,
-        };
-        idMap[event.toolUseId] = event.executionId;
-      }
       // Create optimistic sub-agent card when task tool is called
       const cardUpdates: Record<string, SubAgentCardData> = {};
       if (event.toolName === "task" && event.conversationId) {
@@ -522,13 +346,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
           status: "running",
         };
       }
-      // 追踪当前工具调用
-      const currentToolCall: CurrentToolCall = {
-        toolName: event.toolName,
-        toolUseId: event.toolUseId,
-        conversationId: event.conversationId,
-        startedAt: Date.now(),
-      };
+      // 追踪当前执行状态（仅 agentStore 独有的标志）
       const isExecuting = { ...s.isExecuting, [event.conversationId]: true };
       const executingIds = s.executingConversationIds.includes(
           event.conversationId,
@@ -536,71 +354,28 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
         ? s.executingConversationIds
         : [...s.executingConversationIds, event.conversationId];
       return {
-        toolCalls: { ...s.toolCalls, ...updates },
-        sdkIdToExecId: idMap,
         subAgentCards: { ...s.subAgentCards, ...cardUpdates },
-        currentToolCall,
         isExecuting,
         executingConversationIds: executingIds,
       };
     });
   },
 
-  handleToolStart: (event) => {
-    set((s) => {
-      const existing = s.toolCalls[event.toolUseId];
-      const updated: ToolCallState = {
-        toolUseId: event.toolUseId,
-        toolName: event.toolName,
-        input: event.input,
-        assistantMessageId: event.assistantMessageId,
-        executionStatus: "running",
-        approvalStatus: existing?.approvalStatus,
-      };
-      const updates: Record<string, ToolCallState> = {
-        [event.toolUseId]: updated,
-      };
-      const execId = s.sdkIdToExecId[event.toolUseId];
-      if (execId) {
-        updates[execId] = { ...updated, toolUseId: execId };
-      }
-      return { toolCalls: { ...s.toolCalls, ...updates } };
-    });
+  handleToolStart: (_event) => {
+    // 委托给 executionStore——agentStore 不维护 toolCalls
   },
 
   handleToolResult: (event) => {
     set((s) => {
-      const existing = s.toolCalls[event.toolUseId];
-      const newStatus = event.isError ? "failed" : "success";
-      const updated: ToolCallState = {
-        toolUseId: event.toolUseId,
-        toolName: event.toolName || existing?.toolName || "",
-        input: existing?.input ?? {},
-        assistantMessageId: event.assistantMessageId,
-        executionStatus: newStatus,
-        approvalStatus: existing?.approvalStatus,
-        output: event.content,
-        isError: event.isError,
-      };
-      const updates: Record<string, ToolCallState> = {
-        [event.toolUseId]: updated,
-      };
-      const execId = s.sdkIdToExecId[event.toolUseId];
-      if (execId) {
-        updates[execId] = { ...updated, toolUseId: execId };
-      }
-      // 如果当前追踪的工具完成了，清除执行状态
-      const wasActive = s.currentToolCall?.toolUseId === event.toolUseId;
-      const isExecuting = wasActive ? { ...s.isExecuting } : s.isExecuting;
-      if (wasActive && event.conversationId) {
+      // 仅处理 agentStore 独有的执行标志；toolCalls/agentPool 由 executionStore 管理
+      const isExecuting = { ...s.isExecuting };
+      if (event.conversationId) {
         delete isExecuting[event.conversationId];
       }
-      const executingIds = wasActive
-        ? s.executingConversationIds.filter((id) => id !== event.conversationId)
-        : s.executingConversationIds;
+      const executingIds = s.executingConversationIds.filter(
+        (id) => id !== event.conversationId,
+      );
       return {
-        toolCalls: { ...s.toolCalls, ...updates },
-        currentToolCall: wasActive ? null : s.currentToolCall,
         isExecuting,
         executingConversationIds: executingIds,
       };
@@ -638,6 +413,27 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     });
   },
 
+  handlePermissionTimeout: (event) => {
+    // 权限请求超时（5 分钟无响应），清理挂起的权限 UI
+    // 使用 requestId 作为 key（与 handlePermissionRequest 一致）
+    set((s) => {
+      const rest = { ...s.pendingPermissions };
+      delete rest[event.requestId];
+      const existing = s.toolCalls[event.requestId];
+      const updatedToolCalls = existing
+        ? {
+          ...s.toolCalls,
+          [event.requestId]: {
+            ...existing,
+            approvalStatus: "denied" as const,
+            approvalMessage: `Permission for "${event.toolName}" timed out`,
+          },
+        }
+        : s.toolCalls;
+      return { pendingPermissions: rest, toolCalls: updatedToolCalls };
+    });
+  },
+
   handleAskUser: (event) => {
     set((s) => ({
       pendingAskUser: { ...s.pendingAskUser, [event.askId]: event },
@@ -663,18 +459,12 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     }
   },
 
-  handleStatus: (conversationId, message) => {
-    set((s) => ({
-      agentStatus: { ...s.agentStatus, [conversationId]: message },
-    }));
+  handleStatus: () => {
+    // 由 executionStore 管理
   },
 
-  clearStatus: (conversationId) => {
-    set((s) => {
-      const rest = { ...s.agentStatus };
-      delete rest[conversationId];
-      return { agentStatus: rest };
-    });
+  clearStatus: () => {
+    // 由 executionStore 管理
   },
 
   handleDone: (event) => {
@@ -700,12 +490,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     set((s) => {
       const isExecuting = { ...s.isExecuting };
       delete isExecuting[event.conversationId];
-      // Guard: only clear currentToolCall if it belongs to this conversation.
-      // If another conversation's tool call replaced ours, leave it alone.
-      const shouldClear = !s.currentToolCall
-        || s.currentToolCall.conversationId === event.conversationId;
       return {
-        currentToolCall: shouldClear ? null : s.currentToolCall,
         isExecuting,
         executingConversationIds: s.executingConversationIds.filter(
           (id) => id !== event.conversationId,
@@ -731,7 +516,6 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
         const isExecuting = { ...s.isExecuting };
         delete isExecuting[event.conversationId];
         return {
-          currentToolCall: null,
           isExecuting,
           executingConversationIds: s.executingConversationIds.filter(
             (id) => id !== event.conversationId,
@@ -816,7 +600,6 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
         const isExecuting = { ...s.isExecuting };
         delete isExecuting[event.conversationId];
         return {
-          currentToolCall: null,
           isExecuting,
           executingConversationIds: s.executingConversationIds.filter(
             (id) => id !== event.conversationId,
@@ -832,7 +615,12 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     }));
     // Auto-clear after the retry duration
     const clearAfter = event.retryAfterMs > 0 ? event.retryAfterMs : 5000;
-    setTimeout(() => {
+    // Clear any existing timer for this conversation
+    if (_rateLimitTimers[event.conversationId]) {
+      clearTimeout(_rateLimitTimers[event.conversationId]);
+    }
+    _rateLimitTimers[event.conversationId] = setTimeout(() => {
+      delete _rateLimitTimers[event.conversationId];
       set((s) => {
         const rest = { ...s.rateLimitInfo };
         delete rest[event.conversationId];
@@ -853,36 +641,10 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
       childConversationId: event.childConversationId,
       childSessionId: event.childSessionId,
     };
-    // 同时写入 agentPool
-    const poolItem: AgentPoolItem = {
-      id: cardId,
-      conversationId: event.conversationId,
-      type: "sub_agent",
-      name: event.agentName || event.agentType,
-      status: event.status === "failed"
-        ? "failed"
-        : event.status === "completed"
-        ? "completed"
-        : "running",
-      agentType: event.agentType,
-      childConversationId: event.childConversationId,
-      childSessionId: event.childSessionId,
-      summary: event.description,
-      startedAt: Date.now(),
-    };
-    set((s) => {
-      const pool = [...(s.agentPool[event.conversationId] || [])];
-      const idx = pool.findIndex((p) => p.id === cardId);
-      if (idx >= 0) {
-        pool[idx] = { ...pool[idx], ...poolItem };
-      } else {
-        pool.push(poolItem);
-      }
-      return {
-        subAgentCards: { ...s.subAgentCards, [cardId]: card },
-        agentPool: { ...s.agentPool, [event.conversationId]: pool },
-      };
-    });
+    // 同时写入 agentPool — subAgentCards 已通过 card 写入
+    set((s) => ({
+      subAgentCards: { ...s.subAgentCards, [cardId]: card },
+    }));
   },
 
   expirePendingPermissions: (conversationId) => {
@@ -941,9 +703,9 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
 
         // Historical records still showing pending/running means the agent
         // was interrupted or a duplicate record was left behind.
-        // Treat them as success to avoid perpetual loading spinners.
+        // Treat them as cancelled to differentiate from actually completed executions.
         if (executionStatus === "queued" || executionStatus === "running") {
-          executionStatus = "success";
+          executionStatus = "cancelled";
         }
 
         let approvalStatus: ToolCallState["approvalStatus"] | undefined;
@@ -985,11 +747,18 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
   },
 
   clearConversation: (conversationId) => {
+    // Delegate toolCalls/agentPool/agentStatus cleanup to executionStore
+    useExecutionStore.getState().clearConversation(conversationId);
+
+    // Clear rate-limit timer for this conversation
+    if (_rateLimitTimers[conversationId]) {
+      clearTimeout(_rateLimitTimers[conversationId]);
+      delete _rateLimitTimers[conversationId];
+    }
+
     set((s) => {
       const sessions = { ...s.sessions };
       delete sessions[conversationId];
-      const agentStatus = { ...s.agentStatus };
-      delete agentStatus[conversationId];
 
       const pendingPermissions: Record<string, PermissionRequestEvent> = {};
       for (const [id, pr] of Object.entries(s.pendingPermissions)) {
@@ -1005,9 +774,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
         }
       }
 
-      // ToolCallState doesn't carry conversationId directly, but we can identify
-      // related tool calls via the pendingPermissions that were already filtered above.
-      // Collect toolUseIds from the removed permissions, then remove those from toolCalls.
+      // Clean up sdkIdToExecId mappings (toolCalls/agentPool/agentStatus handled by executionStore)
       const removedPermKeys = new Set<string>();
       for (const [id, pr] of Object.entries(s.pendingPermissions)) {
         if (pr.conversationId === conversationId) {
@@ -1015,14 +782,6 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
           removedPermKeys.add(pr.toolUseId);
         }
       }
-      const toolCalls: Record<string, ToolCallState> = {};
-      for (const [id, tc] of Object.entries(s.toolCalls)) {
-        if (!removedPermKeys.has(id) && !removedPermKeys.has(tc.toolUseId)) {
-          toolCalls[id] = tc;
-        }
-      }
-
-      // Also clean up sdkIdToExecId mappings for removed tool calls
       const sdkIdToExecId: Record<string, string> = {};
       for (const [sdkId, execId] of Object.entries(s.sdkIdToExecId)) {
         if (!removedPermKeys.has(sdkId) && !removedPermKeys.has(execId)) {
@@ -1045,10 +804,8 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
       delete subAgentCards[conversationId];
       return {
         sessions,
-        agentStatus,
         pendingPermissions,
         pendingAskUser,
-        toolCalls,
         sdkIdToExecId,
         rateLimitInfo,
         pausedConversations,
@@ -1097,9 +854,10 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
   },
 }));
 
-// ── Event listener setup ─────────────────────────────────────────────────
+// Rate-limit timer tracking for cleanup
+const _rateLimitTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
-let _listenersSetup = false;
+let _agentListenerRefCount = 0;
 
 /**
  * 注册 agentStore 独有的 Tauri 事件监听器。
@@ -1107,10 +865,12 @@ let _listenersSetup = false;
  * 委托给 setupExecutionEventListeners 处理，避免重复。
  */
 export function setupAgentEventListeners(): () => void {
-  if (_listenersSetup) {
-    return () => {};
+  _agentListenerRefCount++;
+  if (_agentListenerRefCount > 1) {
+    return () => {
+      _agentListenerRefCount--;
+    };
   }
-  _listenersSetup = true;
 
   // 执行事件由 executionStore 统一接管
   const execCleanup = setupExecutionEventListeners();
@@ -1124,6 +884,15 @@ export function setupAgentEventListeners(): () => void {
     listen<PermissionRequestEvent>("agent-permission-request", (event) => {
       store.handlePermissionRequest(event.payload);
     }),
+  );
+
+  unlisteners.push(
+    listen<{ conversationId: string; requestId: string; toolName: string }>(
+      "agent-permission-timeout",
+      (event) => {
+        store.handlePermissionTimeout(event.payload);
+      },
+    ),
   );
 
   unlisteners.push(
@@ -1185,10 +954,13 @@ export function setupAgentEventListeners(): () => void {
   );
 
   return () => {
-    _listenersSetup = false;
-    execCleanup();
-    for (const p of unlisteners) {
-      p.then((u) => u());
+    _agentListenerRefCount--;
+    if (_agentListenerRefCount <= 0) {
+      _agentListenerRefCount = 0;
+      execCleanup();
+      for (const p of unlisteners) {
+        p.then((u) => u());
+      }
     }
   };
 }

@@ -13,10 +13,9 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest, RagContextResult};
+use axagent_harness::workflow_types::WorkflowNode;
 use futures::StreamExt;
-use sea_orm::DatabaseConnection;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -60,7 +59,7 @@ pub(crate) type ProviderCache = Option<(
     Arc<dyn axagent_harness::ProviderAdapter>,
     String,
 )>;
-pub(crate) type ProfileCache = HashMap<String, axagent_core::entity::agent_profiles::Model>;
+pub(crate) type ProfileCache = HashMap<String, axagent_harness::types::AgentProfile>;
 
 pub type RagCallback = Arc<
     dyn Fn(
@@ -134,7 +133,6 @@ pub struct PlanStepEvent {
 // ── AgentExecutor ──
 
 pub struct AgentExecutor {
-    db: Arc<DatabaseConnection>,
     master_key: [u8; 32],
     /// RAG 知识源检索回调（由 WorkEngine.set_rag_callback 共享注入，None = 未启用）
     rag_callback: Arc<std::sync::Mutex<Option<RagCallback>>>,
@@ -166,15 +164,14 @@ pub struct AgentExecutor {
 }
 
 impl AgentExecutor {
-    pub fn new(db: Arc<DatabaseConnection>, master_key: [u8; 32]) -> Self {
-        Self::empty(db, master_key)
+    pub fn new(master_key: [u8; 32]) -> Self {
+        Self::empty(master_key)
     }
 
     /// 内部 helper：构造不带任何注入状态的实例（所有 slot 都为 None）。
     /// 一般不应直接调用，外部请用 `with_shared_caches` + `set_provider_registry` (via HasProviderRegistry trait)。
-    fn empty(db: Arc<DatabaseConnection>, master_key: [u8; 32]) -> Self {
+    fn empty(master_key: [u8; 32]) -> Self {
         Self {
-            db,
             master_key,
             rag_callback: Arc::new(std::sync::Mutex::new(None)),
             engine: Arc::new(std::sync::Mutex::new(None)),
@@ -253,12 +250,11 @@ impl AgentExecutor {
 
     /// 构造使用共享缓存的 executor（WorkEngine 内部使用，跨执行复用缓存）。
     pub fn with_shared_caches(
-        db: Arc<DatabaseConnection>,
         master_key: [u8; 32],
         default_provider_cache: Arc<Mutex<ProviderCache>>,
         profile_cache: Arc<Mutex<ProfileCache>>,
     ) -> Self {
-        let mut s = Self::empty(db, master_key);
+        let mut s = Self::empty(master_key);
         s.default_provider_cache = default_provider_cache;
         s.profile_cache = profile_cache;
         s
@@ -267,7 +263,7 @@ impl AgentExecutor {
 
 impl Default for AgentExecutor {
     fn default() -> Self {
-        Self::empty(Arc::new(DatabaseConnection::default()), [0u8; 32])
+        Self::empty([0u8; 32])
     }
 }
 
@@ -299,8 +295,7 @@ impl NodeExecutorTrait for AgentExecutor {
         };
 
         // 1. 加载 agent profile（带缓存）
-        use axagent_core::entity::agent_profiles;
-        use sea_orm::EntityTrait;
+        // 1. 加载 agent profile（带缓存，经 harness repository 抽象，不直接依赖 entities）
         let profile = if let Some(ref pid) = an.config.agent_profile_id {
             // 先查缓存
             {
@@ -309,8 +304,8 @@ impl NodeExecutorTrait for AgentExecutor {
                     Some(cached.clone())
                 } else {
                     drop(cache);
-                    let result = agent_profiles::Entity::find_by_id(pid.as_str())
-                        .one(self.db.as_ref())
+                    let result = axagent_harness::repositories::agent_profile_repository()
+                        .get_agent_profile(pid.as_str())
                         .await
                         .map_err(|e| {
                             NodeError::exec_failed(
@@ -332,17 +327,11 @@ impl NodeExecutorTrait for AgentExecutor {
         // 2. 解析 provider + key + model（带缓存）
         // 优先级：节点 config.model > 会话 __workflow_model__/__workflow_provider_id__ > profile.suggested_provider_id > 项目默认
         let node_model = an.config.model.as_deref().filter(|m| !m.is_empty());
-        let session_model = context
-            .variables
-            .get(super::WORKFLOW_MODEL_VAR)
-            .and_then(|v| v.as_str());
-        let session_provider_id = context
-            .variables
-            .get(super::WORKFLOW_PROVIDER_ID_VAR)
-            .and_then(|v| v.as_str());
-        let profile_suggested = profile
-            .as_ref()
-            .and_then(|p| p.suggested_provider_id.as_deref());
+        let session_model =
+            context.variables.get(super::WORKFLOW_MODEL_VAR).and_then(|v| v.as_str());
+        let session_provider_id =
+            context.variables.get(super::WORKFLOW_PROVIDER_ID_VAR).and_then(|v| v.as_str());
+        let profile_suggested = profile.as_ref().and_then(|p| p.suggested_provider_id.as_deref());
 
         let (prov, key, model, adapter, api_key) = self
             .resolve_provider(node_model, session_model, session_provider_id, profile_suggested)
@@ -370,10 +359,8 @@ impl NodeExecutorTrait for AgentExecutor {
 
         // 4. 构建 prompt：Role + Expert + 行内追加（运行时拼接，不预缓存）
         let role_desc = resolve_role(&an.config, profile.as_ref());
-        let role_name = profile
-            .as_ref()
-            .and_then(|p| p.agent_role.as_deref())
-            .unwrap_or("executor");
+        let role_name =
+            profile.as_ref().and_then(|p| p.agent_role.as_deref()).unwrap_or("executor");
         let mut all_segments: Vec<TemplateSegment> = Vec::new();
 
         // 4a. 角色前缀 + 领域头部约束（primacy 锚定）
@@ -389,17 +376,18 @@ impl NodeExecutorTrait for AgentExecutor {
         if let Some(ref p) = profile {
             // 解析 Role 的提示词
             if let Some(ref role_name) = p.agent_role
-                && let Some(resolved) = crate::AgentRole::resolve(self.db.as_ref(), role_name).await
+                && let Ok(Some(resolved)) = axagent_harness::repositories::agent_role_repository()
+                    .get_agent_role(role_name)
+                    .await
                 && !resolved.system_prompt.is_empty()
             {
                 all_segments.extend(compile_prompt(&resolved.system_prompt).segments);
             }
             // 解析 Expert 的提示词
             if let Some(ref expert_id) = p.expert_id
-                && let Ok(Some(expert)) =
-                    axagent_core::entity::agency_experts::Entity::find_by_id(expert_id)
-                        .one(self.db.as_ref())
-                        .await
+                && let Ok(Some(expert)) = axagent_harness::repositories::agency_expert_repository()
+                    .get_agency_expert(expert_id)
+                    .await
                 && !expert.system_prompt.is_empty()
             {
                 all_segments.extend(compile_prompt(&expert.system_prompt).segments);
@@ -443,11 +431,7 @@ impl NodeExecutorTrait for AgentExecutor {
 ——即使部分数据缺失，也要基于可用信息给出明确的看多/看空/中性判断，不要输出占位文本。\n\
 ——该股票的基本面信息（代码、名称、行业）已在上下文中给出，请充分利用。\n\
 ——绝不允许输出'数据缺失'、'无法获取'、'工具失败'、'抱歉'等拒绝句式。\n\n",
-                    missing_sources
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    missing_sources.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 );
                 all_segments.push(TemplateSegment::Static(msg));
             }
@@ -572,17 +556,12 @@ impl NodeExecutorTrait for AgentExecutor {
             }
         }
 
-        let compiled = CompiledPrompt {
-            segments: all_segments,
-            variable_refs: Vec::new(),
-        };
+        let compiled = CompiledPrompt { segments: all_segments, variable_refs: Vec::new() };
 
         // 拉取内建变量(可选)。由主 crate 在 as-of 模式下注入 data_freshness / as_of_date 等
         // 跨领域通用状态;None 时行为与历史完全一致。
         let builtin_vars: Option<std::collections::HashMap<String, String>> =
-            lock_or_recover(self.builtin_vars_provider.lock())
-                .as_ref()
-                .map(|provider| provider());
+            lock_or_recover(self.builtin_vars_provider.lock()).as_ref().map(|provider| provider());
         // 内建变量注入 variables（若有），确保模板渲染时 `{{data_freshness}}` 等占位符可解析
         let mut enriched_variables = context.variables.clone();
         if let Some(ref vars) = builtin_vars {
@@ -651,22 +630,22 @@ impl NodeExecutorTrait for AgentExecutor {
                     "tool_calls_made": [], "node_id": node.base_id(), "dry_run": true,
                 }),
                 output_var: Some(an.config.output_var.clone()),
+                control: None,
             });
         }
 
         // 构建暴露给 LLM 的工具定义
         // 固定工具（上游 ToolNode 结果已注入 context_sources）不暴露
         // 向后兼容：exposed_tools 为空时暴露全部工具
-        let exposed_list: Vec<&axagent_core::workflow_types::ToolDef> =
-            if an.config.exposed_tools.is_empty() {
-                an.config.tools.iter().collect()
-            } else {
-                an.config
-                    .tools
-                    .iter()
-                    .filter(|td| an.config.exposed_tools.contains(&td.name))
-                    .collect()
-            };
+        let exposed_list: Vec<&axagent_harness::workflow_types::ToolDef> = if an
+            .config
+            .exposed_tools
+            .is_empty()
+        {
+            an.config.tools.iter().collect()
+        } else {
+            an.config.tools.iter().filter(|td| an.config.exposed_tools.contains(&td.name)).collect()
+        };
 
         let tools: Option<Vec<axagent_harness::types::ChatTool>> = if exposed_list.is_empty() {
             None
@@ -747,10 +726,25 @@ impl NodeExecutorTrait for AgentExecutor {
                 conversation: None,
                 previous_response_id: None,
                 store: None,
+                response_format: None,
             };
 
-            // 流式调用 LLM，聚合增量块
-            let mut stream = adapter.chat_stream(&req_ctx, request, None);
+            // 流式调用 LLM（经统一入口 execute_llm_stream，获得 PromptGuard/截断/缓存/审计）
+            let llm_config = axagent_harness::LlmCallConfig::default();
+            let mut stream = axagent_harness::execute_llm_stream(
+                adapter.as_ref(),
+                &req_ctx,
+                request,
+                &llm_config,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                NodeError::exec_failed(
+                    error_code::UNSUPPORTED_PROVIDER,
+                    format!("Agent LLM stream 初始化失败: {e}"),
+                )
+            })?;
             let mut stream_content = String::new();
             let mut stream_thinking: Option<String> = None;
             let mut stream_tool_calls: Option<Vec<axagent_harness::types::ToolCall>> = None;
@@ -764,9 +758,8 @@ impl NodeExecutorTrait for AgentExecutor {
             // 会让整个 JoinSet 卡住，其他已完成 Agent 的结果无法推进引擎。
             // 注：AgentNodeConfig.stream_chunk_timeout_secs 字段将在后续版本中扩展。
             let chunk_timeout = Duration::from_secs(120);
-            while let Some(chunk) = tokio::time::timeout(chunk_timeout, stream.next())
-                .await
-                .map_err(|_| {
+            while let Some(chunk) =
+                tokio::time::timeout(chunk_timeout, stream.next()).await.map_err(|_| {
                     NodeError::exec_failed(
                         error_code::TIMEOUT,
                         format!(
@@ -793,7 +786,7 @@ impl NodeExecutorTrait for AgentExecutor {
                     stream_thinking = Some(thinking.clone());
                 }
                 if let Some(usage) = chunk.usage {
-                    stream_usage = (usage.prompt_tokens, usage.completion_tokens);
+                    stream_usage = (usage.input_tokens, usage.output_tokens);
                 }
                 if chunk.tool_calls.is_some() {
                     stream_tool_calls = chunk.tool_calls;
@@ -850,10 +843,7 @@ impl NodeExecutorTrait for AgentExecutor {
 
             // 检查是否有工具调用
             let tool_calls = stream_tool_calls;
-            let has_tool_calls = tool_calls
-                .as_ref()
-                .map(|tc| !tc.is_empty())
-                .unwrap_or(false);
+            let has_tool_calls = tool_calls.as_ref().map(|tc| !tc.is_empty()).unwrap_or(false);
 
             if !has_tool_calls {
                 // LLM 返回纯文本，结束循环
@@ -1120,6 +1110,7 @@ impl NodeExecutorTrait for AgentExecutor {
                 "node_id": node.base_id(),
             }),
             output_var: Some(an.config.output_var.clone()),
+            control: None,
         })
     }
 }
@@ -1130,7 +1121,7 @@ impl AgentExecutor {
     #[allow(clippy::too_many_arguments)]
     async fn execute_plan_mode(
         &self,
-        an: &axagent_core::workflow_types::AgentNode,
+        an: &axagent_harness::workflow_types::AgentNode,
         _context: &ExecutionState,
         prov: &axagent_harness::types::ProviderConfig,
         api_key: &str,
@@ -1138,10 +1129,10 @@ impl AgentExecutor {
         adapter: &std::sync::Arc<dyn axagent_harness::ProviderAdapter>,
         node: &WorkflowNode,
     ) -> Result<NodeOutput, NodeError> {
-        use axagent_core::plan_compiler::compile_plan_to_dag;
         use axagent_harness::plan_types::{Plan, TaskStatus};
+        use axagent_kit::plan_compiler::compile_plan_to_dag;
         let role_desc = resolve_role(&an.config, None);
-        let base_url = axagent_harness::url_utils::resolve_base_url_for_type(
+        let base_url = axagent_providers::url_utils::resolve_base_url_for_type(
             &prov.api_host,
             &prov.provider_type,
         );
@@ -1164,40 +1155,43 @@ impl AgentExecutor {
             previous_response_id: None,
             store_response: None,
         };
-        let resp = adapter
-            .chat(
-                &plan_ctx,
-                axagent_harness::types::ChatRequest {
-                    model: model.to_string(),
-                    messages: vec![axagent_harness::types::ChatMessage {
-                        role: "user".to_string(),
-                        content: axagent_harness::types::ChatContent::Text(plan_prompt),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        thinking: None,
-                    }],
-                    stream: false,
-                    temperature: Some(0.0),
-                    max_tokens: Some(4096),
-                    top_p: None,
-                    tools: None,
-                    thinking_budget: None,
-                    use_max_completion_tokens: None,
-                    thinking_param_style: None,
-                    api_mode: None,
-                    instructions: None,
-                    conversation: None,
-                    previous_response_id: None,
-                    store: None,
-                },
-            )
-            .await
-            .map_err(|e| {
-                NodeError::exec_failed(error_code::UNSUPPORTED_PROVIDER, format!("Plan LLM: {e}"))
-            })?;
+        let llm_config = axagent_harness::LlmCallConfig::default();
+        let resp = axagent_harness::execute_llm(
+            &**adapter,
+            &plan_ctx,
+            axagent_harness::types::ChatRequest {
+                model: model.to_string(),
+                messages: vec![axagent_harness::types::ChatMessage {
+                    role: "user".to_string(),
+                    content: axagent_harness::types::ChatContent::Text(plan_prompt),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    thinking: None,
+                }],
+                stream: false,
+                temperature: Some(0.0),
+                max_tokens: Some(4096),
+                top_p: None,
+                tools: None,
+                thinking_budget: None,
+                use_max_completion_tokens: None,
+                thinking_param_style: None,
+                api_mode: None,
+                instructions: None,
+                conversation: None,
+                previous_response_id: None,
+                store: None,
+                response_format: None,
+            },
+            &llm_config,
+        )
+        .await
+        .map_err(|e| {
+            NodeError::exec_failed(error_code::UNSUPPORTED_PROVIDER, format!("Plan LLM: {e}"))
+        })?;
 
-        let text = resp.content.trim();
-        let json = axagent_core::extract_json_from_llm_response(text);
+        let text = resp.response.content.trim();
+        let json = axagent_kit::utils::extract_json_from_llm_response(text);
         let plan: Plan = serde_json::from_str(json).map_err(|e| {
             let preview = &json[..200.min(json.len())];
             NodeError::exec_failed(
@@ -1213,10 +1207,7 @@ impl AgentExecutor {
             let phase_summaries: Vec<PlanPhaseSummary> = plan
                 .phases
                 .iter()
-                .map(|p| PlanPhaseSummary {
-                    name: p.name.clone(),
-                    task_count: p.tasks.len(),
-                })
+                .map(|p| PlanPhaseSummary { name: p.name.clone(), task_count: p.tasks.len() })
                 .collect();
             let approved = on_ready(PlanApprovalRequest {
                 goal: plan.goal.clone(),
@@ -1255,25 +1246,21 @@ impl AgentExecutor {
                 .clone()
             // data dropped here
         };
-        let phases_json: Vec<serde_json::Value> = plan
-            .phases
-            .iter()
-            .map(|p| serde_json::to_value(p).unwrap_or_default())
-            .collect();
-        lock_or_recover(planner_arc.lock())
-            .create_plan(&an.config.system_prompt, &phases_json)
-            .map_err(|e| {
+        let phases_json: Vec<serde_json::Value> =
+            plan.phases.iter().map(|p| serde_json::to_value(p).unwrap_or_default()).collect();
+        // Bundle planner operations into a single lock scope to avoid TOCTOU
+        {
+            let mut planner = lock_or_recover(planner_arc.lock());
+            planner.create_plan(&an.config.system_prompt, &phases_json).map_err(|e| {
                 NodeError::exec_failed(error_code::VALIDATION_FAILED, format!("Plan 创建失败: {e}"))
             })?;
-
-        lock_or_recover(planner_arc.lock())
-            .start_execution()
-            .map_err(|e| {
+            planner.start_execution().map_err(|e| {
                 NodeError::exec_failed(
                     error_code::UNSUPPORTED_PROVIDER,
                     format!("Plan validation: {e}"),
                 )
             })?;
+        }
 
         let phase_count = plan.phases.len();
         let task_count: u32 = plan.phases.iter().map(|p| p.tasks.len() as u32).sum();
@@ -1290,10 +1277,8 @@ impl AgentExecutor {
                         .to_string(),
                 ));
             }
-            let engine = lock_or_recover(self.engine.lock())
-                .as_ref()
-                .cloned()
-                .ok_or_else(|| {
+            let engine =
+                lock_or_recover(self.engine.lock()).as_ref().cloned().ok_or_else(|| {
                     NodeError::exec_failed(
                         error_code::VALIDATION_FAILED,
                         "Plan 模式需要 WorkEngine 引用，请通过 AgentExecutor::with_engine() 注入"
@@ -1313,15 +1298,15 @@ impl AgentExecutor {
 
             match exec_result {
                 Ok((wf_result, _wf)) => {
-                    for (pi, phase) in current_plan.phases.iter().enumerate() {
-                        for (ti, task) in phase.tasks.iter().enumerate() {
-                            let key = format!("r_p{pi}_t{ti}_{}", task.id);
-                            if let Some(v) = wf_result.results.get(&key) {
-                                lock_or_recover(planner_arc.lock()).mark_task_completed(
-                                    pi,
-                                    ti,
-                                    v.clone(),
-                                );
+                    // Bundle all mark_task_completed calls into a single lock scope
+                    {
+                        let mut planner = lock_or_recover(planner_arc.lock());
+                        for (pi, phase) in current_plan.phases.iter().enumerate() {
+                            for (ti, task) in phase.tasks.iter().enumerate() {
+                                let key = format!("r_p{pi}_t{ti}_{}", task.id);
+                                if let Some(v) = wf_result.results.get(&key) {
+                                    planner.mark_task_completed(pi, ti, v.clone());
+                                }
                             }
                         }
                     }
@@ -1394,12 +1379,12 @@ impl AgentExecutor {
                         .request_replan("StepFailed", &[reason_json])
                     {
                         Ok(()) => {
-                            if let Some(p) = lock_or_recover(planner_arc.lock())
+                            // Re-read from the same planner lock scope
+                            current_plan = lock_or_recover(planner_arc.lock())
                                 .current_plan()
                                 .and_then(|v| serde_json::from_value::<Plan>(v).ok())
-                            {
-                                current_plan = p;
-                            } else {
+                                .unwrap_or_else(|| current_plan.clone());
+                            if current_plan.phases.is_empty() {
                                 break serde_json::json!({"error": "Replan produced no plan"});
                             }
                         },
@@ -1421,6 +1406,7 @@ impl AgentExecutor {
                 "node_id": node.base_id(),
             }),
             output_var: Some(an.config.output_var.clone()),
+            control: None,
         })
     }
 }
@@ -1511,12 +1497,7 @@ async fn execute_tool(
         .callbacks
         .as_ref()
         .and_then(|cbs| cbs.tool_handlers.get(tool_name).cloned())
-        .or_else(|| {
-            context
-                .callbacks
-                .as_ref()
-                .and_then(|cbs| cbs.tool_fallback.clone())
-        });
+        .or_else(|| context.callbacks.as_ref().and_then(|cbs| cbs.tool_fallback.clone()));
 
     match cb {
         Some(handler) => handler(tool_name.to_string(), args).await,
@@ -1560,7 +1541,6 @@ impl AgentExecutor {
         }
 
         let result = super::resolve_provider_and_adapter(
-            &self.db,
             &self.master_key,
             self.provider_registry.as_ref(),
             node_model,
@@ -1584,8 +1564,8 @@ impl AgentExecutor {
 
 /// 解析角色描述：从 AgentProfile 获取，无 Profile 时默认 "executor"
 fn resolve_role(
-    _config: &axagent_core::workflow_types::AgentNodeConfig,
-    profile: Option<&axagent_core::entity::agent_profiles::Model>,
+    _config: &axagent_harness::workflow_types::AgentNodeConfig,
+    profile: Option<&axagent_harness::types::AgentProfile>,
 ) -> String {
     if let Some(p) = profile
         && let Some(ref role) = p.agent_role
@@ -1656,7 +1636,7 @@ fn parse_rag_source_ids(ids: &[String]) -> (Vec<String>, Vec<String>, Vec<String
 }
 
 fn user_prompt_for_rag(
-    config: &axagent_core::workflow_types::AgentNodeConfig,
+    config: &axagent_harness::workflow_types::AgentNodeConfig,
     variables: &std::collections::HashMap<String, Value>,
 ) -> String {
     if !config.context_sources.is_empty() {
@@ -2205,7 +2185,6 @@ fn insert_missing_colon(s: &str) -> String {
 /// 扁平 JSON 模式下不再需要复杂的未闭合字符串修复。
 /// flat JSON schema（最多 5 字段、无嵌套数组）的 LLM 输出极少出现此类错误。
 /// 保留此函数仅为兼容旧模板过渡期；后续可删除。
-#[allow(dead_code)]
 fn repair_unclosed_json_strings() -> Option<String> {
     None
 }
@@ -2599,9 +2578,7 @@ fn validate_strict_mode_output(
 
         // 模式3b: 括号缺失/截断修复（补充缺失的 ]/}，处理"数组未关继续写父级字段"模式）
         if let Some(trunc_fixed) = try_fix_truncated_json(trimmed)
-            && !candidates
-                .iter()
-                .any(|x| x.as_str() == trunc_fixed.as_str())
+            && !candidates.iter().any(|x| x.as_str() == trunc_fixed.as_str())
         {
             candidates.push(trunc_fixed);
         }
@@ -2653,9 +2630,7 @@ fn validate_strict_mode_output(
                 }
                 // 截断 JSON 修复
                 if let Some(trunc_fixed) = try_fix_truncated_json(c)
-                    && !candidates
-                        .iter()
-                        .any(|x| x.as_str() == trunc_fixed.as_str())
+                    && !candidates.iter().any(|x| x.as_str() == trunc_fixed.as_str())
                 {
                     fixes.push(trunc_fixed);
                 }

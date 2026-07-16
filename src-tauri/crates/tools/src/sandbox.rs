@@ -24,9 +24,11 @@ impl Default for SandboxConfig {
             allowed_commands: Vec::new(),
             denied_commands: Vec::new(),
             network_enabled: false,
-            max_memory_mb: Some(512),
-            max_cpu_time_secs: Some(60),
-            max_output_bytes: Some(1024 * 1024),
+            // m5: 调整默认值以适应现代开发任务（编译、数据处理等）。
+            // 内存从 512MB → 2048MB，CPU 从 60s → 300s，输出从 1MB → 10MB。
+            max_memory_mb: Some(2048),
+            max_cpu_time_secs: Some(300),
+            max_output_bytes: Some(10 * 1024 * 1024),
             env_whitelist: vec!["PATH".to_string(), "HOME".to_string(), "TEMP".to_string()],
         }
     }
@@ -56,7 +58,7 @@ pub struct SandboxResult {
     pub violations: Vec<SandboxViolation>,
 }
 
-pub struct SecuritySandbox {
+pub struct AccessPolicyValidator {
     config: SandboxConfig,
     platform: SandboxPlatform,
 }
@@ -69,7 +71,7 @@ pub enum SandboxPlatform {
     Unknown,
 }
 
-impl SecuritySandbox {
+impl AccessPolicyValidator {
     pub fn new(config: SandboxConfig) -> Self {
         let platform = if cfg!(target_os = "linux") {
             SandboxPlatform::Linux
@@ -98,36 +100,24 @@ impl SecuritySandbox {
                     resource: path.display().to_string(),
                     message: format!("Path '{}' is in denied list", path.display()),
                 });
-                return SandboxResult {
-                    allowed: false,
-                    violations,
-                };
+                return SandboxResult { allowed: false, violations };
             }
         }
 
         if !self.config.allowed_paths.is_empty() {
-            let is_allowed = self
-                .config
-                .allowed_paths
-                .iter()
-                .any(|allowed| path.starts_with(allowed));
+            let is_allowed =
+                self.config.allowed_paths.iter().any(|allowed| path.starts_with(allowed));
             if !is_allowed {
                 violations.push(SandboxViolation {
                     violation_type: SandboxViolationType::PathAccessDenied,
                     resource: path.display().to_string(),
                     message: format!("Path '{}' is not in allowed list", path.display()),
                 });
-                return SandboxResult {
-                    allowed: false,
-                    violations,
-                };
+                return SandboxResult { allowed: false, violations };
             }
         }
 
-        SandboxResult {
-            allowed: true,
-            violations,
-        }
+        SandboxResult { allowed: true, violations }
     }
 
     pub fn check_command(&self, command: &str) -> SandboxResult {
@@ -159,10 +149,7 @@ impl SecuritySandbox {
             };
         }
 
-        SandboxResult {
-            allowed: true,
-            violations: Vec::new(),
-        }
+        SandboxResult { allowed: true, violations: Vec::new() }
     }
 
     pub fn check_network(&self) -> SandboxResult {
@@ -176,10 +163,7 @@ impl SecuritySandbox {
                 }],
             }
         } else {
-            SandboxResult {
-                allowed: true,
-                violations: Vec::new(),
-            }
+            SandboxResult { allowed: true, violations: Vec::new() }
         }
     }
 
@@ -196,30 +180,32 @@ impl SecuritySandbox {
                 }],
             };
         }
-        SandboxResult {
-            allowed: true,
-            violations: Vec::new(),
-        }
+        SandboxResult { allowed: true, violations: Vec::new() }
     }
 
     /// 验证当前进程环境变量是否符合白名单
-    /// 返回被拒绝的环境变量列表
-    pub fn validate_environment(&self) -> Vec<String> {
-        let mut denied = Vec::new();
+    /// 返回包含违规详情的 SandboxResult（advisory，不阻止执行）。
+    pub fn validate_environment(&self) -> SandboxResult {
+        let mut violations = Vec::new();
         for (key, _value) in std::env::vars() {
-            if !self
-                .config
-                .env_whitelist
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&key))
-            {
-                denied.push(key);
+            if !self.config.env_whitelist.iter().any(|allowed| allowed.eq_ignore_ascii_case(&key)) {
+                violations.push(SandboxViolation {
+                    violation_type: SandboxViolationType::EnvVarDenied,
+                    resource: key.clone(),
+                    message: format!("Environment variable '{}' is not whitelisted", key),
+                });
             }
         }
-        if !denied.is_empty() {
-            tracing::warn!("Non-whitelisted environment variables detected: {:?}", denied);
+        if !violations.is_empty() {
+            tracing::warn!(
+                "Non-whitelisted environment variables detected: {:?}",
+                violations.iter().map(|v| &v.resource).collect::<Vec<_>>()
+            );
         }
-        denied
+        SandboxResult {
+            allowed: true, // Advisory only — callers may choose to block
+            violations,
+        }
     }
 
     pub fn get_platform_recommendations(&self) -> Vec<String> {
@@ -267,7 +253,7 @@ mod tests {
             allowed_paths: vec![PathBuf::from("/workspace")],
             ..Default::default()
         };
-        let sandbox = SecuritySandbox::new(config);
+        let sandbox = AccessPolicyValidator::new(config);
         let result = sandbox.check_path_access(PathBuf::from("/workspace/file.txt").as_path());
         assert!(result.allowed);
     }
@@ -278,14 +264,14 @@ mod tests {
             allowed_paths: vec![PathBuf::from("/workspace")],
             ..Default::default()
         };
-        let sandbox = SecuritySandbox::new(config);
+        let sandbox = AccessPolicyValidator::new(config);
         let result = sandbox.check_path_access(PathBuf::from("/etc/passwd").as_path());
         assert!(!result.allowed);
     }
 
     #[test]
     fn test_command_allowed() {
-        let sandbox = SecuritySandbox::with_default_config();
+        let sandbox = AccessPolicyValidator::with_default_config();
         let result = sandbox.check_command("ls -la");
         assert!(result.allowed);
     }
@@ -296,28 +282,28 @@ mod tests {
             denied_commands: vec!["rm".to_string(), "sudo".to_string()],
             ..Default::default()
         };
-        let sandbox = SecuritySandbox::new(config);
+        let sandbox = AccessPolicyValidator::new(config);
         let result = sandbox.check_command("rm -rf /");
         assert!(!result.allowed);
     }
 
     #[test]
     fn test_network_denied_by_default() {
-        let sandbox = SecuritySandbox::with_default_config();
+        let sandbox = AccessPolicyValidator::with_default_config();
         let result = sandbox.check_network();
         assert!(!result.allowed);
     }
 
     #[test]
     fn test_env_var_whitelist() {
-        let sandbox = SecuritySandbox::with_default_config();
+        let sandbox = AccessPolicyValidator::with_default_config();
         assert!(sandbox.check_env_var("PATH").allowed);
         assert!(!sandbox.check_env_var("SECRET_KEY").allowed);
     }
 
     #[test]
     fn env_whitelist_accepts_path() {
-        let sandbox = SecuritySandbox::with_default_config();
+        let sandbox = AccessPolicyValidator::with_default_config();
         assert!(sandbox.check_env_var("PATH").allowed);
         assert!(sandbox.check_env_var("HOME").allowed);
         assert!(sandbox.check_env_var("TEMP").allowed);
@@ -327,9 +313,12 @@ mod tests {
 
     #[test]
     fn validate_environment_detects_denied_vars() {
-        let sandbox = SecuritySandbox::with_default_config();
-        let denied = sandbox.validate_environment();
-        assert!(!denied.iter().any(|v| v == "PATH"));
-        assert!(!denied.iter().any(|v| v == "HOME"));
+        let sandbox = AccessPolicyValidator::with_default_config();
+        let result = sandbox.validate_environment();
+        // Whiltelisted vars should NOT appear in violations
+        assert!(!result.violations.iter().any(|v| v.resource == "PATH"));
+        assert!(!result.violations.iter().any(|v| v.resource == "HOME"));
+        // Result is advisory (allowed = true)
+        assert!(result.allowed);
     }
 }

@@ -4,7 +4,7 @@
 //!
 //! DifyListBases / DifySearch — Dify 知识库平台集成
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -32,6 +32,11 @@ impl Tool for DifyListBasesTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Integration
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -75,6 +80,10 @@ impl Tool for DifySearchTool {
         ToolCategory::Integration
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let api_base = input.get("api_base").and_then(|v| v.as_str()).unwrap_or("");
         let api_key = input.get("api_key").and_then(|v| v.as_str()).unwrap_or("");
@@ -92,13 +101,7 @@ impl Tool for DifySearchTool {
             format!("{}/v1/knowledge-bases/{}/search", api_base.trim_end_matches('/'), base_id);
         let body = serde_json::json!({"query": query, "top_k": top_k});
         let client = reqwest::Client::new();
-        match client
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-        {
+        match client.post(&url).bearer_auth(api_key).json(&body).send().await {
             Ok(resp) => match resp.text().await {
                 Ok(body) => Ok(ToolResult::success(format!(
                     "Dify 搜索结果:\n{}",

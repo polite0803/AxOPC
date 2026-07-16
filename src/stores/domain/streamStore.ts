@@ -378,6 +378,9 @@ export function decrementMultiModelTotalRemaining(conversationId?: string) {
     if (key === DEFAULT_SESSION_KEY) {
       _multiModelTotalRemaining = session.multiModelTotalRemaining;
     }
+  } else if (key === DEFAULT_SESSION_KEY) {
+    // session 已被提前清理（如错误路径 reset），仍需递减全局变量防止 allDone 永不 resolve
+    _multiModelTotalRemaining--;
   }
 }
 export function setMultiModelDoneResolve(
@@ -997,8 +1000,8 @@ export function stopConversationStream(
   if (!(conversationId in activeStreams)) {
     return { activeStreams };
   }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const { [conversationId]: _removed, ...rest } = activeStreams;
+  void _removed;
   return {
     activeStreams: rest,
     ...deriveLegacyStreamFields(rest),
@@ -1282,9 +1285,9 @@ export const useStreamStore = create<StreamState>((set, get) => ({
       streamingStartTimestamps,
       thinkingActiveMessageIds,
     } = get();
-    const { [activeConvId]: _msgId, ...restStreams } = activeStreams;
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { [activeConvId]: _ts, ...restTimestamps } = streamingStartTimestamps;
+    void _ts;
+    const { [activeConvId]: _msgId, ...restStreams } = activeStreams;
     // Only remove thinking indicators for the cancelled conversation's messages,
     // leaving other conversations' thinking state intact.
     const updatedThinking = new Set(thinkingActiveMessageIds);
@@ -1323,4 +1326,22 @@ export const useStreamStore = create<StreamState>((set, get) => ({
   isConversationStreaming: (conversationId: string) => {
     return conversationId in get().activeStreams;
   },
+
+  // ── DevTools 可见性：暴露模块级变量快照 ──
+  // 作为 Zustand 之外的同步镜像，方便 DevTools 调试查看。
+  // 这些值本身由模块级 let/export 管理（与 conversationStore 共享），
+  // 此处提供 getter 使它们可在 React DevTools 中展开。
+  getModuleLevelState: () => ({
+    streamBuffer: _streamBuffer,
+    streamPrefix: _streamPrefix,
+    pendingUiChunk: _pendingUiChunk,
+    isMultiModelActive: _isMultiModelActive,
+    multiModelTotalRemaining: _multiModelTotalRemaining,
+    multiModelFirstModelId: _multiModelFirstModelId,
+    multiModelFirstMessageId: _multiModelFirstMessageId,
+    userManuallySelectedVersion: _userManuallySelectedVersion,
+    activeMessageLoadSeq: _activeMessageLoadSeq,
+    pendingConversationRefreshCount: _pendingConversationRefresh.size,
+    streamSessionsCount: _streamSessions.size,
+  }),
 }));

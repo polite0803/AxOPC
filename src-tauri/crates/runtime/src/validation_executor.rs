@@ -22,7 +22,7 @@ pub enum AssertionType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationResult {
+pub struct ExecValidationResult {
     pub passed: bool,
     pub failed_assertions: Vec<FailedAssertion>,
     pub execution_time_ms: u64,
@@ -37,20 +37,17 @@ pub struct FailedAssertion {
 pub struct ValidationExecutor;
 
 impl ValidationExecutor {
-    pub fn validate(assertions: &[Assertion], context: &serde_json::Value) -> ValidationResult {
+    pub fn validate(assertions: &[Assertion], context: &serde_json::Value) -> ExecValidationResult {
         let start = std::time::Instant::now();
         let mut failed_assertions = Vec::new();
 
         for assertion in assertions {
             if let Err(e) = Self::check_assertion(assertion, context) {
-                failed_assertions.push(FailedAssertion {
-                    assertion: assertion.clone(),
-                    error: e,
-                });
+                failed_assertions.push(FailedAssertion { assertion: assertion.clone(), error: e });
             }
         }
 
-        ValidationResult {
+        ExecValidationResult {
             passed: failed_assertions.is_empty(),
             failed_assertions,
             execution_time_ms: start.elapsed().as_millis() as u64,
@@ -60,10 +57,7 @@ impl ValidationExecutor {
     fn check_assertion(assertion: &Assertion, context: &serde_json::Value) -> Result<(), String> {
         match assertion.assertion_type {
             AssertionType::Equals => {
-                let expected = assertion
-                    .expected
-                    .as_ref()
-                    .ok_or("Missing expected value")?;
+                let expected = assertion.expected.as_ref().ok_or("Missing expected value")?;
                 let actual_path = assertion.actual.as_ref().ok_or("Missing actual path")?;
                 let actual_str = context
                     .get(actual_path)
@@ -77,10 +71,7 @@ impl ValidationExecutor {
                 }
             },
             AssertionType::Contains => {
-                let expected = assertion
-                    .expected
-                    .as_ref()
-                    .ok_or("Missing expected value")?;
+                let expected = assertion.expected.as_ref().ok_or("Missing expected value")?;
                 let actual_path = assertion.actual.as_ref().ok_or("Missing actual path")?;
                 let actual_str = context
                     .get(actual_path)

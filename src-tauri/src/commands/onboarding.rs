@@ -5,7 +5,7 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::onboarding as onboarding_err;
-use axagent_core::repo::provider::{
+use axagent_dao::repo::provider::{
     add_provider_key, create_provider, list_providers, toggle_provider,
 };
 use axagent_harness::types::{CreateProviderInput, ProviderType};
@@ -15,6 +15,7 @@ use tauri::State;
 // ── 检测结果类型 ──
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OllamaDetection {
     available: bool,
     models: Vec<OllamaModelInfo>,
@@ -22,6 +23,7 @@ pub struct OllamaDetection {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OllamaModelInfo {
     name: String,
     size_mb: Option<f64>,
@@ -29,6 +31,7 @@ pub struct OllamaModelInfo {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DetectedApiKey {
     provider_type: String,
     prefix: String,
@@ -36,6 +39,7 @@ pub struct DetectedApiKey {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PresetResult {
     success: bool,
     provider_enabled: Option<String>,
@@ -104,11 +108,7 @@ pub async fn detect_ollama_availability(
                 })
                 .unwrap_or_default();
 
-            Ok(OllamaDetection {
-                available: !models.is_empty(),
-                models,
-                error: None,
-            })
+            Ok(OllamaDetection { available: !models.is_empty(), models, error: None })
         },
         Ok(resp) => Ok(OllamaDetection {
             available: false,
@@ -166,9 +166,7 @@ pub async fn apply_quick_start_preset(
 
             let provider_id = if let Some(ref p) = existing {
                 if !p.enabled {
-                    toggle_provider(db, &p.id, true)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    toggle_provider(db, &p.id, true).await.map_err(|e| e.to_string())?;
                 }
                 p.id.clone()
             } else {
@@ -192,13 +190,13 @@ pub async fn apply_quick_start_preset(
                 success: true,
                 provider_enabled: Some("ollama".into()),
                 default_model_set: Some(provider_id),
-                message: ErrorResponse::new(onboarding_err::OLLAMA_NOT_CONFIGURED).to_string(),
+                message: "Ollama 本地提供者已启用，你可以到设置中拉取模型列表".into(),
             })
         },
 
         "openai" => {
             let key_val = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-            let key_prefix: String = key_val.chars().take(8).collect();
+            let key_prefix: String = axagent_crypto::crypto::key_prefix(&key_val);
 
             let existing = list_providers(db)
                 .await
@@ -208,9 +206,7 @@ pub async fn apply_quick_start_preset(
 
             let pid = if let Some(ref p) = existing {
                 if !p.enabled {
-                    toggle_provider(db, &p.id, true)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    toggle_provider(db, &p.id, true).await.map_err(|e| e.to_string())?;
                 }
                 p.id.clone()
             } else {
@@ -231,12 +227,10 @@ pub async fn apply_quick_start_preset(
             };
 
             if !key_val.is_empty() {
-                add_provider_key(db, &pid, &key_val, &key_prefix)
-                    .await
-                    .map_err(|e| {
-                        ErrorResponse::new(onboarding_err::API_KEY_FAILED)
-                            .with_detail(format!("添加 Key 失败: {}", e))
-                    })?;
+                add_provider_key(db, &pid, &key_val, &key_prefix).await.map_err(|e| {
+                    ErrorResponse::new(onboarding_err::API_KEY_FAILED)
+                        .with_detail(format!("添加 Key 失败: {}", e))
+                })?;
             }
 
             Ok(PresetResult {
@@ -244,7 +238,7 @@ pub async fn apply_quick_start_preset(
                 provider_enabled: Some("openai".into()),
                 default_model_set: Some("gpt-4o".into()),
                 message: if key_val.is_empty() {
-                    ErrorResponse::new(onboarding_err::OPENAI_NOT_CONFIGURED).to_string()
+                    "OpenAI 提供者已启用，请到设置中添加 API Key".into()
                 } else {
                     "OpenAI 提供者已启用，API Key 已配置".into()
                 },
@@ -266,7 +260,7 @@ pub async fn apply_quick_start_preset(
                 message: if has_enabled {
                     "已检测到启用的提供者，你可以直接开始".into()
                 } else {
-                    ErrorResponse::new(onboarding_err::NO_PROVIDER).to_string()
+                    "未检测到已启用的模型供应商，请稍后在设置中添加".into()
                 },
             })
         },

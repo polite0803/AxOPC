@@ -11,7 +11,7 @@ use crate::work_engine::node_executor_trait::{
     NodeError, NodeExecutorTrait, NodeOutput, error_code,
 };
 use async_trait::async_trait;
-use axagent_core::workflow_types::{SubWorkflowNode, WorkflowNode};
+use axagent_harness::workflow_types::{SubWorkflowNode, WorkflowNode};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -40,12 +40,7 @@ pub struct SubWorkflowExecutorConfig {
 }
 impl Default for SubWorkflowExecutorConfig {
     fn default() -> Self {
-        Self {
-            timeout_secs: 300,
-            max_retries: 3,
-            cache_enabled: true,
-            cache_ttl_secs: 300,
-        }
+        Self { timeout_secs: 300, max_retries: 3, cache_enabled: true, cache_ttl_secs: 300 }
     }
 }
 
@@ -164,16 +159,14 @@ impl NodeExecutorTrait for SubWorkflowExecutor {
             },
         };
 
-        let cb = context
-            .callbacks
-            .as_ref()
-            .and_then(|cbs| cbs.subworkflow.clone())
-            .ok_or_else(|| {
+        let cb = context.callbacks.as_ref().and_then(|cbs| cbs.subworkflow.clone()).ok_or_else(
+            || {
                 NodeError::exec_failed(
                     error_code::SUBWORKFLOW_NOT_CONFIGURED,
                     "Sub-workflow engine callback not configured".to_string(),
                 )
-            })?;
+            },
+        )?;
 
         let mapped_input = Self::map_inputs(sub_node, context)?;
 
@@ -228,6 +221,7 @@ impl NodeExecutorTrait for SubWorkflowExecutor {
         Ok(NodeOutput {
             output: enriched_output,
             output_var: Some(sub_node.config.output_var.clone()),
+            control: None,
         })
     }
 }

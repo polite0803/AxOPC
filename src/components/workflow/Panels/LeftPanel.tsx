@@ -70,8 +70,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({ width }) => {
       window.addEventListener("mousemove", handleMouseMove);
       window.addEventListener("mouseup", handleMouseUp);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [token],
+    [],
   );
 
   const filteredNodeTypes = Object.entries(NODE_TYPE_MAP).filter(
@@ -416,7 +415,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({ width }) => {
             style={{
               position: "fixed",
               pointerEvents: "none",
-              zIndex: 99999,
+              zIndex: "var(--z-tooltip)",
               padding: "6px 12px",
               background: token.colorBorderSecondary,
               color: token.colorText,

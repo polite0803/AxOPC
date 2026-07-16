@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use axagent_core::screen_vision::UIElementInfo;
 use axagent_harness::types::ProviderType;
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
+use axagent_kit::permission::ensure_computer_control_granted;
+use axagent_kit::screen_vision::UIElementInfo;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::State;
@@ -47,12 +48,9 @@ fn resolve_provider_adapter(
 
 async fn capture_screenshot(
     monitor_index: Option<u32>,
-) -> Result<axagent_core::screen_capture::ScreenCaptureResult, String> {
-    let capture = axagent_core::screen_capture::ScreenCapture::new();
-    capture
-        .capture_full(monitor_index)
-        .await
-        .map_err(|e| format!("Screen capture failed: {}", e))
+) -> Result<axagent_kit::screen_capture::ScreenCaptureResult, String> {
+    let capture = axagent_kit::screen_capture::ScreenCapture::new();
+    capture.capture_full(monitor_index).await.map_err(|e| format!("Screen capture failed: {}", e))
 }
 
 struct VisionContext {
@@ -65,21 +63,19 @@ async fn build_vision_context(
     master_key: &[u8; 32],
     provider_id: &str,
 ) -> Result<VisionContext, String> {
-    let provider = axagent_core::repo::provider::get_provider(db, provider_id)
+    let provider = axagent_dao::repo::provider::get_provider(db, provider_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let key_row = axagent_core::repo::provider::get_active_key(db, provider_id)
+    let key_row = axagent_dao::repo::provider::get_active_key(db, provider_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let decrypted_key = axagent_core::crypto::decrypt_key(&key_row.key_encrypted, master_key)
+    let decrypted_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, master_key)
         .map_err(|e| e.to_string())?;
 
-    let global_settings = axagent_core::repo::settings::get_settings(db)
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = axagent_harness::types::ProviderProxyConfig::resolve(
+    let global_settings = axagent_dao::repo::settings::get_settings(db).await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
         &provider.proxy_config,
         &global_settings,
     );
@@ -96,10 +92,7 @@ async fn build_vision_context(
         )),
         api_path: provider.api_path,
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -110,7 +103,7 @@ async fn build_vision_context(
 }
 
 fn map_actions_to_info(
-    actions: &[axagent_core::screen_vision::SuggestedAction],
+    actions: &[axagent_kit::screen_vision::SuggestedAction],
     elements: &[UIElementInfo],
 ) -> Vec<SuggestedActionInfo> {
     actions
@@ -147,6 +140,7 @@ pub async fn analyze_screen(
     provider_id: String,
     model_id: String,
 ) -> Result<ScreenAnalysisResult, String> {
+    ensure_computer_control_granted()?;
     let screenshot = capture_screenshot(monitor_index).await?;
     let VisionContext { adapter, ctx } =
         build_vision_context(state.harness.db(), state.harness.master_key(), &provider_id).await?;
@@ -213,6 +207,7 @@ pub async fn find_element_on_screen(
     provider_id: String,
     model_id: String,
 ) -> Result<Option<UIElementInfo>, String> {
+    ensure_computer_control_granted()?;
     let screenshot = capture_screenshot(monitor_index).await?;
     let VisionContext { adapter, ctx } =
         build_vision_context(state.harness.db(), state.harness.master_key(), &provider_id).await?;
@@ -236,20 +231,13 @@ pub async fn suggest_screen_action(
     provider_id: String,
     model_id: String,
 ) -> Result<Vec<SuggestedActionInfo>, String> {
+    ensure_computer_control_granted()?;
     let screenshot = capture_screenshot(monitor_index).await?;
     let VisionContext { adapter, ctx } =
         build_vision_context(state.harness.db(), state.harness.master_key(), &provider_id).await?;
 
-    let actions = axagent_providers::screen_vision::suggest_next_action(
-        adapter.as_ref(),
-        &ctx,
-        model_id.clone(),
-        &screenshot.image_base64,
-        &current_task,
-    )
-    .await
-    .map_err(|e| format!("Screen analysis failed: {}", e))?;
-
+    // 单次模型调用同时返回 elements 与 suggested_actions（analyze_screen 的提示已包含二者），
+    // 避免重复调用大模型浪费 token（修复 #20）
     let analysis = axagent_providers::screen_vision::analyze_screen(
         adapter.as_ref(),
         &ctx,
@@ -260,7 +248,7 @@ pub async fn suggest_screen_action(
     .await
     .map_err(|e| format!("Screen analysis failed: {}", e))?;
 
-    Ok(map_actions_to_info(&actions, &analysis.elements))
+    Ok(map_actions_to_info(&analysis.suggested_actions, &analysis.elements))
 }
 
 #[tauri::command]
@@ -269,7 +257,8 @@ pub async fn click_element_at_position(
     y: f64,
     button: Option<String>,
 ) -> Result<(), String> {
-    use axagent_core::ui_automation::MouseButton;
+    ensure_computer_control_granted()?;
+    use axagent_kit::ui_automation::MouseButton;
 
     let btn = match button.as_deref().unwrap_or("left") {
         "right" => MouseButton::Right,
@@ -277,7 +266,7 @@ pub async fn click_element_at_position(
         _ => MouseButton::Left,
     };
 
-    axagent_core::ui_automation::UIAutomation::click(x, y, btn)
+    axagent_kit::ui_automation::UIAutomation::click(x, y, btn)
         .await
         .map_err(|e| format!("Click failed: {}", e))?;
 
@@ -291,25 +280,26 @@ pub async fn execute_vision_action(
     y: f64,
     text: Option<String>,
 ) -> Result<(), String> {
-    use axagent_core::ui_automation::UIAutomation;
+    ensure_computer_control_granted()?;
+    use axagent_kit::ui_automation::UIAutomation;
 
     match action_type.to_lowercase().as_str() {
         "click" => {
-            UIAutomation::click(x, y, axagent_core::ui_automation::MouseButton::Left)
+            UIAutomation::click(x, y, axagent_kit::ui_automation::MouseButton::Left)
                 .await
                 .map_err(|e| format!("Click failed: {}", e))?;
         },
         "double_click" | "doubleclick" => {
-            UIAutomation::click(x, y, axagent_core::ui_automation::MouseButton::Left)
+            UIAutomation::click(x, y, axagent_kit::ui_automation::MouseButton::Left)
                 .await
                 .map_err(|e| format!("Click failed: {}", e))?;
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            UIAutomation::click(x, y, axagent_core::ui_automation::MouseButton::Left)
+            UIAutomation::click(x, y, axagent_kit::ui_automation::MouseButton::Left)
                 .await
                 .map_err(|e| format!("Double click failed: {}", e))?;
         },
         "right_click" | "rightclick" => {
-            UIAutomation::click(x, y, axagent_core::ui_automation::MouseButton::Right)
+            UIAutomation::click(x, y, axagent_kit::ui_automation::MouseButton::Right)
                 .await
                 .map_err(|e| format!("Right click failed: {}", e))?;
         },
@@ -321,9 +311,7 @@ pub async fn execute_vision_action(
             }
         },
         "hover" => {
-            UIAutomation::move_mouse(x, y)
-                .await
-                .map_err(|e| format!("Hover failed: {}", e))?;
+            UIAutomation::move_mouse(x, y).await.map_err(|e| format!("Hover failed: {}", e))?;
         },
         _ => {
             return Err(format!("Unknown action type: {}", action_type));

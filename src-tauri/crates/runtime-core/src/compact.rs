@@ -4,80 +4,23 @@ use std::collections::HashSet;
 
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
-use axagent_core::prompts::PromptRegistry;
+use axagent_harness::prompt_provider::{PromptLang, PromptProvider};
 
-fn compact_continuation_preamble() -> &'static str {
-    PromptRegistry::get("compact.continuation_preamble", axagent_core::prompts::PromptLang::EnUS)
+fn compact_continuation_preamble(provider: &dyn PromptProvider) -> &'static str {
+    provider.get("compact.continuation_preamble", PromptLang::EnUS)
 }
-fn compact_recent_messages_note() -> &'static str {
-    PromptRegistry::get("compact.recent_messages_note", axagent_core::prompts::PromptLang::EnUS)
+fn compact_recent_messages_note(provider: &dyn PromptProvider) -> &'static str {
+    provider.get("compact.recent_messages_note", PromptLang::EnUS)
 }
-fn compact_direct_resume_instruction() -> &'static str {
-    PromptRegistry::get("compact.resume_instruction", axagent_core::prompts::PromptLang::EnUS)
-}
-
-/// Thresholds controlling when and how a session is compacted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactionConfig {
-    pub preserve_recent_messages: usize,
-    pub max_estimated_tokens: usize,
-    /// Whether to extract per-turn summaries during compaction.
-    pub enable_turn_summaries: bool,
-    /// Whether to apply distance-based relevance decay when scoring messages.
-    pub enable_distance_decay: bool,
-    /// Whether to automatically clean up context after a task boundary is detected.
-    pub enable_task_boundary_cleanup: bool,
-    /// Maximum age (in turns from the end) before messages are aggressively pruned.
-    pub max_turn_age: Option<usize>,
+fn compact_direct_resume_instruction(provider: &dyn PromptProvider) -> &'static str {
+    provider.get("compact.resume_instruction", PromptLang::EnUS)
 }
 
-impl Default for CompactionConfig {
-    fn default() -> Self {
-        Self {
-            // Preserve 12 recent messages (up from 4) to keep enough context
-            // for multi-step agent workflows. 4 messages could lose critical
-            // decisions or file paths from just one tool-call round.
-            preserve_recent_messages: 12,
-            // Raise threshold to 80K tokens (from 10K). Modern LLMs have
-            // 128K-200K context windows; 10K was too aggressive and caused
-            // premature compaction that lost important context.
-            max_estimated_tokens: 80_000,
-            enable_turn_summaries: true,
-            enable_distance_decay: true,
-            enable_task_boundary_cleanup: true,
-            max_turn_age: Some(50),
-        }
-    }
-}
-
-/// Result of compacting a session into a summary plus preserved tail messages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactionResult {
-    pub summary: String,
-    pub formatted_summary: String,
-    pub compacted_session: Session,
-    pub removed_message_count: usize,
-}
-
-/// Roughly estimates the token footprint of the current session transcript.
-#[must_use]
-pub fn estimate_session_tokens(session: &Session) -> usize {
-    session.messages.iter().map(estimate_message_tokens).sum()
-}
-
-/// Returns `true` when the session exceeds the configured compaction budget.
-#[must_use]
-pub fn should_compact(session: &Session, config: CompactionConfig) -> bool {
-    let start = compacted_summary_prefix_len(session);
-    let compactable = &session.messages[start..];
-
-    compactable.len() > config.preserve_recent_messages
-        && compactable
-            .iter()
-            .map(estimate_message_tokens)
-            .sum::<usize>()
-            >= config.max_estimated_tokens
-}
+/// CompactionConfig — 权威源在 `axagent_harness::runtime_types::compact`
+pub use axagent_harness::runtime_types::compact::{
+    CompactionConfig, CompactionResult, emergency_compaction_config, estimate_message_tokens,
+    estimate_session_tokens, should_compact,
+};
 
 /// 使用多层阈值系统判断是否需要压缩（增强版）。
 ///
@@ -121,6 +64,7 @@ pub fn smart_compact(
     session: &Session,
     config: CompactionConfig,
     memories: &[crate::session_memory_compact::StructuredMemory],
+    provider: &dyn PromptProvider,
 ) -> CompactionResult {
     // 尝试会话记忆压缩
     let sm_config = crate::session_memory_compact::SessionMemoryCompactConfig::default();
@@ -131,7 +75,7 @@ pub fn smart_compact(
     }
 
     // 回退到传统 LLM 压缩
-    compact_session(session, config)
+    compact_session(session, config, provider)
 }
 
 /// Normalizes a compaction summary into user-facing continuation text.
@@ -156,17 +100,19 @@ pub fn get_compact_continuation_message(
     summary: &str,
     suppress_follow_up_questions: bool,
     recent_messages_preserved: bool,
+    provider: &dyn PromptProvider,
 ) -> String {
-    let mut base = compact_continuation_preamble().to_string() + &format_compact_summary(summary);
+    let mut base =
+        compact_continuation_preamble(provider).to_string() + &format_compact_summary(summary);
 
     if recent_messages_preserved {
         base.push_str("\n\n");
-        base.push_str(compact_recent_messages_note());
+        base.push_str(compact_recent_messages_note(provider));
     }
 
     if suppress_follow_up_questions {
         base.push('\n');
-        base.push_str(compact_direct_resume_instruction());
+        base.push_str(compact_direct_resume_instruction(provider));
     }
 
     base
@@ -174,7 +120,11 @@ pub fn get_compact_continuation_message(
 
 /// Compacts a session by summarizing older messages and preserving the recent tail.
 #[must_use]
-pub fn compact_session(session: &Session, config: CompactionConfig) -> CompactionResult {
+pub fn compact_session(
+    session: &Session,
+    config: CompactionConfig,
+    provider: &dyn PromptProvider,
+) -> CompactionResult {
     // PreCompact hook — 在压缩前通知外部监听器
     let _ = crate::hooks::HookRunner::new(crate::config::RuntimeHookConfig::default()).run_event(
         crate::hooks::HookEvent::PreCompact,
@@ -185,7 +135,7 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
         .to_string(),
     );
 
-    if !should_compact(session, config) {
+    if !should_compact(session, config, provider) {
         return CompactionResult {
             summary: String::new(),
             formatted_summary: String::new(),
@@ -194,15 +144,10 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
         };
     }
 
-    let existing_summary = session
-        .messages
-        .first()
-        .and_then(extract_existing_compacted_summary);
+    let existing_summary =
+        session.messages.first().and_then(|m| extract_existing_compacted_summary(m, provider));
     let compacted_prefix_len = usize::from(existing_summary.is_some());
-    let raw_keep_from = session
-        .messages
-        .len()
-        .saturating_sub(config.preserve_recent_messages);
+    let raw_keep_from = session.messages.len().saturating_sub(config.preserve_recent_messages);
     // Ensure we do not split a tool-use / tool-result pair at the compaction
     // boundary. If the first preserved message is a user message whose first
     // block is a ToolResult, the assistant message with the matching ToolUse
@@ -232,10 +177,8 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
             }
             // Check the message just before the current boundary.
             let preceding = &session.messages[k - 1];
-            let preceding_has_tool_use = preceding
-                .blocks
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+            let preceding_has_tool_use =
+                preceding.blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }));
             if preceding_has_tool_use {
                 // Pair is intact — walk back one more to include the assistant turn.
                 k = k.saturating_sub(1);
@@ -310,7 +253,8 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
     let summary =
         merge_compact_summaries(existing_summary.as_deref(), &summarize_messages(&actual_removed));
     let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(&summary, true, !preserved.is_empty());
+    let continuation =
+        get_compact_continuation_message(&summary, true, !preserved.is_empty(), provider);
 
     let mut compacted_messages = vec![ConversationMessage {
         role: MessageRole::System,
@@ -344,29 +288,11 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
     result
 }
 
-fn compacted_summary_prefix_len(session: &Session) -> usize {
-    usize::from(
-        session
-            .messages
-            .first()
-            .and_then(extract_existing_compacted_summary)
-            .is_some(),
-    )
-}
-
 fn summarize_messages(messages: &[ConversationMessage]) -> String {
-    let user_messages = messages
-        .iter()
-        .filter(|message| message.role == MessageRole::User)
-        .count();
-    let assistant_messages = messages
-        .iter()
-        .filter(|message| message.role == MessageRole::Assistant)
-        .count();
-    let tool_messages = messages
-        .iter()
-        .filter(|message| message.role == MessageRole::Tool)
-        .count();
+    let user_messages = messages.iter().filter(|message| message.role == MessageRole::User).count();
+    let assistant_messages =
+        messages.iter().filter(|message| message.role == MessageRole::Assistant).count();
+    let tool_messages = messages.iter().filter(|message| message.role == MessageRole::Tool).count();
 
     let mut tool_names = messages
         .iter()
@@ -399,11 +325,7 @@ fn summarize_messages(messages: &[ConversationMessage]) -> String {
     let recent_user_requests = collect_recent_role_summaries(messages, MessageRole::User, 3);
     if !recent_user_requests.is_empty() {
         lines.push("- Recent user requests:".to_string());
-        lines.extend(
-            recent_user_requests
-                .into_iter()
-                .map(|request| format!("  - {request}")),
-        );
+        lines.extend(recent_user_requests.into_iter().map(|request| format!("  - {request}")));
     }
 
     let pending_work = infer_pending_work(messages);
@@ -429,12 +351,7 @@ fn summarize_messages(messages: &[ConversationMessage]) -> String {
             MessageRole::Assistant => "assistant",
             MessageRole::Tool => "tool",
         };
-        let content = message
-            .blocks
-            .iter()
-            .map(summarize_block)
-            .collect::<Vec<_>>()
-            .join(" | ");
+        let content = message.blocks.iter().map(summarize_block).collect::<Vec<_>>().join(" | ");
         lines.push(format!("  - {role}: {content}"));
     }
     lines.push("</summary>".to_string());
@@ -455,11 +372,7 @@ fn merge_compact_summaries(existing_summary: Option<&str>, new_summary: &str) ->
 
     if !previous_highlights.is_empty() {
         lines.push("- Previously compacted context:".to_string());
-        lines.extend(
-            previous_highlights
-                .into_iter()
-                .map(|line| format!("  {line}")),
-        );
+        lines.extend(previous_highlights.into_iter().map(|line| format!("  {line}")));
     }
 
     if !new_highlights.is_empty() {
@@ -480,12 +393,9 @@ fn summarize_block(block: &ContentBlock) -> String {
     let raw = match block {
         ContentBlock::Text { text } => text.clone(),
         ContentBlock::ToolUse { name, input, .. } => format!("tool_use {name}({input})"),
-        ContentBlock::ToolResult {
-            tool_name,
-            output,
-            is_error,
-            ..
-        } => format!("tool_result {tool_name}: {}{output}", if *is_error { "error " } else { "" }),
+        ContentBlock::ToolResult { tool_name, output, is_error, .. } => {
+            format!("tool_result {tool_name}: {}{output}", if *is_error { "error " } else { "" })
+        },
     };
     // Truncate to 500 chars (up from 160) to preserve more useful context
     // such as file paths, error messages, and key results.
@@ -606,20 +516,6 @@ fn truncate_summary(content: &str, max_chars: usize) -> String {
 /// Uses character-based heuristics: ~4 chars per token for text,
 /// with per-block computation for structured content.
 #[must_use]
-pub fn estimate_message_tokens(message: &ConversationMessage) -> usize {
-    message
-        .blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.len() / 4 + 1,
-            ContentBlock::ToolUse { name, input, .. } => (name.len() + input.len()) / 4 + 1,
-            ContentBlock::ToolResult {
-                tool_name, output, ..
-            } => (tool_name.len() + output.len()) / 4 + 1,
-        })
-        .sum()
-}
-
 fn extract_tag_block(content: &str, tag: &str) -> Option<String> {
     let start = format!("<{tag}>");
     let end = format!("</{tag}>");
@@ -657,19 +553,33 @@ fn collapse_blank_lines(content: &str) -> String {
     result
 }
 
-fn extract_existing_compacted_summary(message: &ConversationMessage) -> Option<String> {
+fn extract_existing_compacted_summary(
+    message: &ConversationMessage,
+    provider: &dyn PromptProvider,
+) -> Option<String> {
     if message.role != MessageRole::System {
         return None;
     }
 
     let text = first_text_block(message)?;
-    let summary = text.strip_prefix(compact_continuation_preamble())?;
-    let summary = summary
-        .split_once(&("\n\n".to_string() + compact_recent_messages_note()))
-        .map_or(summary, |(value, _)| value);
-    let summary = summary
-        .split_once(&("\n".to_string() + compact_direct_resume_instruction()))
-        .map_or(summary, |(value, _)| value);
+    let preamble = compact_continuation_preamble(provider);
+    let summary = text.strip_prefix(preamble)?;
+
+    // 仅当后缀文本非空时才做剥离（如 NoopPromptProvider 返回空字符串时
+    // 拆分符退化为纯 "\n"，会误截整个 formatted_summary 的第一行）。
+    let note = compact_recent_messages_note(provider);
+    let summary = if !note.is_empty() {
+        summary.split_once(&("\n\n".to_string() + note)).map_or(summary, |(value, _)| value)
+    } else {
+        summary
+    };
+    let instruction = compact_direct_resume_instruction(provider);
+    let summary = if !instruction.is_empty() {
+        summary.split_once(&("\n".to_string() + instruction)).map_or(summary, |(value, _)| value)
+    } else {
+        summary
+    };
+
     Some(summary.trim().to_string())
 }
 
@@ -756,13 +666,7 @@ pub fn summarize_turn(messages: &[ConversationMessage]) -> String {
             },
             MessageRole::Tool => {
                 for block in &message.blocks {
-                    if let ContentBlock::ToolResult {
-                        tool_name,
-                        output,
-                        is_error,
-                        ..
-                    } = block
-                    {
+                    if let ContentBlock::ToolResult { tool_name, output, is_error, .. } = block {
                         let status = if *is_error { "failed" } else { "ok" };
                         let output_short = output.chars().take(80).collect::<String>();
                         parts.push(format!("{tool_name}: {status} ({output_short})"));
@@ -895,7 +799,12 @@ mod tests {
         CompactionConfig, collect_key_files, compact_session, format_compact_summary,
         get_compact_continuation_message, infer_pending_work, should_compact,
     };
-    use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
+    use crate::session::{
+        ContentBlock, ConversationMessage, ConversationMessageExt, MessageRole, Session,
+    };
+    use axagent_harness::prompt_provider::NoopPromptProvider;
+
+    const NP: &NoopPromptProvider = &NoopPromptProvider;
 
     #[test]
     fn formats_compact_summary_like_upstream() {
@@ -908,7 +817,7 @@ mod tests {
         let mut session = Session::new();
         session.messages = vec![ConversationMessage::user_text("hello")];
 
-        let result = compact_session(&session, CompactionConfig::default());
+        let result = compact_session(&session, CompactionConfig::default(), NP);
         assert_eq!(result.removed_message_count, 0);
         assert_eq!(result.compacted_session, session);
         assert!(result.summary.is_empty());
@@ -920,15 +829,11 @@ mod tests {
         let mut session = Session::new();
         session.messages = vec![
             ConversationMessage::user_text("one ".repeat(200)),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "two ".repeat(200),
-            }]),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "two ".repeat(200) }]),
             ConversationMessage::tool_result("1", "bash", "ok ".repeat(200), false),
             ConversationMessage {
                 role: MessageRole::Assistant,
-                blocks: vec![ContentBlock::Text {
-                    text: "recent".to_string(),
-                }],
+                blocks: vec![ContentBlock::Text { text: "recent".to_string() }],
                 usage: None,
             },
         ];
@@ -940,6 +845,7 @@ mod tests {
                 max_estimated_tokens: 1,
                 ..Default::default()
             },
+            NP,
         );
         // one extra message to avoid an orphaned tool result at the boundary.
         // messages[1] (assistant) must be kept along with messages[2] (tool result).
@@ -962,6 +868,7 @@ mod tests {
                 max_estimated_tokens: 1,
                 ..Default::default()
             },
+            NP,
         ));
         // Note: with the tool-use/tool-result boundary guard the compacted session
         // may preserve one extra message at the boundary, so token reduction is
@@ -989,7 +896,7 @@ mod tests {
             ..Default::default()
         };
 
-        let first = compact_session(&initial_session, config);
+        let first = compact_session(&initial_session, config, NP);
         let mut follow_up_messages = first.compacted_session.messages.clone();
         follow_up_messages.extend([
             ConversationMessage::user_text("Please add regression tests for compaction."),
@@ -1000,23 +907,11 @@ mod tests {
 
         let mut second_session = Session::new();
         second_session.messages = follow_up_messages;
-        let second = compact_session(&second_session, config);
+        let second = compact_session(&second_session, config, NP);
 
-        assert!(
-            second
-                .formatted_summary
-                .contains("Previously compacted context:")
-        );
-        assert!(
-            second
-                .formatted_summary
-                .contains("Scope: 2 earlier messages compacted")
-        );
-        assert!(
-            second
-                .formatted_summary
-                .contains("Newly compacted context:")
-        );
+        assert!(second.formatted_summary.contains("Previously compacted context:"));
+        assert!(second.formatted_summary.contains("Scope: 2 earlier messages compacted"));
+        assert!(second.formatted_summary.contains("Newly compacted context:"));
         assert!(
             second
                 .formatted_summary
@@ -1042,14 +937,12 @@ mod tests {
             ConversationMessage {
                 role: MessageRole::System,
                 blocks: vec![ContentBlock::Text {
-                    text: get_compact_continuation_message(summary, true, true),
+                    text: get_compact_continuation_message(summary, true, true, NP),
                 }],
                 usage: None,
             },
             ConversationMessage::user_text("tiny"),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "recent".to_string(),
-            }]),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "recent".to_string() }]),
         ];
 
         assert!(!should_compact(
@@ -1058,15 +951,14 @@ mod tests {
                 preserve_recent_messages: 2,
                 max_estimated_tokens: 1,
                 ..Default::default()
-            }
+            },
+            NP,
         ));
     }
 
     #[test]
     fn truncates_long_blocks_in_summary() {
-        let summary = super::summarize_block(&ContentBlock::Text {
-            text: "x".repeat(600),
-        });
+        let summary = super::summarize_block(&ContentBlock::Text { text: "x".repeat(600) });
         assert!(summary.ends_with('…'));
         assert!(summary.chars().count() <= 501);
     }
@@ -1091,9 +983,7 @@ mod tests {
         let tool_id = "call_abc";
         let mut session = Session::default();
         // Turn 1: user prompt
-        session
-            .push_message(ConversationMessage::user_text("Search for files"))
-            .unwrap();
+        session.push_message(ConversationMessage::user_text("Search for files")).unwrap();
         // Turn 2: assistant calls a tool
         session
             .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
@@ -1121,11 +1011,9 @@ mod tests {
         // Compact preserving only 1 recent message — without the fix this
         // would cut the boundary so that the tool result (turn 3) is first,
         // without its preceding assistant tool_calls (turn 2).
-        let config = CompactionConfig {
-            preserve_recent_messages: 1,
-            ..CompactionConfig::default()
-        };
-        let result = compact_session(&session, config);
+        let config =
+            CompactionConfig { preserve_recent_messages: 1, ..CompactionConfig::default() };
+        let result = compact_session(&session, config, NP);
         // After compaction, no two consecutive messages should have the pattern
         // tool_result immediately following a non-assistant message (i.e. an
         // orphaned tool result without a preceding assistant ToolUse).
@@ -1145,7 +1033,7 @@ mod tests {
                     "message[{}] is a ToolResult but message[{}] has no ToolUse: {:?}",
                     i,
                     i - 1,
-                    &messages[i - 1].blocks
+                    messages[i - 1].blocks
                 );
             }
         }
@@ -1219,9 +1107,7 @@ mod tests {
     fn test_detect_task_boundary_finds_transition() {
         let messages = vec![
             ConversationMessage::user_text("Fix the bug"),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "Done".to_string(),
-            }]),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "Done".to_string() }]),
             ConversationMessage::user_text("Thanks, looks good!"),
             ConversationMessage::assistant(vec![ContentBlock::Text {
                 text: "You're welcome".to_string(),
@@ -1236,9 +1122,7 @@ mod tests {
     fn test_detect_task_boundary_short_conversation() {
         let messages = vec![
             ConversationMessage::user_text("Hi"),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "Hello".to_string(),
-            }]),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "Hello".to_string() }]),
         ];
         let boundary = super::detect_task_boundary(&messages);
         assert_eq!(boundary, None);
@@ -1248,9 +1132,7 @@ mod tests {
     fn test_cleanup_task_boundary_returns_count() {
         let messages = vec![
             ConversationMessage::user_text("do task A"),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "done A".to_string(),
-            }]),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "done A".to_string() }]),
             ConversationMessage::user_text("thanks, looks good"),
             ConversationMessage::assistant(vec![ContentBlock::Text {
                 text: "welcome".to_string(),

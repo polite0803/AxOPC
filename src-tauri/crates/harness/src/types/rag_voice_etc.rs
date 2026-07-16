@@ -179,15 +179,15 @@ pub struct AgentSession {
     pub id: String,
     pub conversation_id: String,
     pub cwd: Option<String>,
-    pub workspace_locked: bool,
+    pub workspace_locked: i32,
     pub permission_mode: String,
     pub runtime_status: String,
     pub sdk_context_json: Option<String>,
     pub sdk_context_backup_json: Option<String>,
     pub total_tokens: i32,
     pub total_cost_usd: f64,
-    pub created_at: String,
-    pub updated_at: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 // Knowledge
@@ -506,22 +506,13 @@ pub struct SourceRef {
 
 impl SourceRef {
     pub fn knowledge(id: impl Into<String>) -> Self {
-        SourceRef {
-            container_type: "knowledge".to_string(),
-            id: id.into(),
-        }
+        SourceRef { container_type: "knowledge".to_string(), id: id.into() }
     }
     pub fn memory(id: impl Into<String>) -> Self {
-        SourceRef {
-            container_type: "memory".to_string(),
-            id: id.into(),
-        }
+        SourceRef { container_type: "memory".to_string(), id: id.into() }
     }
     pub fn wiki(id: impl Into<String>) -> Self {
-        SourceRef {
-            container_type: "wiki".to_string(),
-            id: id.into(),
-        }
+        SourceRef { container_type: "wiki".to_string(), id: id.into() }
     }
 }
 
@@ -976,6 +967,7 @@ pub struct SkillInfo {
     pub group: Option<String>,
     #[serde(default)]
     pub manifest: Option<serde_json::Value>,
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1074,21 +1066,10 @@ pub struct SkillUICommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SkillCommandAction {
-    Navigate {
-        path: String,
-    },
-    InvokeBackend {
-        command: String,
-        args: serde_json::Value,
-    },
-    EmitEvent {
-        event: String,
-        payload: serde_json::Value,
-    },
-    Custom {
-        handler_id: String,
-        data: serde_json::Value,
-    },
+    Navigate { path: String },
+    InvokeBackend { command: String, args: serde_json::Value },
+    EmitEvent { event: String, payload: serde_json::Value },
+    Custom { handler_id: String, data: serde_json::Value },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1382,6 +1363,7 @@ pub struct AgentRoleDef {
     pub description: Option<String>,
     pub system_prompt: String,
     pub default_tools: Vec<String>,
+    pub active_domains: Vec<String>,
     pub max_concurrent: usize,
     pub timeout_seconds: u64,
     pub source: String,

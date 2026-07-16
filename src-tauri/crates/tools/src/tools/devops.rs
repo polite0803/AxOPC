@@ -4,28 +4,27 @@
 //!
 //! SecurityAudit (npm/cargo audit), DeadCodeDetect, BundleAnalyze, IssueCreate, IssueList
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::Value;
 use std::process::Command;
 
 fn run_cmd(cmd: &str, args: &[&str], cwd: &str) -> Result<String, String> {
-    let output = Command::new(cmd)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("命令执行失败: {}", e))?;
+    let mut c = Command::new(cmd);
+    c.args(args).current_dir(cwd);
+    hide_window(&mut c);
+    let output = c.output().map_err(|e| format!("命令执行失败: {}", e))?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     Ok(format!("{}\n{}", stdout, stderr).trim().to_string())
 }
 
 fn has_gh() -> bool {
-    Command::new("gh")
-        .args(["--version"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("gh");
+    cmd.args(["--version"]);
+    hide_window(&mut cmd);
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 // ── SecurityAuditTool ──
@@ -46,6 +45,11 @@ impl Tool for SecurityAuditTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Shell
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -54,10 +58,7 @@ impl Tool for SecurityAuditTool {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let wd = input
-            .get("working_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&ctx.working_dir);
+        let wd = input.get("working_dir").and_then(|v| v.as_str()).unwrap_or(&ctx.working_dir);
         let _fix = input.get("fix").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut results = vec!["## 安全审计\n".to_string()];
 
@@ -111,6 +112,11 @@ impl Tool for DeadCodeDetectTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Shell
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -119,10 +125,7 @@ impl Tool for DeadCodeDetectTool {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let wd = input
-            .get("working_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&ctx.working_dir);
+        let wd = input.get("working_dir").and_then(|v| v.as_str()).unwrap_or(&ctx.working_dir);
         let mut results = vec!["## 死代码检测\n".to_string()];
 
         // Rust: cargo clippy with dead_code lint
@@ -182,6 +185,11 @@ impl Tool for BundleAnalyzeTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Shell
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -190,14 +198,8 @@ impl Tool for BundleAnalyzeTool {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let wd = input
-            .get("working_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&ctx.working_dir);
-        let build_dir = input
-            .get("build_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("dist");
+        let wd = input.get("working_dir").and_then(|v| v.as_str()).unwrap_or(&ctx.working_dir);
+        let build_dir = input.get("build_dir").and_then(|v| v.as_str()).unwrap_or("dist");
         let full_build = std::path::Path::new(wd).join(build_dir);
 
         let mut results = vec!["## Bundle 分析\n".to_string()];
@@ -269,6 +271,11 @@ impl Tool for IssueCreateTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Automation
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -290,11 +297,7 @@ impl Tool for IssueCreateTool {
         let mut args = vec!["issue", "create", "--title", title, "--body", body];
         let labels_str;
         if let Some(labels) = input["labels"].as_array() {
-            labels_str = labels
-                .iter()
-                .filter_map(|l| l.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
+            labels_str = labels.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join(",");
             if !labels_str.is_empty() {
                 args.extend(["--label", &labels_str]);
             }
@@ -306,10 +309,11 @@ impl Tool for IssueCreateTool {
                 args.extend(["--assignee", assignee_str]);
             }
         }
-        let output = Command::new("gh")
-            .args(&args)
-            .output()
-            .map_err(|e| ToolError::execution_failed(format!("gh 命令失败: {}", e)))?;
+        let mut cmd = Command::new("gh");
+        cmd.args(&args);
+        hide_window(&mut cmd);
+        let output =
+            cmd.output().map_err(|e| ToolError::execution_failed(format!("gh 命令失败: {}", e)))?;
         if output.status.success() {
             let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
             Ok(ToolResult::success(format!("✅ Issue 已创建: {}", url)))
@@ -338,6 +342,11 @@ impl Tool for IssueListTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Automation
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -351,15 +360,8 @@ impl Tool for IssueListTool {
                 "gh CLI 未安装。请安装 GitHub CLI 并运行 gh auth login",
             ));
         }
-        let state = input
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("open");
-        let limit = input
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10)
-            .to_string();
+        let state = input.get("state").and_then(|v| v.as_str()).unwrap_or("open");
+        let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(10).to_string();
         let mut args = vec!["issue", "list", "--state", state, "--limit", &limit];
         let label_str;
         if let Some(l) = input["label"].as_str() {
@@ -375,10 +377,11 @@ impl Tool for IssueListTool {
                 args.extend(["--assignee", assignee_str]);
             }
         }
-        let output = Command::new("gh")
-            .args(&args)
-            .output()
-            .map_err(|e| ToolError::execution_failed(format!("gh 命令失败: {}", e)))?;
+        let mut cmd = Command::new("gh");
+        cmd.args(&args);
+        hide_window(&mut cmd);
+        let output =
+            cmd.output().map_err(|e| ToolError::execution_failed(format!("gh 命令失败: {}", e)))?;
         let text = String::from_utf8_lossy(&output.stdout).to_string();
         Ok(ToolResult::success(format!("## Issues ({})\n\n```\n{}\n```", state, text)))
     }

@@ -14,6 +14,7 @@ pub struct Model {
     pub schema_json: String,
     pub category: String,
     pub tags: String,
+    pub version: String,
     pub is_builtin: i32,
     pub created_at: String,
     pub updated_at: String,

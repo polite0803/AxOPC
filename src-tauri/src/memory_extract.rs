@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use axagent_core::prompts::{PromptLang, PromptRegistry};
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest, Message, MessageRole};
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
+use axagent_kit::prompts::{PromptLang, PromptRegistry};
 use serde::{Deserialize, Serialize};
 
 /// 获取当前语言的知识提取系统提示
@@ -84,12 +84,8 @@ pub async fn extract_memories_from_messages(
     model: &str,
     lang: PromptLang,
 ) -> Result<ExtractionResult, String> {
-    let recent: Vec<_> = messages
-        .iter()
-        .rev()
-        .filter(|m| !matches!(m.role, MessageRole::System))
-        .take(20)
-        .collect();
+    let recent: Vec<_> =
+        messages.iter().rev().filter(|m| !matches!(m.role, MessageRole::System)).take(20).collect();
 
     if recent.len() < 3 {
         return Ok(ExtractionResult {
@@ -146,12 +142,11 @@ pub async fn extract_memories_from_messages(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
-    let response = adapter
-        .chat(ctx, request)
-        .await
-        .map_err(|e| format!("LLM call failed: {}", e))?;
+    let response =
+        adapter.chat(ctx, request.into()).await.map_err(|e| format!("LLM call failed: {}", e))?;
 
     let items: Vec<ExtractedMemory> = match serde_json::from_str(&response.content) {
         Ok(parsed) => parsed,
@@ -182,10 +177,7 @@ pub async fn extract_memories_from_messages(
         })
         .collect();
 
-    Ok(ExtractionResult {
-        items,
-        conversation_id: conversation_id.to_string(),
-    })
+    Ok(ExtractionResult { items, conversation_id: conversation_id.to_string() })
 }
 
 // ── Memory Consolidation ──────────────────────────────────────────────────────
@@ -208,11 +200,8 @@ pub async fn consolidate_memories(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let prompt = format!(
-        "Consolidate these {} similar memories into one:\n\n{}",
-        contents.len(),
-        combined
-    );
+    let prompt =
+        format!("Consolidate these {} similar memories into one:\n\n{}", contents.len(), combined);
 
     let request = ChatRequest {
         model: model.to_string(),
@@ -245,10 +234,11 @@ pub async fn consolidate_memories(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     let response = adapter
-        .chat(ctx, request)
+        .chat(ctx, request.into())
         .await
         .map_err(|e| format!("Consolidation LLM call failed: {}", e))?;
 
@@ -287,7 +277,7 @@ pub struct ConsolidatedMemory {
 // ── Entity Extraction ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExtractedEntity {
+pub struct MemoryExtractedEntity {
     pub name: String,
     pub entity_type: String,
     pub properties: std::collections::HashMap<String, serde_json::Value>,
@@ -296,7 +286,7 @@ pub struct ExtractedEntity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExtractedRelation {
+pub struct MemoryExtractedRelation {
     pub source_name: String,
     pub target_name: String,
     pub relation_type: String,
@@ -306,8 +296,8 @@ pub struct ExtractedRelation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntityExtractionResult {
-    pub entities: Vec<ExtractedEntity>,
-    pub relations: Vec<ExtractedRelation>,
+    pub entities: Vec<MemoryExtractedEntity>,
+    pub relations: Vec<MemoryExtractedRelation>,
 }
 
 pub async fn extract_entities_from_messages(
@@ -317,18 +307,11 @@ pub async fn extract_entities_from_messages(
     model: &str,
     lang: PromptLang,
 ) -> Result<EntityExtractionResult, String> {
-    let recent: Vec<_> = messages
-        .iter()
-        .rev()
-        .filter(|m| !matches!(m.role, MessageRole::System))
-        .take(15)
-        .collect();
+    let recent: Vec<_> =
+        messages.iter().rev().filter(|m| !matches!(m.role, MessageRole::System)).take(15).collect();
 
     if recent.len() < 2 {
-        return Ok(EntityExtractionResult {
-            entities: vec![],
-            relations: vec![],
-        });
+        return Ok(EntityExtractionResult { entities: vec![], relations: vec![] });
     }
 
     let mut transcript = String::new();
@@ -380,10 +363,11 @@ pub async fn extract_entities_from_messages(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     let response = adapter
-        .chat(ctx, request)
+        .chat(ctx, request.into())
         .await
         .map_err(|e| format!("Entity extraction LLM call failed: {}", e))?;
 
@@ -401,10 +385,8 @@ pub async fn extract_entities_from_messages(
             } else {
                 content.to_string()
             };
-            serde_json::from_str(&json_str).unwrap_or(EntityExtractionResult {
-                entities: vec![],
-                relations: vec![],
-            })
+            serde_json::from_str(&json_str)
+                .unwrap_or(EntityExtractionResult { entities: vec![], relations: vec![] })
         },
     };
 
@@ -481,10 +463,11 @@ pub async fn extract_incremental_memories(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     let response = adapter
-        .chat(ctx, request)
+        .chat(ctx, request.into())
         .await
         .map_err(|e| format!("Incremental extraction LLM call failed: {}", e))?;
 
@@ -517,8 +500,5 @@ pub async fn extract_incremental_memories(
         })
         .collect();
 
-    Ok(ExtractionResult {
-        items,
-        conversation_id: conversation_id.to_string(),
-    })
+    Ok(ExtractionResult { items, conversation_id: conversation_id.to_string() })
 }

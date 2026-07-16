@@ -8,12 +8,7 @@ use std::time::Duration;
 fn test_transient_error_maps_to_retry() {
     let strategy = RecoveryStrategy::for_error_type(ErrorType::Transient);
     assert!(matches!(strategy, RecoveryStrategy::Retry { .. }));
-    if let RecoveryStrategy::Retry {
-        max_attempts,
-        exponential_backoff,
-        ..
-    } = strategy
-    {
+    if let RecoveryStrategy::Retry { max_attempts, exponential_backoff, .. } = strategy {
         assert!(max_attempts > 0);
         assert!(exponential_backoff);
     }
@@ -81,9 +76,7 @@ fn test_all_error_types_have_strategy() {
 
 #[test]
 fn test_fallback_strategy() {
-    let fallback = RecoveryStrategy::Fallback {
-        fallback_value: "default response".to_string(),
-    };
+    let fallback = RecoveryStrategy::Fallback { fallback_value: "default response".to_string() };
     assert!(matches!(fallback, RecoveryStrategy::Fallback { .. }));
 }
 
@@ -117,9 +110,9 @@ fn test_recovery_adjustments() {
 
 #[tokio::test]
 async fn with_retry_succeeds_on_first_attempt() {
-    use axagent_agent::retry_policy::{RetryPolicy, with_retry};
+    use axagent_agent::retry_policy::{AgentRetryPolicy, with_retry};
 
-    let policy = RetryPolicy::new(3);
+    let policy = AgentRetryPolicy::new(3);
     let result = with_retry(&policy, || async { Ok::<_, &str>("success") }).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), "success");
@@ -127,9 +120,9 @@ async fn with_retry_succeeds_on_first_attempt() {
 
 #[tokio::test]
 async fn with_retry_exhausts_after_max_attempts() {
-    use axagent_agent::retry_policy::{RetryError, RetryPolicy, with_retry};
+    use axagent_agent::retry_policy::{AgentRetryPolicy, RetryError, with_retry};
 
-    let policy = RetryPolicy::new(2)
+    let policy = AgentRetryPolicy::new(2)
         .with_base_delay(std::time::Duration::from_millis(1))
         .with_exponential_backoff(false)
         .with_jitter(false);
@@ -144,9 +137,9 @@ async fn with_retry_exhausts_after_max_attempts() {
 
 #[tokio::test]
 async fn with_retry_stops_on_unrecoverable() {
-    use axagent_agent::retry_policy::{RetryError, RetryPolicy, with_retry};
+    use axagent_agent::retry_policy::{AgentRetryPolicy, RetryError, with_retry};
 
-    let policy = RetryPolicy::new(5)
+    let policy = AgentRetryPolicy::new(5)
         .with_base_delay(std::time::Duration::from_millis(1))
         .with_exponential_backoff(false)
         .with_jitter(false);

@@ -12,7 +12,7 @@
 use crate::work_engine::execution_state::ExecutionState;
 use crate::work_engine::node_executor_trait::{NodeError, NodeExecutorTrait, NodeOutput};
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 use std::collections::HashMap;
 
 pub struct SwarmExecutor;
@@ -58,6 +58,7 @@ impl NodeExecutorTrait for SwarmExecutor {
                     "agent_steps": [],
                 }),
                 output_var: Some(output_var),
+                control: None,
             });
         }
 
@@ -169,6 +170,7 @@ impl NodeExecutorTrait for SwarmExecutor {
         Ok(NodeOutput {
             output: final_output,
             output_var: Some(output_var),
+            control: None,
         })
     }
 }
@@ -233,3 +235,4 @@ impl SwarmExecutor {
         }
     }
 }
+

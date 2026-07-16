@@ -4,7 +4,7 @@
 //!
 //! 将 builtin_handlers 中的 get_system_info、list_processes 迁移为 Tool trait 实现。
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -29,6 +29,10 @@ impl Tool for GetSystemInfoTool {
 
     fn category(&self) -> ToolCategory {
         ToolCategory::System
+    }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
     }
 
     fn is_concurrency_safe(&self) -> bool {
@@ -83,24 +87,23 @@ impl Tool for ListProcessesTool {
         ToolCategory::System
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let limit = input
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(20);
+        let limit = input.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(20);
 
         #[cfg(windows)]
-        let output = tokio::process::Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .output()
-            .await;
+        let output = {
+            let mut cmd = tokio::process::Command::new("tasklist");
+            cmd.args(["/FO", "CSV", "/NH"]);
+            axagent_kit::utils::hide_window(cmd.as_std_mut());
+            cmd.output().await
+        };
 
         #[cfg(not(windows))]
-        let output = tokio::process::Command::new("ps")
-            .args(["aux"])
-            .output()
-            .await;
+        let output = tokio::process::Command::new("ps").args(["aux"]).output().await;
 
         match output {
             Ok(o) => {

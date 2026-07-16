@@ -5,16 +5,15 @@ use std::sync::Arc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use axagent_core::entity::{notes, wiki_operations, wiki_pages, wiki_sources, wikis};
-use axagent_core::repo::note::{CreateNoteInput, Note, UpdateNoteInput, calculate_content_hash};
-use axagent_core::utils::gen_id;
+use axagent_harness::llm_execution::{LlmCallConfig, SharedLlmExecutionService};
+use axagent_harness::note_dtos::{CreateNoteInput, Note, UpdateNoteInput, calculate_content_hash};
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
-use axagent_harness::{ProviderAdapter, ProviderRequestContext};
-use axagent_runtime_core::{LlmCallConfig, execute_llm};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
-    Set,
+use axagent_harness::util_fns::gen_id;
+use axagent_harness::wiki_dtos::{
+    NoteRepository, WikiOperation, WikiOperationRepository, WikiPage, WikiPageRepository,
+    WikiRepository, WikiSource, WikiSourceRepository,
 };
+use axagent_harness::{ProviderAdapter, ProviderRequestContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledPage {
@@ -38,37 +37,58 @@ pub struct PageCompileResult {
 }
 
 pub struct WikiCompiler {
-    db: Arc<DatabaseConnection>,
+    note_repo: Arc<dyn NoteRepository>,
+    wiki_repo: Arc<dyn WikiRepository>,
+    wiki_page_repo: Arc<dyn WikiPageRepository>,
+    wiki_source_repo: Arc<dyn WikiSourceRepository>,
+    wiki_operation_repo: Arc<dyn WikiOperationRepository>,
     llm_adapter: Arc<dyn ProviderAdapter>,
     llm_ctx: ProviderRequestContext,
     llm_model: String,
     quality_threshold: f64,
     use_llm_quality_eval: bool,
-    /// 中心化 LLM 调用配置（可选，设置后走 execute_llm 路径）
+    /// 中心化 LLM 调用配置（可选，设置后走 harness LlmExecutionService 路径）
     llm_call_config: Option<LlmCallConfig>,
+    /// Harness 层 LLM 执行服务（与 llm_call_config 配套使用）
+    llm_service: Option<SharedLlmExecutionService>,
 }
 
 impl WikiCompiler {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        db: Arc<DatabaseConnection>,
+        note_repo: Arc<dyn NoteRepository>,
+        wiki_repo: Arc<dyn WikiRepository>,
+        wiki_page_repo: Arc<dyn WikiPageRepository>,
+        wiki_source_repo: Arc<dyn WikiSourceRepository>,
+        wiki_operation_repo: Arc<dyn WikiOperationRepository>,
         llm_adapter: Arc<dyn ProviderAdapter>,
         llm_ctx: ProviderRequestContext,
         llm_model: String,
     ) -> Self {
         Self {
-            db,
+            note_repo,
+            wiki_repo,
+            wiki_page_repo,
+            wiki_source_repo,
+            wiki_operation_repo,
             llm_adapter,
             llm_ctx,
             llm_model,
             quality_threshold: 0.5,
             use_llm_quality_eval: false,
             llm_call_config: None,
+            llm_service: None,
         }
     }
 
-    /// 注入中心化 LLM 调用配置
-    pub fn with_llm_call_config(mut self, config: LlmCallConfig) -> Self {
+    /// 注入中心化 LLM 调用配置与执行服务
+    pub fn with_llm_call_config(
+        mut self,
+        config: LlmCallConfig,
+        service: SharedLlmExecutionService,
+    ) -> Self {
         self.llm_call_config = Some(config);
+        self.llm_service = Some(service);
         self
     }
 
@@ -92,11 +112,8 @@ impl WikiCompiler {
         let source_contents = self.read_source_contents(&sources).await?;
         let pages = self.llm_compile(&schema, &source_contents).await?;
 
-        let mut result = CompileResult {
-            new_pages: Vec::new(),
-            updated_pages: Vec::new(),
-            errors: Vec::new(),
-        };
+        let mut result =
+            CompileResult { new_pages: Vec::new(), updated_pages: Vec::new(), errors: Vec::new() };
 
         let compiled_source_ids: std::collections::HashSet<String> =
             sources.iter().map(|s| s.id.clone()).collect();
@@ -133,8 +150,9 @@ impl WikiCompiler {
     }
 
     async fn read_schema(&self, wiki_id: &str) -> Result<String, String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
@@ -170,24 +188,22 @@ impl WikiCompiler {
         &self,
         wiki_id: &str,
         source_ids: &[String],
-    ) -> Result<Vec<wiki_sources::Model>, String> {
-        let sources = wiki_sources::Entity::find()
-            .filter(wiki_sources::Column::WikiId.eq(wiki_id))
-            .filter(
-                wiki_sources::Column::Id
-                    .is_in(source_ids.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
-            )
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+    ) -> Result<Vec<WikiSource>, String> {
+        let all_sources =
+            self.wiki_source_repo.find_by_wiki_id(wiki_id).await.map_err(|e| e.to_string())?;
+
+        let source_id_set: std::collections::HashSet<&str> =
+            source_ids.iter().map(|s| s.as_str()).collect();
+        let sources: Vec<WikiSource> =
+            all_sources.into_iter().filter(|s| source_id_set.contains(s.id.as_str())).collect();
 
         Ok(sources)
     }
 
     async fn read_source_contents(
         &self,
-        sources: &[wiki_sources::Model],
-    ) -> Result<Vec<(wiki_sources::Model, String)>, String> {
+        sources: &[WikiSource],
+    ) -> Result<Vec<(WikiSource, String)>, String> {
         let mut results = Vec::new();
         for source in sources {
             let path = std::path::Path::new(&source.source_path);
@@ -197,15 +213,11 @@ impl WikiCompiler {
                     .unwrap_or_else(|_| format!("[Content not readable: {}]", source.source_path));
                 results.push((source.clone(), content));
             } else {
-                let wiki = wikis::Entity::find_by_id(&source.wiki_id)
-                    .one(self.db.as_ref())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let wiki =
+                    self.wiki_repo.find_by_id(&source.wiki_id).await.map_err(|e| e.to_string())?;
                 if let Some(w) = wiki {
                     let alt_path = std::path::Path::new(&w.root_path).join("raw").join(
-                        std::path::Path::new(&source.source_path)
-                            .file_name()
-                            .unwrap_or_default(),
+                        std::path::Path::new(&source.source_path).file_name().unwrap_or_default(),
                     );
                     if alt_path.exists() {
                         let content = tokio::fs::read_to_string(&alt_path)
@@ -224,7 +236,7 @@ impl WikiCompiler {
     async fn llm_compile(
         &self,
         schema: &str,
-        source_contents: &[(wiki_sources::Model, String)],
+        source_contents: &[(WikiSource, String)],
     ) -> Result<Vec<CompiledPage>, String> {
         let all_content: String = source_contents
             .iter()
@@ -238,9 +250,8 @@ impl WikiCompiler {
 
         for (source, content) in source_contents {
             if content.len() > 8000 {
-                let chunk_pages = self
-                    .compile_long_source(schema, source, content, language)
-                    .await?;
+                let chunk_pages =
+                    self.compile_long_source(schema, source, content, language).await?;
                 all_pages.extend(chunk_pages);
             } else {
                 short_sources.push((source.clone(), content.clone()));
@@ -265,17 +276,28 @@ impl WikiCompiler {
             let prompt = Self::build_compile_prompt(schema, &sources_text.join("\n\n"), language);
             let request = self.build_chat_request(prompt);
 
-            let response = if let Some(ref config) = self.llm_call_config {
-                execute_llm(&*self.llm_adapter, &self.llm_ctx, request, config)
+            let response =
+                if let (Some(config), Some(svc)) = (&self.llm_call_config, &self.llm_service) {
+                    let messages = serde_json::to_value(&request)
+                        .map_err(|e| format!("serialize request failed: {}", e))?;
+                    let content = svc
+                        .execute(&*self.llm_adapter, &self.llm_ctx, messages, config)
+                        .await
+                        .map_err(|e| format!("LLM call failed: {}", e))?
+                        .content;
+                    axagent_harness::types::ChatResponse { content, ..Default::default() }
+                } else {
+                    let llm_config = axagent_harness::LlmCallConfig::default();
+                    axagent_harness::execute_llm(
+                        &*self.llm_adapter,
+                        &self.llm_ctx,
+                        request,
+                        &llm_config,
+                    )
                     .await
                     .map_err(|e| format!("LLM call failed: {}", e))?
                     .response
-            } else {
-                self.llm_adapter
-                    .chat(&self.llm_ctx, request)
-                    .await
-                    .map_err(|e| format!("LLM call failed: {}", e))?
-            };
+                };
 
             let raw_text = response.content;
             let pages = Self::parse_llm_response(&raw_text)?;
@@ -357,13 +379,14 @@ impl WikiCompiler {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         }
     }
 
     async fn compile_long_source(
         &self,
         schema: &str,
-        source: &wiki_sources::Model,
+        source: &WikiSource,
         content: &str,
         language: &str,
     ) -> Result<Vec<CompiledPage>, String> {
@@ -384,18 +407,26 @@ impl WikiCompiler {
             let prompt = Self::build_compile_prompt(schema, &sources_text, language);
             let request = self.build_chat_request(prompt);
 
-            let result = if let Some(ref config) = self.llm_call_config {
-                execute_llm(&*self.llm_adapter, &self.llm_ctx, request, config)
+            let result =
+                if let (Some(config), Some(svc)) = (&self.llm_call_config, &self.llm_service) {
+                    let messages = serde_json::to_value(&request)
+                        .map_err(|e| format!("serialize request failed: {}", e))?;
+                    svc.execute(&*self.llm_adapter, &self.llm_ctx, messages, config)
+                        .await
+                        .map(|r| r.content)
+                        .map_err(|e| format!("LLM call failed: {}", e))
+                } else {
+                    let llm_config = axagent_harness::LlmCallConfig::default();
+                    axagent_harness::execute_llm(
+                        &*self.llm_adapter,
+                        &self.llm_ctx,
+                        request,
+                        &llm_config,
+                    )
                     .await
                     .map(|r| r.response.content)
                     .map_err(|e| format!("LLM call failed: {}", e))
-            } else {
-                self.llm_adapter
-                    .chat(&self.llm_ctx, request)
-                    .await
-                    .map(|r| r.content)
-                    .map_err(|e| format!("LLM call failed: {}", e))
-            };
+                };
 
             match result {
                 Ok(raw) => match Self::parse_llm_response(&raw) {
@@ -502,12 +533,7 @@ impl WikiCompiler {
         let mut pages = Vec::new();
 
         for cap in json_re.captures_iter(raw_text) {
-            let json_str = cap
-                .get(1)
-                .map(|m| m.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let json_str = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim().to_string();
             if json_str.is_empty() {
                 continue;
             }
@@ -592,11 +618,8 @@ impl WikiCompiler {
                         .as_str()
                         .to_string(),
                 );
-                titles_seen.push(
-                    current_title
-                        .clone()
-                        .expect("current_title was just set to Some"),
-                );
+                titles_seen
+                    .push(current_title.clone().expect("current_title was just set to Some"));
                 continue;
             }
             if current_title.is_some() {
@@ -643,9 +666,7 @@ impl WikiCompiler {
         let dir = self.page_type_dir(&page.page_type);
         let file_path = format!("notes/{}/{}.md", dir, slug);
 
-        let existing_note = self
-            .find_existing_note_by_title(wiki_id, &page.title)
-            .await?;
+        let existing_note = self.find_existing_note_by_title(wiki_id, &page.title).await?;
 
         if let Some(ref note) = existing_note {
             if !self.should_overwrite(note).await? {
@@ -657,15 +678,10 @@ impl WikiCompiler {
                 return Ok((note.clone(), false));
             }
 
-            let _ = axagent_core::repo::wiki::create_version(
-                self.db.as_ref(),
-                wiki_id,
-                &note.id,
-                &note.title,
-                &note.content,
-                &note.author,
-            )
-            .await;
+            let _ = self
+                .wiki_repo
+                .create_version(wiki_id, &note.id, &note.title, &note.content, &note.author)
+                .await;
 
             let input = UpdateNoteInput {
                 title: Some(page.title.clone()),
@@ -675,21 +691,18 @@ impl WikiCompiler {
             };
 
             let updated_note =
-                axagent_core::repo::note::update_note(self.db.as_ref(), &note.id, input)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                self.note_repo.update_note(&note.id, input).await.map_err(|e| e.to_string())?;
 
             self.update_wiki_page(&updated_note, page).await?;
 
-            let wiki = wikis::Entity::find_by_id(wiki_id)
-                .one(self.db.as_ref())
+            let wiki = self
+                .wiki_repo
+                .find_by_id(wiki_id)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-            let note_path = std::path::Path::new(&wiki.root_path)
-                .join("notes")
-                .join(&file_path);
+            let note_path = std::path::Path::new(&wiki.root_path).join("notes").join(&file_path);
             if let Some(parent) = note_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
@@ -708,27 +721,24 @@ impl WikiCompiler {
             source_refs: Some(page.source_ids.clone()),
         };
 
-        let note = axagent_core::repo::note::create_note(self.db.as_ref(), input)
-            .await
-            .map_err(|e| e.to_string())?;
+        let note = self.note_repo.create_note(input).await.map_err(|e| e.to_string())?;
 
         self.create_wiki_page(wiki_id, &note, page).await?;
 
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let note_path = std::path::Path::new(&wiki.root_path)
-            .join("notes")
-            .join(&file_path);
+        let note_path = std::path::Path::new(&wiki.root_path).join("notes").join(&file_path);
         if let Some(parent) = note_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
         let _ = tokio::fs::write(&note_path, &page.content).await;
 
-        let _ = axagent_core::repo::wiki::increment_note_count(self.db.as_ref(), wiki_id).await;
+        let _ = self.wiki_repo.increment_note_count(wiki_id).await;
 
         Ok((note, false))
     }
@@ -751,18 +761,13 @@ impl WikiCompiler {
         wiki_id: &str,
         title: &str,
     ) -> Result<Option<Note>, String> {
-        let db_notes = notes::Entity::find()
-            .filter(notes::Column::VaultId.eq(wiki_id))
-            .filter(notes::Column::Title.eq(title))
-            .filter(notes::Column::IsDeleted.eq(0))
-            .all(self.db.as_ref())
+        let db_notes = self
+            .note_repo
+            .find_by_vault_and_title(wiki_id, title, false)
             .await
             .map_err(|e| e.to_string())?;
 
-        Ok(db_notes
-            .into_iter()
-            .next()
-            .map(axagent_core::repo::note::model_to_note))
+        Ok(db_notes.into_iter().next())
     }
 
     async fn update_quality_score(&self, note: &Note, page: &CompiledPage) -> Result<(), String> {
@@ -784,38 +789,24 @@ impl WikiCompiler {
             );
         }
 
-        let wiki_page = wiki_pages::Entity::find()
-            .filter(wiki_pages::Column::NoteId.eq(&note.id))
-            .one(self.db.as_ref())
+        let now = chrono::Utc::now().timestamp();
+        self.wiki_page_repo
+            .update_lint_result(&note.id, Some(score as f64), Some(now))
             .await
             .map_err(|e| e.to_string())?;
-
-        if let Some(wp) = wiki_page {
-            let mut am = wp.into_active_model();
-            am.quality_score = Set(Some(score));
-            am.last_linted_at = Set(Some(chrono::Utc::now().timestamp()));
-            am.update(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
 
         Ok(())
     }
 
     async fn update_wiki_page(&self, note: &Note, page: &CompiledPage) -> Result<(), String> {
-        let wiki_page = wiki_pages::Entity::find()
-            .filter(wiki_pages::Column::NoteId.eq(&note.id))
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let wiki_page =
+            self.wiki_page_repo.find_by_note_id(&note.id).await.map_err(|e| e.to_string())?;
 
         if let Some(wp) = wiki_page {
-            let mut am = wp.into_active_model();
-            am.last_compiled_at = Set(chrono::Utc::now().timestamp());
-            am.compiled_source_hash = Set(Some(calculate_content_hash(&page.content)));
-            am.update(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut updated = wp;
+            updated.last_compiled_at = chrono::Utc::now().timestamp();
+            updated.compiled_source_hash = Some(calculate_content_hash(&page.content));
+            self.wiki_page_repo.upsert(updated).await.map_err(|e| e.to_string())?;
         }
 
         Ok(())
@@ -827,42 +818,36 @@ impl WikiCompiler {
         note: &Note,
         page: &CompiledPage,
     ) -> Result<(), String> {
-        let wiki_page_model = wiki_pages::ActiveModel {
-            id: Set(gen_id()),
-            wiki_id: Set(wiki_id.to_string()),
-            note_id: Set(note.id.clone()),
-            page_type: Set(page.page_type.clone()),
-            title: Set(page.title.clone()),
-            source_ids: Set(Some(serde_json::to_value(&page.source_ids).unwrap_or_default())),
-            quality_score: Set(None),
-            last_linted_at: Set(None),
-            last_compiled_at: Set(chrono::Utc::now().timestamp()),
-            compiled_source_hash: Set(Some(calculate_content_hash(&page.content))),
-            created_at: Set(chrono::Utc::now().timestamp()),
-            updated_at: Set(chrono::Utc::now().timestamp()),
+        let wiki_page = WikiPage {
+            id: gen_id(),
+            wiki_id: wiki_id.to_string(),
+            note_id: note.id.clone(),
+            page_type: page.page_type.clone(),
+            title: page.title.clone(),
+            source_ids: Some(serde_json::to_value(&page.source_ids).unwrap_or_default()),
+            quality_score: None,
+            last_linted_at: None,
+            last_compiled_at: chrono::Utc::now().timestamp(),
+            compiled_source_hash: Some(calculate_content_hash(&page.content)),
+            created_at: chrono::Utc::now().timestamp(),
+            updated_at: chrono::Utc::now().timestamp(),
         };
 
-        wiki_page_model
-            .insert(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        self.wiki_page_repo.upsert(wiki_page).await.map_err(|e| e.to_string())?;
 
         Ok(())
     }
 
     async fn update_index(&self, wiki_id: &str) -> Result<(), String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let db_notes = notes::Entity::find()
-            .filter(notes::Column::VaultId.eq(wiki_id))
-            .filter(notes::Column::IsDeleted.eq(0))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let db_notes =
+            self.note_repo.find_by_vault(wiki_id, false).await.map_err(|e| e.to_string())?;
 
         let mut index = String::from("# Wiki Index\n\n");
         index.push_str(&format!(
@@ -873,8 +858,7 @@ impl WikiCompiler {
         let mut by_type: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         for note in &db_notes {
-            let note_ref = axagent_core::repo::note::model_to_note(note.clone());
-            let pt = note_ref.page_type.unwrap_or_else(|| "note".to_string());
+            let pt = note.page_type.clone().unwrap_or_else(|| "note".to_string());
             by_type.entry(pt).or_default().push(note.title.clone());
         }
 
@@ -895,18 +879,13 @@ impl WikiCompiler {
             }
         }
 
-        let index_path = std::path::Path::new(&wiki.root_path)
-            .join("notes")
-            .join("index.md");
+        let index_path = std::path::Path::new(&wiki.root_path).join("notes").join("index.md");
         if let Some(parent) = index_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        tokio::fs::write(&index_path, &index)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(&index_path, &index).await.map_err(|e| e.to_string())?;
 
-        self.upsert_system_note(wiki_id, "Index", "index", &index, "notes/index.md")
-            .await
+        self.upsert_system_note(wiki_id, "Index", "index", &index, "notes/index.md").await
     }
 
     async fn update_log(
@@ -915,21 +894,18 @@ impl WikiCompiler {
         operation: &str,
         result: &CompileResult,
     ) -> Result<(), String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let log_path = std::path::Path::new(&wiki.root_path)
-            .join("notes")
-            .join("log.md");
+        let log_path = std::path::Path::new(&wiki.root_path).join("notes").join("log.md");
 
         let mut existing = String::new();
         if log_path.exists() {
-            existing = tokio::fs::read_to_string(&log_path)
-                .await
-                .unwrap_or_default();
+            existing = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
         }
 
         let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
@@ -952,57 +928,44 @@ impl WikiCompiler {
             format!("{}\n{}", existing, entry)
         };
 
-        tokio::fs::write(&log_path, &new_log)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(&log_path, &new_log).await.map_err(|e| e.to_string())?;
 
-        let log_model = wiki_operations::ActiveModel {
-            wiki_id: Set(wiki_id.to_string()),
-            operation_type: Set(operation.to_string()),
-            target_type: Set("compile".to_string()),
-            target_id: Set(gen_id()),
-            status: Set(if result.errors.is_empty() {
+        let log_model = WikiOperation {
+            id: 0,
+            wiki_id: wiki_id.to_string(),
+            operation_type: operation.to_string(),
+            target_type: "compile".to_string(),
+            target_id: gen_id(),
+            status: if result.errors.is_empty() {
                 "completed"
             } else {
                 "partial"
             }
-            .to_string()),
-            details_json: Set(Some(serde_json::to_value(result).unwrap_or_default())),
-            error_message: Set(None),
-            created_at: Set(chrono::Utc::now().timestamp()),
-            completed_at: Set(Some(chrono::Utc::now().timestamp())),
-            ..Default::default()
+            .to_string(),
+            details_json: Some(serde_json::to_value(result).unwrap_or_default()),
+            error_message: None,
+            created_at: chrono::Utc::now().timestamp(),
+            completed_at: Some(chrono::Utc::now().timestamp()),
         };
 
-        log_model
-            .insert(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        self.wiki_operation_repo.log(log_model).await.map_err(|e| e.to_string())?;
 
-        self.upsert_system_note(wiki_id, "Operation Log", "log", &new_log, "notes/log.md")
-            .await
+        self.upsert_system_note(wiki_id, "Operation Log", "log", &new_log, "notes/log.md").await
     }
 
     async fn update_overview(&self, wiki_id: &str) -> Result<(), String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let db_notes = notes::Entity::find()
-            .filter(notes::Column::VaultId.eq(wiki_id))
-            .filter(notes::Column::IsDeleted.eq(0))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let db_notes =
+            self.note_repo.find_by_vault(wiki_id, false).await.map_err(|e| e.to_string())?;
 
-        let source_count = wiki_sources::Entity::find()
-            .filter(wiki_sources::Column::WikiId.eq(wiki_id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-            .len();
+        let source_count =
+            self.wiki_source_repo.count_by_wiki_id(wiki_id).await.map_err(|e| e.to_string())?;
 
         let mut overview = format!(
             "# Wiki Overview\n\n\
@@ -1031,15 +994,11 @@ impl WikiCompiler {
 
         overview.push_str("\n## Recent Activity\n\nSee [[Operation Log]] for details.\n");
 
-        let overview_path = std::path::Path::new(&wiki.root_path)
-            .join("notes")
-            .join("overview.md");
+        let overview_path = std::path::Path::new(&wiki.root_path).join("notes").join("overview.md");
         if let Some(parent) = overview_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        tokio::fs::write(&overview_path, &overview)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::write(&overview_path, &overview).await.map_err(|e| e.to_string())?;
 
         self.upsert_system_note(wiki_id, "Overview", "overview", &overview, "notes/overview.md")
             .await
@@ -1053,27 +1012,25 @@ impl WikiCompiler {
         content: &str,
         file_path: &str,
     ) -> Result<(), String> {
-        let existing = notes::Entity::find()
-            .filter(notes::Column::VaultId.eq(wiki_id))
-            .filter(notes::Column::Title.eq(title))
-            .filter(notes::Column::IsDeleted.eq(0))
-            .one(self.db.as_ref())
+        let existing = self
+            .note_repo
+            .find_by_vault_and_title(wiki_id, title, false)
             .await
             .map_err(|e| e.to_string())?;
 
         let content_hash = calculate_content_hash(content);
 
-        if let Some(note) = existing {
+        if let Some(note) = existing.into_iter().next() {
             if note.content_hash == content_hash {
                 return Ok(());
             }
-            let mut am = note.into_active_model();
-            am.content = Set(content.to_string());
-            am.content_hash = Set(content_hash);
-            am.updated_at = Set(chrono::Utc::now().timestamp());
-            am.update(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let input = UpdateNoteInput {
+                title: None,
+                content: Some(content.to_string()),
+                page_type: None,
+                related_pages: None,
+            };
+            self.note_repo.update_note(&note.id, input).await.map_err(|e| e.to_string())?;
         } else {
             let input = CreateNoteInput {
                 vault_id: wiki_id.to_string(),
@@ -1084,9 +1041,7 @@ impl WikiCompiler {
                 page_type: Some(page_type.to_string()),
                 source_refs: None,
             };
-            let _ = axagent_core::repo::note::create_note(self.db.as_ref(), input)
-                .await
-                .map_err(|e| e.to_string())?;
+            self.note_repo.create_note(input).await.map_err(|e| e.to_string())?;
         }
 
         Ok(())
@@ -1104,17 +1059,9 @@ impl WikiCompiler {
         }
 
         let lower = page.content.to_lowercase();
-        let uncertain_phrases = [
-            "i don't know",
-            "cannot determine",
-            "i'm not sure",
-            "我无法确定",
-            "我不知道",
-        ];
-        let uncertain_count = uncertain_phrases
-            .iter()
-            .filter(|p| lower.contains(**p))
-            .count();
+        let uncertain_phrases =
+            ["i don't know", "cannot determine", "i'm not sure", "我无法确定", "我不知道"];
+        let uncertain_count = uncertain_phrases.iter().filter(|p| lower.contains(**p)).count();
         if uncertain_count > 0 {
             score -= 0.4 + 0.1 * (uncertain_count as f64 - 1.0);
         }
@@ -1128,17 +1075,15 @@ impl WikiCompiler {
     }
 
     pub async fn compile_wiki_incremental(&self, wiki_id: &str) -> Result<CompileResult, String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let all_sources = wiki_sources::Entity::find()
-            .filter(wiki_sources::Column::WikiId.eq(wiki_id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let all_sources =
+            self.wiki_source_repo.find_by_wiki_id(wiki_id).await.map_err(|e| e.to_string())?;
 
         if all_sources.is_empty() {
             return Err("No sources found for wiki".to_string());
@@ -1146,9 +1091,7 @@ impl WikiCompiler {
 
         let cache_path = std::path::Path::new(&wiki.root_path).join(".compile_cache.json");
         let cached_hashes: std::collections::HashMap<String, String> = if cache_path.exists() {
-            let data = tokio::fs::read_to_string(&cache_path)
-                .await
-                .unwrap_or_default();
+            let data = tokio::fs::read_to_string(&cache_path).await.unwrap_or_default();
             serde_json::from_str(&data).unwrap_or_default()
         } else {
             std::collections::HashMap::new()
@@ -1242,19 +1185,36 @@ impl WikiCompiler {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        let content = if let Some(ref config) = self.llm_call_config {
-            match execute_llm(&*self.llm_adapter, &self.llm_ctx, request, config).await {
-                Ok(result) => result.response.content,
+        let content = if let (Some(config), Some(svc)) = (&self.llm_call_config, &self.llm_service)
+        {
+            let messages = match serde_json::to_value(&request) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!("serialize request failed for LLM quality eval: {}", e);
+                    return None;
+                },
+            };
+            match svc.execute(&*self.llm_adapter, &self.llm_ctx, messages, config).await {
+                Ok(result) => result.content,
                 Err(e) => {
                     tracing::warn!("LLM quality evaluation failed: {}", e);
                     return None;
                 },
             }
         } else {
-            match self.llm_adapter.chat(&self.llm_ctx, request).await {
-                Ok(response) => response.content,
+            let llm_config = axagent_harness::LlmCallConfig::default();
+            match axagent_harness::execute_llm(
+                &*self.llm_adapter,
+                &self.llm_ctx,
+                request,
+                &llm_config,
+            )
+            .await
+            {
+                Ok(result) => result.response.content,
                 Err(e) => {
                     tracing::warn!("LLM quality evaluation failed: {}", e);
                     return None;
@@ -1263,9 +1223,7 @@ impl WikiCompiler {
         };
 
         let raw = content.trim();
-        raw.parse::<f64>()
-            .ok()
-            .map(|score| (score / 10.0).clamp(0.0, 1.0))
+        raw.parse::<f64>().ok().map(|score| (score / 10.0).clamp(0.0, 1.0))
     }
 
     pub async fn should_overwrite(&self, note: &Note) -> Result<bool, String> {
@@ -1331,15 +1289,9 @@ fn detect_content_language(content: &str) -> &'static str {
     }
 
     let lower = content.to_lowercase();
-    let de_markers = [
-        " der ", " die ", " das ", " und ", " ist ", " ein ", " eine ", " nicht ",
-    ];
-    let fr_markers = [
-        " le ", " la ", " les ", " des ", " du ", " un ", " une ", " est ", " pas ",
-    ];
-    let es_markers = [
-        " el ", " los ", " las ", " en ", " un ", " una ", " es ", " no ", " por ",
-    ];
+    let de_markers = [" der ", " die ", " das ", " und ", " ist ", " ein ", " eine ", " nicht "];
+    let fr_markers = [" le ", " la ", " les ", " des ", " du ", " un ", " une ", " est ", " pas "];
+    let es_markers = [" el ", " los ", " las ", " en ", " un ", " una ", " es ", " no ", " por "];
 
     let de_count = de_markers.iter().filter(|m| lower.contains(**m)).count();
     let fr_count = fr_markers.iter().filter(|m| lower.contains(**m)).count();
@@ -1388,21 +1340,14 @@ mod tests {
         async fn chat(
             &self,
             _ctx: &ProviderRequestContext,
-            _request: ChatRequest,
-        ) -> axagent_core::error::Result<ChatResponse> {
+            _request: Arc<ChatRequest>,
+        ) -> axagent_harness::core_error::Result<ChatResponse> {
             Ok(ChatResponse {
                 id: "test".to_string(),
                 model: "test".to_string(),
                 content: "test".to_string(),
                 thinking: None,
-                usage: TokenUsage {
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                    cache_creation_tokens: None,
-                    cache_read_tokens: None,
-                    cache_miss_tokens: None,
-                },
+                usage: TokenUsage::default(),
                 tool_calls: None,
             })
         }
@@ -1412,7 +1357,7 @@ mod tests {
             _ctx: &ProviderRequestContext,
             _request: ChatRequest,
             _cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        ) -> Pin<Box<dyn Stream<Item = axagent_core::error::Result<ChatStreamChunk>> + Send>>
+        ) -> Pin<Box<dyn Stream<Item = axagent_harness::core_error::Result<ChatStreamChunk>> + Send>>
         {
             Box::pin(futures::stream::empty())
         }
@@ -1420,7 +1365,7 @@ mod tests {
         async fn list_models(
             &self,
             _ctx: &ProviderRequestContext,
-        ) -> axagent_core::error::Result<Vec<Model>> {
+        ) -> axagent_harness::core_error::Result<Vec<Model>> {
             Ok(vec![])
         }
 
@@ -1428,11 +1373,8 @@ mod tests {
             &self,
             _ctx: &ProviderRequestContext,
             _request: EmbedRequest,
-        ) -> axagent_core::error::Result<EmbedResponse> {
-            Ok(EmbedResponse {
-                embeddings: vec![vec![0.0; 128]],
-                dimensions: 128,
-            })
+        ) -> axagent_harness::core_error::Result<EmbedResponse> {
+            Ok(EmbedResponse { embeddings: vec![vec![0.0; 128]], dimensions: 128 })
         }
     }
 
@@ -1453,9 +1395,12 @@ mod tests {
     }
 
     async fn make_compiler() -> WikiCompiler {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         WikiCompiler::new(
-            Arc::new(db),
+            axagent_harness::test_support::empty_note_repo(),
+            axagent_harness::test_support::empty_wiki_repo(),
+            axagent_harness::test_support::empty_wiki_page_repo(),
+            axagent_harness::test_support::empty_wiki_source_repo(),
+            axagent_harness::test_support::empty_wiki_operation_repo(),
             Arc::new(MockProviderAdapter),
             make_llm_ctx(),
             "test-model".to_string(),
@@ -2186,26 +2131,13 @@ Some text between blocks
 
     #[tokio::test]
     async fn test_with_llm_quality_eval_default() {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        let compiler = WikiCompiler::new(
-            Arc::new(db),
-            Arc::new(MockProviderAdapter),
-            make_llm_ctx(),
-            "test-model".to_string(),
-        );
+        let compiler = make_compiler().await;
         assert!(!compiler.use_llm_quality_eval);
     }
 
     #[tokio::test]
     async fn test_with_llm_quality_eval_enabled() {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        let compiler = WikiCompiler::new(
-            Arc::new(db),
-            Arc::new(MockProviderAdapter),
-            make_llm_ctx(),
-            "test-model".to_string(),
-        )
-        .with_llm_quality_eval(true);
+        let compiler = make_compiler().await.with_llm_quality_eval(true);
         assert!(compiler.use_llm_quality_eval);
     }
 }

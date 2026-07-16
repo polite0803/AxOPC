@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Skills Hub adapter for Hermes skill format conversion
+
 use crate::skill::{HermesMetadata, Skill, SkillMetadata};
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +105,8 @@ impl SkillsHubAdapter {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             last_used_at: None,
+            consecutive_failures: 0,
+            last_failure_at: None,
             metadata: SkillMetadata {
                 hermes: HermesMetadata {
                     tags: manifest.tags.clone(),

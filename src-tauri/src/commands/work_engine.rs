@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use axagent_harness::repo_dtos::WorkflowExecutionData;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
 use crate::app_state::AppState;
+use crate::commands::spawn_guard::SpawnGuard;
 
 // ── Types ──
 
@@ -66,8 +68,8 @@ pub struct ExecutionSummaryResponse {
     pub created_at: i64,
 }
 
-impl From<axagent_core::entity::workflow_executions::Model> for ExecutionSummaryResponse {
-    fn from(m: axagent_core::entity::workflow_executions::Model) -> Self {
+impl From<WorkflowExecutionData> for ExecutionSummaryResponse {
+    fn from(m: WorkflowExecutionData) -> Self {
         Self {
             id: m.id,
             workflow_id: m.workflow_id,
@@ -87,10 +89,7 @@ pub async fn start_workflow_execution(
     input: serde_json::Value,
 ) -> Result<String, String> {
     let engine = &*state.work_engine;
-    engine
-        .start_workflow(&workflow_id, input, None)
-        .await
-        .map_err(|e| e.to_string())
+    engine.start_workflow(&workflow_id, input, None).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -99,10 +98,7 @@ pub async fn pause_workflow_execution(
     execution_id: String,
 ) -> Result<bool, String> {
     let engine = &*state.work_engine;
-    engine
-        .pause(&execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    engine.pause(&execution_id).await.map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -112,10 +108,7 @@ pub async fn resume_workflow_execution(
     execution_id: String,
 ) -> Result<bool, String> {
     let engine = &*state.work_engine;
-    engine
-        .resume(&execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    engine.resume(&execution_id).await.map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -125,10 +118,7 @@ pub async fn cancel_workflow_execution(
     execution_id: String,
 ) -> Result<bool, String> {
     let engine = &*state.work_engine;
-    engine
-        .cancel(&execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    engine.cancel(&execution_id).await.map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -138,10 +128,7 @@ pub async fn get_workflow_execution_status(
     execution_id: String,
 ) -> Result<ExecutionStatusResponse, String> {
     let engine = &*state.work_engine;
-    let status = engine
-        .get_status(&execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let status = engine.get_status(&execution_id).await.map_err(|e| e.to_string())?;
 
     Ok(ExecutionStatusResponse {
         execution_id: status.execution_id,
@@ -150,11 +137,7 @@ pub async fn get_workflow_execution_status(
         current_node_id: status.current_node_id,
         total_time_ms: status.total_time_ms,
         node_count: status.node_records.len(),
-        node_records: status
-            .node_records
-            .into_iter()
-            .map(NodeRecordResponse::from)
-            .collect(),
+        node_records: status.node_records.into_iter().map(NodeRecordResponse::from).collect(),
         variables: serde_json::to_value(&status.variables).unwrap_or(serde_json::json!({})),
         parent_execution_id: status.parent_execution_id,
     })
@@ -166,15 +149,9 @@ pub async fn list_workflow_executions(
     workflow_id: String,
 ) -> Result<Vec<ExecutionSummaryResponse>, String> {
     let engine = &*state.work_engine;
-    let executions = engine
-        .list_executions(&workflow_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let executions = engine.list_executions(&workflow_id).await.map_err(|e| e.to_string())?;
 
-    Ok(executions
-        .into_iter()
-        .map(ExecutionSummaryResponse::from)
-        .collect())
+    Ok(executions.into_iter().map(ExecutionSummaryResponse::from).collect())
 }
 
 // ── 可视化工作流节点执行 ──
@@ -209,9 +186,7 @@ pub async fn execute_workflow_node(
     node_json: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     // P1-14: 限制 input 大小
-    let serialized_len = serde_json::to_string(&node_json)
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let serialized_len = serde_json::to_string(&node_json).map(|s| s.len()).unwrap_or(0);
     if serialized_len > MAX_DEBUG_INPUT_BYTES {
         return Err(format!(
             "node_json 超过大小限制 ({} > {})",
@@ -219,7 +194,7 @@ pub async fn execute_workflow_node(
         ));
     }
 
-    let node: axagent_core::workflow_types::WorkflowNode =
+    let node: axagent_harness::workflow_types::WorkflowNode =
         serde_json::from_value(node_json).map_err(|e| format!("节点 JSON 解析失败: {}", e))?;
 
     // P1-14: 节点类型白名单校验 —— 拒绝执行危险节点类型
@@ -234,10 +209,7 @@ pub async fn execute_workflow_node(
 
     let engine = &*state.work_engine;
     // P1-14: 校验 execution_id 归属 —— 防止任意调用方探测他人工作流
-    let status = engine
-        .get_status(&execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let status = engine.get_status(&execution_id).await.map_err(|e| e.to_string())?;
     if status.workflow_id.is_empty() {
         return Err("execution_id 无效或工作流未注册".to_string());
     }
@@ -251,12 +223,7 @@ pub async fn execute_workflow_node(
 #[tauri::command]
 pub async fn list_node_executor_types(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let engine = &*state.work_engine;
-    Ok(engine
-        .registered_executor_types()
-        .await
-        .into_iter()
-        .map(String::from)
-        .collect())
+    Ok(engine.registered_executor_types().await.into_iter().map(String::from).collect())
 }
 
 // ── Debug Commands ──
@@ -272,7 +239,7 @@ pub async fn debug_run_workflow(
     model_id: Option<String>,
     provider_id: Option<String>,
 ) -> Result<String, String> {
-    use axagent_core::repo::workflow_template;
+    use axagent_dao::repo::workflow_template;
 
     let db = state.harness.db();
     let template = workflow_template::get_workflow_template(db, &template_id)
@@ -280,16 +247,16 @@ pub async fn debug_run_workflow(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Template {} not found", template_id))?;
 
-    let nodes: Vec<axagent_core::workflow_types::WorkflowNode> =
+    let nodes: Vec<axagent_harness::workflow_types::WorkflowNode> =
         serde_json::from_str(&template.nodes).map_err(|e| format!("节点解析失败: {}", e))?;
     for (i, n) in nodes.iter().enumerate() {
         let typ = axagent_rt_workflow::work_engine::node_executor_trait::node_type_name(n);
         tracing::info!(i, node_id = %n.base_id(), node_type = typ, "deserialized node");
     }
-    let edges: Vec<axagent_core::workflow_types::WorkflowEdge> =
+    let edges: Vec<axagent_harness::workflow_types::WorkflowEdge> =
         serde_json::from_str(&template.edges).map_err(|e| format!("边解析失败: {}", e))?;
 
-    let variables: Vec<axagent_core::workflow_types::Variable> = template
+    let variables: Vec<axagent_harness::workflow_types::Variable> = template
         .variables
         .as_deref()
         .map(serde_json::from_str)
@@ -297,13 +264,13 @@ pub async fn debug_run_workflow(
         .map_err(|e| format!("变量解析失败: {}", e))?
         .unwrap_or_default();
 
-    let input_schema: Option<axagent_core::workflow_types::JsonSchema> = template
+    let input_schema: Option<axagent_harness::workflow_types::JsonSchema> = template
         .input_schema
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| format!("input_schema 解析失败: {}", e))?;
-    let output_schema: Option<axagent_core::workflow_types::JsonSchema> = template
+    let output_schema: Option<axagent_harness::workflow_types::JsonSchema> = template
         .output_schema
         .as_deref()
         .map(serde_json::from_str)
@@ -311,10 +278,8 @@ pub async fn debug_run_workflow(
         .map_err(|e| format!("output_schema 解析失败: {}", e))?;
 
     let engine = state.work_engine.clone();
-    let workflow = engine
-        .create_workflow(&template.name, nodes, edges)
-        .await
-        .map_err(|e| e.to_string())?;
+    let workflow =
+        engine.create_workflow(&template.name, nodes, edges).await.map_err(|e| e.to_string())?;
     let workflow_id = workflow.id.clone();
     let execution_id = uuid::Uuid::new_v4().to_string();
 
@@ -337,10 +302,7 @@ pub async fn debug_run_workflow(
             let total = evt.total_nodes;
             let completed = evt.completed_nodes;
             let wf_id = wid_for_progress.clone();
-            let exec_id = evt
-                .execution_id
-                .clone()
-                .unwrap_or_else(|| eid_for_progress.clone());
+            let exec_id = evt.execution_id.clone().unwrap_or_else(|| eid_for_progress.clone());
             let eng = engine_for_progress.clone();
             Box::pin(async move {
                 // ── 轻量级节点状态事件（实时）──
@@ -399,7 +361,28 @@ pub async fn debug_run_workflow(
     let wid = workflow_id.clone();
     let eid = execution_id.clone();
     let app_for_completion = app.clone();
+    let app_for_panic = app_for_completion.clone();
+    let wid_for_panic = wid.clone();
+    let eid_for_panic = eid.clone();
     tokio::spawn(async move {
+        // 兜底：panic / 早退路径上 emit execution-completed failed 事件,
+        // 前端能感知 workflow 异常退出, 不会卡在 running
+        let _guard = SpawnGuard::new("debug_run_workflow", move || {
+            tracing::error!(
+                "[debug_run_workflow] PANIC guard fired for workflow={}",
+                wid_for_panic
+            );
+            let _ = app_for_panic.emit(
+                "workflow:execution-completed",
+                serde_json::json!({
+                    "workflow_id": wid_for_panic,
+                    "execution_id": eid_for_panic,
+                    "status": "failed",
+                    "total_time_ms": 0,
+                    "error": "Internal panic during workflow execution",
+                }),
+            );
+        });
         let mut opts =
             axagent_runtime::work_engine::RunOptions::default().with_progress_callback(progress_cb);
         opts.execution_id = Some(eid.clone());
@@ -452,6 +435,7 @@ pub async fn debug_run_workflow(
                 );
             },
         }
+        _guard.finish();
     });
 
     Ok(execution_id)
@@ -465,10 +449,7 @@ pub async fn set_workflow_breakpoints(
 ) -> Result<bool, String> {
     let bp: std::collections::HashSet<String> = node_ids.into_iter().collect();
     if let Some(eid) = execution_id {
-        state
-            .work_engine
-            .set_breakpoints_for_execution(&eid, bp)
-            .await;
+        state.work_engine.set_breakpoints_for_execution(&eid, bp).await;
     } else {
         state.work_engine.set_breakpoints(bp).await;
     }
@@ -533,7 +514,132 @@ pub async fn load_loop_checkpoint(
         .load_loop_checkpoint(&execution_id, &node_id)
         .await
         .map_err(|e| e.to_string())?;
-    cp.map(serde_json::to_value)
-        .transpose()
-        .map_err(|e| e.to_string())
+    cp.map(serde_json::to_value).transpose().map_err(|e| e.to_string())
+}
+
+// ── Approval (HITL) Commands ──────────────────────────────────────────
+
+/// 列出所有待审批的工作流审批请求。
+/// 可选按 execution_id 过滤。
+#[tauri::command]
+pub async fn list_pending_approvals(
+    state: State<'_, AppState>,
+    execution_id: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let db = state.harness.db();
+    // 先处理超时自动裁决
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let _ = axagent_dao::repo::workflow_approval::auto_resolve_timeouts(db, now_ms)
+        .await
+        .map_err(|e| format!("超时裁决处理失败: {}", e));
+
+    let records =
+        axagent_dao::repo::workflow_approval::list_pending_approvals(db, execution_id.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+
+    records
+        .into_iter()
+        .map(|r| {
+            serde_json::to_value(serde_json::json!({
+                "id": r.id,
+                "execution_id": r.execution_id,
+                "node_id": r.node_id,
+                "workflow_id": "",
+                "title": r.title,
+                "message": r.message,
+                "status": r.status,
+                "approver": r.approver,
+                "timeout_secs": r.timeout_secs,
+                "expires_at": r.expires_at,
+                "created_at": r.created_at,
+            }))
+            .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// 批准或拒绝一个审批请求。
+/// 决策后恢复对应工作流的执行。
+#[tauri::command]
+pub async fn resume_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: String,
+    decided_by: Option<String>,
+    note: Option<String>,
+) -> Result<bool, String> {
+    let db = state.harness.db();
+    let engine = &*state.work_engine;
+
+    // 1. 读取审批记录
+    let record = axagent_dao::repo::workflow_approval::get_approval_by_id(db, &approval_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("审批记录 {} 不存在", approval_id))?;
+
+    if record.status != "pending" {
+        return Err(format!(
+            "审批记录 {} 状态不是 pending（当前: {}）",
+            approval_id, record.status
+        ));
+    }
+
+    let is_approved = decision == "approved" || decision == "approve";
+
+    // 2. 更新审批记录
+    axagent_dao::repo::workflow_approval::resolve_approval(
+        db,
+        &approval_id,
+        if is_approved { "approved" } else { "rejected" },
+        decided_by.as_deref(),
+        note.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // 3. 恢复工作流执行
+    let execution_id = &record.execution_id;
+    if is_approved {
+        engine.resume_breakpoints(execution_id).await;
+    } else {
+        // 拒绝时取消工作流
+        let _ = engine.cancel(execution_id).await;
+    }
+
+    Ok(true)
+}
+
+/// 取消（撤回）一个审批请求。
+#[tauri::command]
+pub async fn cancel_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+) -> Result<bool, String> {
+    let db = state.harness.db();
+    let engine = &*state.work_engine;
+
+    let record = axagent_dao::repo::workflow_approval::get_approval_by_id(db, &approval_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("审批记录 {} 不存在", approval_id))?;
+
+    if record.status != "pending" {
+        return Err(format!("审批记录 {} 状态不是 pending", approval_id));
+    }
+
+    axagent_dao::repo::workflow_approval::resolve_approval(
+        db,
+        &approval_id,
+        "cancelled",
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // 取消对应的工作流
+    let _ = engine.cancel(&record.execution_id).await;
+
+    Ok(true)
 }

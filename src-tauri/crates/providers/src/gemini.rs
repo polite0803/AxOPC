@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// 1.97 起 clippy::items_after_test_module 升级为 warn(在 `-D warnings` 下变 deny),
+// 历史上把测试模块放在文件中间以贴近被测代码,这里显式 allow 保留现有排版。
+#![allow(clippy::items_after_test_module)]
+
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use axagent_core::constants::default_url;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::constants::default_url;
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use futures::Stream;
 use futures::StreamExt;
@@ -29,8 +35,8 @@ impl GeminiAdapter {
             client: crate::build_default_http_client().unwrap_or_else(|e| {
                 tracing::warn!(
                     "{}",
-                    axagent_core::i18n::fmt_msg(
-                        axagent_core::i18n::I18nKey::ProviderHttpClientBuildFailed,
+                    axagent_harness::i18n::fmt_msg(
+                        axagent_harness::i18n::I18nKey::ProviderHttpClientBuildFailed,
                         &format!("Gemini: {e}")
                     )
                 );
@@ -40,9 +46,7 @@ impl GeminiAdapter {
     }
 
     fn base_url(ctx: &ProviderRequestContext) -> String {
-        ctx.base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        ctx.base_url.clone().unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
     #[allow(clippy::result_large_err)]
@@ -122,6 +126,12 @@ struct GeminiGenerationConfig {
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking_config: Option<GeminiThinkingConfig>,
+    /// Structured Output: "application/json"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<String>,
+    /// Structured Output: JSON Schema 约束
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_schema: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -147,14 +157,11 @@ struct GeminiCandidate {
 struct GeminiUsageMetadata {
     prompt_token_count: Option<u32>,
     candidates_token_count: Option<u32>,
+    #[allow(dead_code)]
     total_token_count: Option<u32>,
     /// Gemini 上下文缓存命中 token 数 (cachedContentTokenCount).
     #[serde(default)]
     cached_content_token_count: Option<u32>,
-    /// 推理模型思考 token 数 (thoughtsTokenCount). P2 计费用.
-    #[allow(dead_code)]
-    #[serde(default)]
-    thoughts_token_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -347,10 +354,7 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<GeminiContent>, Vec<Gem
                         });
                     }
                 }
-                contents.push(GeminiContent {
-                    role: Some("model".to_string()),
-                    parts,
-                });
+                contents.push(GeminiContent { role: Some("model".to_string()), parts });
             },
             _ => {
                 let mut parts = Vec::new();
@@ -418,10 +422,7 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<GeminiContent>, Vec<Gem
                     other => other,
                 };
 
-                contents.push(GeminiContent {
-                    role: Some(role.to_string()),
-                    parts,
-                });
+                contents.push(GeminiContent { role: Some(role.to_string()), parts });
             },
         }
     }
@@ -430,19 +431,31 @@ fn convert_messages(messages: &[ChatMessage]) -> (Option<GeminiContent>, Vec<Gem
 }
 
 fn make_gen_config(request: &ChatRequest) -> Option<GeminiGenerationConfig> {
-    let thinking_config = request
-        .thinking_budget
-        .map(|b| GeminiThinkingConfig { thinking_budget: b });
+    let thinking_config =
+        request.thinking_budget.map(|b| GeminiThinkingConfig { thinking_budget: b });
+
+    // Structured Output 转换（ResponseFormat → Gemini responseMimeType + responseSchema）
+    let (response_mime_type, response_schema) = match &request.response_format {
+        Some(ResponseFormat::JsonObject) => (Some("application/json".to_string()), None),
+        Some(ResponseFormat::JsonSchema { schema, .. }) => {
+            (Some("application/json".to_string()), Some(schema.clone()))
+        },
+        None => (None, None),
+    };
+
     if request.temperature.is_some()
         || request.top_p.is_some()
         || request.max_tokens.is_some()
         || thinking_config.is_some()
+        || response_mime_type.is_some()
     {
         Some(GeminiGenerationConfig {
             temperature: request.temperature,
             top_p: request.top_p,
             max_output_tokens: request.max_tokens,
             thinking_config,
+            response_mime_type,
+            response_schema,
         })
     } else {
         None
@@ -451,21 +464,13 @@ fn make_gen_config(request: &ChatRequest) -> Option<GeminiGenerationConfig> {
 
 fn usage_from_meta(meta: Option<GeminiUsageMetadata>) -> TokenUsage {
     meta.map(|u| TokenUsage {
-        prompt_tokens: u.prompt_token_count.unwrap_or(0),
-        completion_tokens: u.candidates_token_count.unwrap_or(0),
-        total_tokens: u.total_token_count.unwrap_or(0),
-        cache_creation_tokens: None,
-        cache_read_tokens: u.cached_content_token_count,
-        ..Default::default()
+        input_tokens: u.prompt_token_count.unwrap_or(0),
+        output_tokens: u.candidates_token_count.unwrap_or(0),
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: u.cached_content_token_count.unwrap_or(0),
+        cache_miss_input_tokens: None,
     })
-    .unwrap_or(TokenUsage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-        cache_creation_tokens: None,
-        cache_read_tokens: None,
-        ..Default::default()
-    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -486,9 +491,7 @@ mod tests {
                 ContentPart {
                     r#type: "image_url".to_string(),
                     text: None,
-                    image_url: Some(ImageUrl {
-                        url: "data:image/png;base64,YWJj".to_string(),
-                    }),
+                    image_url: Some(ImageUrl { url: "data:image/png;base64,YWJj".to_string() }),
                 },
             ]),
             tool_calls: None,
@@ -527,7 +530,7 @@ impl ProviderAdapter for GeminiAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         let base_url = Self::base_url(ctx);
         // 不在 URL 中传递 API key,改用 x-goog-api-key header (更安全,且避免 URL 日志泄露)
@@ -542,10 +545,7 @@ impl ProviderAdapter for GeminiAdapter {
         };
 
         let resp = crate::apply_request_headers(
-            self.get_client(ctx)?
-                .post(&url)
-                .header("x-goog-api-key", &ctx.api_key)
-                .json(&body),
+            self.get_client(ctx)?.post(&url).header("x-goog-api-key", &ctx.api_key).json(&body),
             ctx,
         )
         .send()
@@ -558,10 +558,8 @@ impl ProviderAdapter for GeminiAdapter {
             return Err(AxAgentError::Provider(format!("Gemini API error {s}: {t}")));
         }
 
-        let gr: GeminiResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let gr: GeminiResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         let parts = gr
             .candidates
@@ -598,7 +596,7 @@ impl ProviderAdapter for GeminiAdapter {
 
         Ok(ChatResponse {
             id: simple_id(),
-            model: request.model,
+            model: request.model.clone(),
             content,
             thinking: if thinking.is_empty() {
                 None
@@ -642,10 +640,7 @@ impl ProviderAdapter for GeminiAdapter {
 
         tokio::spawn(async move {
             let resp = match crate::apply_stream_headers_to_request(
-                client
-                    .post(&url)
-                    .header("x-goog-api-key", &api_key)
-                    .json(&body),
+                client.post(&url).header("x-goog-api-key", &api_key).json(&body),
                 &custom_headers,
             )
             .send()
@@ -748,12 +743,13 @@ impl ProviderAdapter for GeminiAdapter {
                                     };
 
                                     let usage = gr.usage_metadata.map(|u| TokenUsage {
-                                        prompt_tokens: u.prompt_token_count.unwrap_or(0),
-                                        completion_tokens: u.candidates_token_count.unwrap_or(0),
-                                        total_tokens: u.total_token_count.unwrap_or(0),
-                                        cache_creation_tokens: None,
-                                        cache_read_tokens: u.cached_content_token_count,
-                                        ..Default::default()
+                                        input_tokens: u.prompt_token_count.unwrap_or(0),
+                                        output_tokens: u.candidates_token_count.unwrap_or(0),
+                                        cache_creation_input_tokens: 0,
+                                        cache_read_input_tokens: u
+                                            .cached_content_token_count
+                                            .unwrap_or(0),
+                                        cache_miss_input_tokens: None,
                                     });
 
                                     let _ = tx.try_send(Ok(ChatStreamChunk {
@@ -801,9 +797,7 @@ impl ProviderAdapter for GeminiAdapter {
         let url = format!("{}/models", Self::base_url(ctx));
 
         let resp = crate::apply_request_headers(
-            self.get_client(ctx)?
-                .get(&url)
-                .header("x-goog-api-key", &ctx.api_key),
+            self.get_client(ctx)?.get(&url).header("x-goog-api-key", &ctx.api_key),
             ctx,
         )
         .send()
@@ -816,32 +810,23 @@ impl ProviderAdapter for GeminiAdapter {
             return Err(AxAgentError::Provider(format!("Gemini API error {s}: {t}")));
         }
 
-        let models: GeminiModelsResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let models: GeminiModelsResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         Ok(models
             .models
             .unwrap_or_default()
             .into_iter()
             .filter(|m| {
-                m.supported_generation_methods
-                    .as_ref()
-                    .is_none_or(|methods| {
-                        methods
-                            .iter()
-                            .any(|m| m == "generateContent" || m == "generateAnswer")
-                    })
+                m.supported_generation_methods.as_ref().is_none_or(|methods| {
+                    methods.iter().any(|m| m == "generateContent" || m == "generateAnswer")
+                })
             })
             .map(|m| {
-                let model_id = m
-                    .name
-                    .strip_prefix("models/")
-                    .unwrap_or(&m.name)
-                    .to_string();
+                let model_id = m.name.strip_prefix("models/").unwrap_or(&m.name).to_string();
                 let name = m.display_name.unwrap_or_else(|| model_id.clone());
-                let model_type = ModelType::detect(&model_id);
+                let model_type =
+                    axagent_harness::types::provider_model::detect_model_type(&model_id);
                 let mut caps = match model_type {
                     ModelType::Chat => vec![ModelCapability::TextChat],
                     ModelType::Embedding => vec![],
@@ -895,10 +880,7 @@ impl ProviderAdapter for GeminiAdapter {
         let body = serde_json::json!({ "requests": requests });
 
         let resp = crate::apply_request_headers(
-            self.get_client(ctx)?
-                .post(&url)
-                .header("x-goog-api-key", &ctx.api_key)
-                .json(&body),
+            self.get_client(ctx)?.post(&url).header("x-goog-api-key", &ctx.api_key).json(&body),
             ctx,
         )
         .send()
@@ -925,16 +907,9 @@ impl ProviderAdapter for GeminiAdapter {
             .await
             .map_err(|e| AxAgentError::Provider(format!("Gemini embed parse error: {e}")))?;
 
-        let dimensions = result
-            .embeddings
-            .first()
-            .map(|e| e.values.len())
-            .unwrap_or(0);
+        let dimensions = result.embeddings.first().map(|e| e.values.len()).unwrap_or(0);
         let embeddings: Vec<Vec<f32>> = result.embeddings.into_iter().map(|e| e.values).collect();
 
-        Ok(EmbedResponse {
-            embeddings,
-            dimensions,
-        })
+        Ok(EmbedResponse { embeddings, dimensions })
     }
 }

@@ -5,7 +5,7 @@ use crate::reasoning_router::{self, ReasoningEngine, TaskFeatures};
 use crate::steer_manager::SteerManager;
 use crate::tree_of_thoughts::{LlmReasoningProvider as ToTReasoningProvider, TreeOfThoughtsEngine};
 use async_trait::async_trait;
-use axagent_runtime_core::{CacheGuard, HookChain, prompt_cache::PromptCache};
+use axagent_harness::{SharedCacheService, SharedHookService};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -32,12 +32,8 @@ const ENGINE_SOURCE_MANUAL: u32 = 2;
 ///
 /// 工作者只能使用常规工具（文件操作、搜索、Web 请求等），
 /// 不能创建子 Agent、发送跨 Agent 消息或生成综合输出。
-pub const INTERNAL_ORCH_TOOLS: &[&str] = &[
-    "agent_create",
-    "agent_delete",
-    "send_message",
-    "synthetic_output",
-];
+pub const INTERNAL_ORCH_TOOLS: &[&str] =
+    &["agent_create", "agent_delete", "send_message", "synthetic_output"];
 
 /// 工作者 Agent 的定义。
 ///
@@ -63,10 +59,8 @@ impl WorkerDefinition {
         system_prompt: impl Into<String>,
     ) -> Self {
         // 自动过滤掉内部编排工具
-        let filtered_tools: Vec<String> = tools
-            .into_iter()
-            .filter(|t| !INTERNAL_ORCH_TOOLS.contains(&t.as_str()))
-            .collect();
+        let filtered_tools: Vec<String> =
+            tools.into_iter().filter(|t| !INTERNAL_ORCH_TOOLS.contains(&t.as_str())).collect();
 
         Self {
             agent_type: agent_type.into(),
@@ -79,7 +73,7 @@ impl WorkerDefinition {
     /// 验证工作者定义是否合法。
     // i18n-note: Validation error messages. Future: accept language parameter or convert to error codes.
     pub fn validate(&self) -> Result<(), String> {
-        use axagent_core::i18n::{self, I18nKey};
+        use axagent_harness::i18n::{self, I18nKey};
         if self.agent_type.is_empty() {
             return Err(i18n::fmt_msg(I18nKey::AgentFieldRequired, "agent_type"));
         }
@@ -332,6 +326,24 @@ impl std::fmt::Display for AgentStatus {
     }
 }
 
+/// 将 coordinator 本地 `AgentStatus` 转为 harness 层权威 `SessionStatus`。
+///
+/// 注意：`Failed(String)` 的错误详情会被丢弃（harness 枚举不携带载荷），
+/// 调用方如需保留错误信息应单独传递。
+impl From<AgentStatus> for axagent_harness::types::SessionStatus {
+    fn from(status: AgentStatus) -> Self {
+        match status {
+            AgentStatus::Idle => Self::Idle,
+            AgentStatus::Initializing => Self::Initializing,
+            AgentStatus::Running => Self::Running,
+            AgentStatus::WaitingForConfirmation => Self::WaitingApproval,
+            AgentStatus::Paused => Self::Paused,
+            AgentStatus::Completed => Self::Completed,
+            AgentStatus::Failed(_) => Self::Failed,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 状态机判别值（用于 lock-free 原子状态机）
 // ---------------------------------------------------------------------------
@@ -397,7 +409,7 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100,
+            max_iterations: axagent_harness::constants::DEFAULT_MAX_ITERATIONS,
             timeout_secs: Some(300),
             enable_self_verification: false,
             enable_error_recovery: true,
@@ -475,9 +487,8 @@ pub struct AgentCoordinator<T: AgentImpl> {
     implementation: Arc<tokio::sync::Mutex<T>>,
     event_bus: Arc<AgentEventBus>,
     correlation_counter: std::sync::atomic::AtomicU64,
-    pub prompt_cache: Arc<PromptCache>,
-    pub cache_guard: Arc<CacheGuard>,
-    pub hook_chain: Arc<HookChain>,
+    pub cache_service: SharedCacheService,
+    pub hook_chain: SharedHookService,
     pub steer_manager: Arc<SteerManager>,
     tot_engine: Arc<tokio::sync::Mutex<Option<TreeOfThoughtsEngine>>>,
     /// Phase 4: 推理策略自动选择路由器
@@ -492,10 +503,11 @@ impl<T: AgentImpl> AgentCoordinator<T> {
     pub fn new(
         implementation: Arc<tokio::sync::Mutex<T>>,
         event_bus: Option<Arc<AgentEventBus>>,
+        cache_service: SharedCacheService,
+        hook_chain: SharedHookService,
     ) -> Self {
         let event_bus =
             event_bus.unwrap_or_else(|| Arc::new(AgentEventBus::new("typed_coordinator")));
-        let prompt_cache = Arc::new(PromptCache::new());
 
         Self {
             state: Arc::new(AtomicU8::new(STATE_IDLE)),
@@ -504,9 +516,8 @@ impl<T: AgentImpl> AgentCoordinator<T> {
             implementation,
             event_bus,
             correlation_counter: std::sync::atomic::AtomicU64::new(0),
-            prompt_cache: prompt_cache.clone(),
-            cache_guard: Arc::new(CacheGuard::new(prompt_cache)),
-            hook_chain: Arc::new(HookChain::new()),
+            cache_service,
+            hook_chain,
             steer_manager: Arc::new(SteerManager::new()),
             tot_engine: Arc::new(tokio::sync::Mutex::new(None)),
             reasoning_engine: Arc::new(RwLock::new(ReasoningEngine::ReactEngine)),
@@ -525,16 +536,14 @@ impl<T: AgentImpl> AgentCoordinator<T> {
     /// 每次 execute() 被调用时，自动从任务描述中提取特征并选择最优推理引擎。
     /// 如果不调用此方法，默认使用 ReactEngine。
     pub fn with_reasoning_router(self) -> Self {
-        self.engine_selection_source
-            .store(ENGINE_SOURCE_AUTO, Ordering::Release);
+        self.engine_selection_source.store(ENGINE_SOURCE_AUTO, Ordering::Release);
         self
     }
 
     /// 手动指定推理引擎（覆盖自动选择）。
     pub fn with_reasoning_engine(self, engine: ReasoningEngine) -> Self {
         *self.reasoning_engine.blocking_write() = engine;
-        self.engine_selection_source
-            .store(ENGINE_SOURCE_MANUAL, Ordering::Release);
+        self.engine_selection_source.store(ENGINE_SOURCE_MANUAL, Ordering::Release);
         self
     }
 
@@ -569,17 +578,11 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         let engine = engine_guard.as_mut()?;
 
         let root_id = engine.root_id.clone();
-        let child_ids = engine
-            .generate_branching_options(root_id, context, provider)
-            .await
-            .ok()?;
+        let child_ids = engine.generate_branching_options(root_id, context, provider).await.ok()?;
 
         let mut scored_ids = Vec::new();
         for child_id in &child_ids {
-            if let Ok(score) = engine
-                .evaluate_and_score_node(child_id, context, provider)
-                .await
-            {
+            if let Ok(score) = engine.evaluate_and_score_node(child_id, context, provider).await {
                 scored_ids.push((child_id.clone(), score));
             }
         }
@@ -624,6 +627,9 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         Some(verification_prompt)
     }
 
+    /// # 锁顺序约定
+    ///
+    /// 本方法获取 `self.implementation.lock()`。全局锁顺序约定：**始终先锁 tot_engine 再锁 implementation**。
     pub async fn initialize(&self, config: AgentConfig) -> Result<(), AgentError> {
         // 1. 原子守卫：仅允许从 Idle 进入 Initializing；并发进入返回 InvalidState
         if !self.try_transition(&[STATE_IDLE], STATE_INITIALIZING) {
@@ -673,7 +679,25 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         Ok(())
     }
 
+    /// 将外部指令列表同步到内部 SteerManager。
+    ///
+    /// 调用方（commands/agent/mod.rs）在 execute 前将 AppState.steer_queue
+    /// 中的指定 conversation 指令取出来注入到此方法。
+    pub async fn sync_steer_queue(&self, instructions: Vec<String>) {
+        if !instructions.is_empty() {
+            let count = self.steer_manager.extend(instructions).await.len();
+            tracing::info!("[coordinator] synced {count} steer instruction(s) from external queue");
+        }
+    }
+
+    /// # 锁顺序约定
+    ///
+    /// 本方法获取 `self.implementation.lock()`。全局锁顺序约定：**始终先锁 tot_engine 再锁 implementation**。
     pub async fn execute(&self, input: AgentInput) -> Result<CoordinatorOutput, AgentError> {
+        // 0. 从外部 steer_queue 同步指令到内部 SteerManager
+        // 此方法接收额外指令源（如 AppState.steer_queue），不直接引用 Tauri 状态
+        // 调用方（commands/agent/mod.rs）负责在 execute 前调用 self.sync_steer_queue()
+
         // 1. 原子守卫：仅允许从 Idle|Paused 进入 Running；并发进入时
         //    - 当前已是 Running → AlreadyRunning
         //    - 其余状态 → InvalidState
@@ -738,13 +762,13 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         let _should_use_tot = selected_engine == ReasoningEngine::TreeOfThoughts
             && self.tot_engine.lock().await.is_some();
 
-        let cache_was_valid = self.prompt_cache.is_cache_valid().await;
+        let cache_was_valid = self.cache_service.is_cache_valid().await;
         self.emit_event(
             AgentEventType::TurnStarted,
             serde_json::json!({
                 "input_preview": input.content.chars().take(100).collect::<String>(),
                 "cache_valid": cache_was_valid,
-                "has_pending_changes": self.prompt_cache.has_pending_changes().await,
+                "has_pending_changes": self.cache_service.has_pending_changes().await,
                 "reasoning_engine": selected_engine.to_string(),
                 "engine_source": if source == ENGINE_SOURCE_AUTO { "auto" } else if source == ENGINE_SOURCE_MANUAL { "manual" } else { "default" },
             }),
@@ -798,17 +822,18 @@ impl<T: AgentImpl> AgentCoordinator<T> {
     }
 
     pub async fn force_now(&self) {
-        self.cache_guard.set_force_immediate(true).await;
-        self.prompt_cache
-            .invalidate("--now flag: immediate invalidation")
-            .await;
+        self.cache_service.set_force_immediate(true).await;
+        self.cache_service.invalidate("--now flag: immediate invalidation").await;
     }
 
     pub async fn prepare_for_new_session(&self) {
-        self.prompt_cache.invalidate_for_new_session().await;
-        self.cache_guard.set_force_immediate(false).await;
+        self.cache_service.invalidate_for_new_session().await;
+        self.cache_service.set_force_immediate(false).await;
     }
 
+    /// # 锁顺序约定
+    ///
+    /// 本方法获取 `self.implementation.lock()`。全局锁顺序约定：**始终先锁 tot_engine 再锁 implementation**。
     pub async fn pause(&self) -> Result<(), AgentError> {
         // 1. 原子检查：仅当状态为 Running 时才进入（不预占状态，避免失败后回滚）
         let current = self.current_state();
@@ -844,6 +869,9 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         Ok(())
     }
 
+    /// # 锁顺序约定
+    ///
+    /// 本方法获取 `self.implementation.lock()`。全局锁顺序约定：**始终先锁 tot_engine 再锁 implementation**。
     pub async fn resume(&self) -> Result<(), AgentError> {
         // 1. 原子检查：仅当状态为 Paused 时才进入
         let current = self.current_state();
@@ -879,7 +907,19 @@ impl<T: AgentImpl> AgentCoordinator<T> {
         Ok(())
     }
 
+    /// # 锁顺序约定
+    ///
+    /// 本方法获取 `self.implementation.lock()`。全局锁顺序约定：**始终先锁 tot_engine 再锁 implementation**。
     pub async fn cancel(&self) -> Result<(), AgentError> {
+        // 0. 状态守卫：仅允许 Running / Paused / WaitingForConfirmation 进入取消流程
+        let current = self.current_state();
+        if !matches!(current, STATE_RUNNING | STATE_PAUSED | STATE_WAITING_FOR_CONFIRMATION) {
+            return Err(AgentError::InvalidState(format!(
+                "Cannot cancel agent in state: {}",
+                current
+            )));
+        }
+
         // 1. 调用实现；失败时原状态保持不变，错误直接传播（避免掩盖实现层错误）
         {
             let mut impl_guard = self.implementation.lock().await;
@@ -905,7 +945,18 @@ impl<T: AgentImpl> AgentCoordinator<T> {
     }
 
     pub async fn get_status(&self) -> AgentStatus {
-        self.status.read().await.clone()
+        // 先读 atomic 判别值，以它为准；RwLock 仅补充 detail
+        let disc = self.current_state();
+        match disc {
+            STATE_IDLE => AgentStatus::Idle,
+            STATE_RUNNING => self.status.read().await.clone(),
+            STATE_PAUSED => AgentStatus::Paused,
+            STATE_WAITING_FOR_CONFIRMATION => AgentStatus::WaitingForConfirmation,
+            STATE_COMPLETED => AgentStatus::Completed,
+            STATE_FAILED => self.status.read().await.clone(),
+            STATE_INITIALIZING => AgentStatus::Initializing,
+            _ => AgentStatus::Idle,
+        }
     }
 
     pub fn event_bus(&self) -> Arc<AgentEventBus> {
@@ -913,8 +964,7 @@ impl<T: AgentImpl> AgentCoordinator<T> {
     }
 
     fn next_correlation_id(&self) -> u64 {
-        self.correlation_counter
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        self.correlation_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 读取当前状态判别值（SeqCst load）。
@@ -932,10 +982,7 @@ impl<T: AgentImpl> AgentCoordinator<T> {
             if !from.contains(&current) {
                 return false;
             }
-            match self
-                .state
-                .compare_exchange(current, to, Ordering::SeqCst, Ordering::SeqCst)
-            {
+            match self.state.compare_exchange(current, to, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
             }
@@ -957,8 +1004,6 @@ impl<T: AgentImpl> AgentCoordinator<T> {
 
 impl<T: AgentImpl> std::fmt::Debug for AgentCoordinator<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentCoordinator")
-            .field("event_bus", &self.event_bus.name())
-            .finish()
+        f.debug_struct("AgentCoordinator").field("event_bus", &self.event_bus.name()).finish()
     }
 }

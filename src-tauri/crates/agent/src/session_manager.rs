@@ -3,17 +3,29 @@
 //! Session Manager for AxAgent Agent
 
 use crate::event_bus::AgentPermissionPayload;
-use crate::provider_adapter::AxAgentApiClient;
 use crate::shared_blackboard::SharedBlackboard;
-use axagent_core::repo::agent_session;
-use axagent_harness::{TaskComplexity, TrajectoryService};
-use axagent_runtime_core::{
-    AgentExecutionProgress, CompactionConfig, ContentBlock, ConversationMessage,
-    ConversationRuntime, HookEvent, HookProgressEvent, HookProgressReporter, MessageRole,
-    PermissionMode, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
-    PermissionRequest, RuntimeError, Session, ToolExecutor, compact_session, should_compact,
+use axagent_harness::AgentSessionRepository;
+use axagent_harness::ConversationMessage;
+use axagent_harness::compact_session::compact_session;
+use axagent_harness::conversation_model::{
+    ContentBlock as HarnessContentBlock, ConversationMessage as HarnessConversationMessage,
+    TokenUsage as HarnessTokenUsage,
 };
-use sea_orm::DatabaseConnection;
+use axagent_harness::prompt_provider::NoopPromptProvider;
+use axagent_harness::runtime_types::compact::CompactionConfig;
+use axagent_harness::runtime_types::compact::should_compact;
+use axagent_harness::runtime_types::conversation::RuntimeError;
+use axagent_harness::runtime_types::conversation::{ConversationRuntimeHost, TurnSummary};
+use axagent_harness::runtime_types::execution_progress::AgentExecutionProgress;
+use axagent_harness::runtime_types::hooks::{HookEvent, HookProgressEvent, HookProgressReporter};
+use axagent_harness::runtime_types::permissions::{
+    PermissionMode, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
+    PermissionRequest,
+};
+use axagent_harness::runtime_types::session::Session;
+use axagent_harness::{TaskComplexity, TrajectoryService};
+
+const NP: &NoopPromptProvider = &NoopPromptProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -34,10 +46,7 @@ pub struct TokenUsageBreakdown {
 }
 
 impl TokenUsageBreakdown {
-    pub fn from_turn_summary(
-        usage: &axagent_runtime_core::TokenUsage,
-        estimated_chars: usize,
-    ) -> Self {
+    pub fn from_turn_summary(usage: &HarnessTokenUsage, estimated_chars: usize) -> Self {
         let total = usage.total_tokens();
         let estimated_from_chars = total == 0 && estimated_chars > 0;
         Self {
@@ -61,31 +70,21 @@ pub fn estimate_tokens_from_text(text: &str) -> usize {
     text.len() / TOKEN_ESTIMATION_CHARS_PER_TOKEN
 }
 
-pub fn estimate_tokens_from_messages(
-    messages: &[axagent_runtime_core::ConversationMessage],
-) -> usize {
-    messages
-        .iter()
-        .map(|m| estimate_tokens_from_content_blocks(&m.blocks))
-        .sum()
+pub fn estimate_tokens_from_messages(messages: &[HarnessConversationMessage]) -> usize {
+    messages.iter().map(|m| estimate_tokens_from_content_blocks(&m.blocks)).sum()
 }
 
-fn estimate_tokens_from_content_blocks(blocks: &[axagent_runtime_core::ContentBlock]) -> usize {
+fn estimate_tokens_from_content_blocks(blocks: &[HarnessContentBlock]) -> usize {
     blocks
         .iter()
         .map(|block| match block {
-            axagent_runtime_core::ContentBlock::Text { text } => estimate_tokens_from_text(text),
-            axagent_runtime_core::ContentBlock::ToolUse { id, name, input } => {
+            HarnessContentBlock::Text { text } => estimate_tokens_from_text(text),
+            HarnessContentBlock::ToolUse { id, name, input } => {
                 estimate_tokens_from_text(id)
                     + estimate_tokens_from_text(name)
                     + estimate_tokens_from_text(input)
             },
-            axagent_runtime_core::ContentBlock::ToolResult {
-                tool_use_id,
-                tool_name,
-                output,
-                ..
-            } => {
+            HarnessContentBlock::ToolResult { tool_use_id, tool_name, output, .. } => {
                 estimate_tokens_from_text(tool_use_id)
                     + estimate_tokens_from_text(tool_name)
                     + estimate_tokens_from_text(output)
@@ -122,11 +121,11 @@ pub fn append_user_message(session: &mut Session, text: &str) -> Result<(), Stri
         Some(guard) => guard.process_user_input(text)?,
         None => text.to_string(),
     };
-    // 直接推送已处理的消息，避免 push_user_text 的二次包装
+    // 直接创建 harness ConversationMessage 并推送（无需 serde 转换）
     session
         .push_message(ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::Text { text: processed }],
+            role: axagent_harness::conversation_model::MessageRole::User,
+            blocks: vec![axagent_harness::ContentBlock::Text { text: processed }],
             usage: None,
         })
         .map_err(|e| e.to_string())
@@ -237,7 +236,6 @@ pub struct SessionManager {
     conversation_index: Mutex<std::collections::HashMap<String, String>>,
     /// Tracks last access time for each session_id (epoch millis)
     session_last_access: Mutex<std::collections::HashMap<String, u64>>,
-    db: Arc<DatabaseConnection>,
     app_handle: tokio::sync::Mutex<Option<AppHandle>>,
     default_workspace_dir: tokio::sync::Mutex<Option<String>>,
     /// Per-conversation execution progress trackers for frontend panels.
@@ -245,6 +243,7 @@ pub struct SessionManager {
         tokio::sync::RwLock<std::collections::HashMap<String, Arc<AgentExecutionProgress>>>,
     /// 轨迹学习服务（可选，用于压缩完整性校验和任务复杂度估算）
     trajectory: Option<Arc<dyn TrajectoryService>>,
+    agent_session_repo: Arc<dyn AgentSessionRepository>,
 }
 
 /// Maximum number of sessions to keep in memory (LRU eviction).
@@ -253,17 +252,25 @@ const MAX_CACHED_SESSIONS: usize = 100;
 const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 
 impl SessionManager {
-    pub fn new(db: DatabaseConnection) -> Self {
+    pub fn new(agent_session_repo: Arc<dyn AgentSessionRepository>) -> Self {
         Self {
             sessions: Mutex::new(std::collections::HashMap::new()),
             conversation_index: Mutex::new(std::collections::HashMap::new()),
             session_last_access: Mutex::new(std::collections::HashMap::new()),
-            db: Arc::new(db),
             app_handle: tokio::sync::Mutex::new(None),
             default_workspace_dir: tokio::sync::Mutex::new(None),
             progress_trackers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             trajectory: None,
+            agent_session_repo,
         }
+    }
+
+    /// Test-only constructor: accepts a pre-constructed `AgentSessionRepository`.
+    /// 仅在 `testing` feature 启用时可用，调用方负责构造 repo（避免 agent crate 依赖 dao）。
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn new_for_test(session_repo: Arc<dyn AgentSessionRepository>) -> Self {
+        Self::new(session_repo)
     }
 
     pub async fn set_default_workspace_dir(&self, dir: Option<String>) {
@@ -345,14 +352,11 @@ impl SessionManager {
             session.session_mut().workspace_root = Some(std::path::PathBuf::from(cwd.as_str()));
         }
 
-        let axagent_session = agent_session::upsert_agent_session(
-            &self.db,
-            &conversation_id,
-            cwd_to_use.as_deref(),
-            Some("default"),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let axagent_session = self
+            .agent_session_repo
+            .upsert_agent_session(&conversation_id, cwd_to_use.as_deref(), Some("default"))
+            .await
+            .map_err(|e| e.to_string())?;
 
         session = session.with_axagent_session_id(axagent_session.id);
 
@@ -383,7 +387,7 @@ impl SessionManager {
         &self,
         conversation_id: &str,
         updated_session: Session,
-        usage: Option<axagent_runtime_core::TokenUsage>,
+        usage: Option<axagent_harness::conversation_model::TokenUsage>,
     ) {
         let mut sessions = self.sessions.lock().await;
         let conv_index = self.conversation_index.lock().await;
@@ -394,17 +398,10 @@ impl SessionManager {
             session.session_mut().updated_at_ms = updated_session.updated_at_ms;
 
             if let Some(axagent_session_id) = session.axagent_session_id() {
-                let db = self.db.clone();
                 let axagent_sid = axagent_session_id.to_string();
                 // 优先使用调用方传入的 usage;否则从 messages 末尾的 usage 字段汇总
-                let effective_usage = usage.or_else(|| {
-                    session
-                        .session()
-                        .messages
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.usage)
-                });
+                let effective_usage =
+                    usage.or_else(|| session.session().messages.iter().rev().find_map(|m| m.usage));
                 let tokens_delta = effective_usage
                     .as_ref()
                     .map(|u| u.input_tokens as i32 + u.output_tokens as i32)
@@ -413,15 +410,10 @@ impl SessionManager {
                 drop(conv_index);
                 drop(sessions);
 
-                let _ = agent_session::update_agent_session_after_query(
-                    &db,
-                    &axagent_sid,
-                    "idle",
-                    None,
-                    tokens_delta,
-                    0.0,
-                )
-                .await;
+                let _ = self
+                    .agent_session_repo
+                    .update_agent_session_after_query(&axagent_sid, "idle", None, tokens_delta, 0.0)
+                    .await;
             }
         }
     }
@@ -437,9 +429,9 @@ impl SessionManager {
             sessions.remove(&session_id);
             self.session_last_access.lock().await.remove(&session_id);
 
-            let _ = agent_session::update_agent_session_status(&self.db, &session_id, "idle").await;
-            let _ = agent_session::clear_sdk_context_by_conversation_id(&self.db, conversation_id)
-                .await;
+            let _ = self.agent_session_repo.update_agent_session_status(&session_id, "idle").await;
+            let _ =
+                self.agent_session_repo.clear_sdk_context_by_conversation_id(conversation_id).await;
         }
     }
 
@@ -513,25 +505,21 @@ impl SessionManager {
     /// - Session state persistence and DB updates
     ///
     /// The caller is responsible for:
-    /// - Building the `AxAgentApiClient` with tools, model, params, and streaming callbacks
+    /// - Creating the base runtime via `axagent_runtime_core::create_conversation_runtime`
     /// - Persisting user/assistant messages to the DB
     /// - Emitting Tauri events
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_turn_with_tools<T: ToolExecutor + Send + 'static>(
+    pub async fn run_turn_with_tools(
         &self,
         session_id: &str,
         user_input: String,
-        api_client: AxAgentApiClient,
-        tool_executor: T,
-        system_prompt: Vec<String>,
+        mut runtime: Box<dyn ConversationRuntimeHost>,
         conversation_id: String,
-        permission_mode: PermissionMode,
+        cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         prompters: Arc<
             tokio::sync::Mutex<std::collections::HashMap<String, ChannelPermissionPrompter>>,
         >,
-        cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<(axagent_runtime_core::TurnSummary, axagent_runtime_core::Session), RuntimeError>
-    {
+    ) -> Result<(TurnSummary, Session), RuntimeError> {
         let session = self
             .get_session(session_id)
             .await
@@ -541,8 +529,8 @@ impl SessionManager {
         // Use CompactionConfig::default() consistently for both the check
         // and the compaction to avoid configuration mismatch.
         let compaction_config = CompactionConfig::default();
-        let mut session = if should_compact(session.session(), compaction_config) {
-            let result = compact_session(session.session(), compaction_config);
+        let mut session = if should_compact(session.session(), compaction_config, NP) {
+            let result = compact_session(session.session(), compaction_config, NP);
 
             // Build MessageRecords for integrity verification
             let original_msgs: Vec<serde_json::Value> = session
@@ -552,23 +540,21 @@ impl SessionManager {
                 .enumerate()
                 .map(|(i, m)| {
                     let role_str = match m.role {
-                        axagent_runtime_core::MessageRole::System => "system",
-                        axagent_runtime_core::MessageRole::User => "user",
-                        axagent_runtime_core::MessageRole::Assistant => "assistant",
-                        axagent_runtime_core::MessageRole::Tool => "tool",
+                        axagent_harness::conversation_model::MessageRole::System => "system",
+                        axagent_harness::conversation_model::MessageRole::User => "user",
+                        axagent_harness::conversation_model::MessageRole::Assistant => "assistant",
+                        axagent_harness::conversation_model::MessageRole::Tool => "tool",
                     };
                     let content: String = m
                         .blocks
                         .iter()
                         .map(|b| match b {
-                            axagent_runtime_core::ContentBlock::Text { text } => text.clone(),
-                            axagent_runtime_core::ContentBlock::ToolUse { name, input, .. } => {
+                            axagent_harness::ContentBlock::Text { text } => text.clone(),
+                            axagent_harness::ContentBlock::ToolUse { name, input, .. } => {
                                 format!("[ToolUse: {} {}]", name, input)
                             },
-                            axagent_runtime_core::ContentBlock::ToolResult {
-                                tool_name,
-                                output,
-                                ..
+                            axagent_harness::ContentBlock::ToolResult {
+                                tool_name, output, ..
                             } => format!("[ToolResult: {} {}]", tool_name, output),
                         })
                         .collect();
@@ -587,23 +573,21 @@ impl SessionManager {
                 .enumerate()
                 .map(|(i, m)| {
                     let role_str = match m.role {
-                        axagent_runtime_core::MessageRole::System => "system",
-                        axagent_runtime_core::MessageRole::User => "user",
-                        axagent_runtime_core::MessageRole::Assistant => "assistant",
-                        axagent_runtime_core::MessageRole::Tool => "tool",
+                        axagent_harness::conversation_model::MessageRole::System => "system",
+                        axagent_harness::conversation_model::MessageRole::User => "user",
+                        axagent_harness::conversation_model::MessageRole::Assistant => "assistant",
+                        axagent_harness::conversation_model::MessageRole::Tool => "tool",
                     };
                     let content: String = m
                         .blocks
                         .iter()
                         .map(|b| match b {
-                            axagent_runtime_core::ContentBlock::Text { text } => text.clone(),
-                            axagent_runtime_core::ContentBlock::ToolUse { name, input, .. } => {
+                            axagent_harness::ContentBlock::Text { text } => text.clone(),
+                            axagent_harness::ContentBlock::ToolUse { name, input, .. } => {
                                 format!("[ToolUse: {} {}]", name, input)
                             },
-                            axagent_runtime_core::ContentBlock::ToolResult {
-                                tool_name,
-                                output,
-                                ..
+                            axagent_harness::ContentBlock::ToolResult {
+                                tool_name, output, ..
                             } => format!("[ToolResult: {} {}]", tool_name, output),
                         })
                         .collect();
@@ -627,10 +611,7 @@ impl SessionManager {
                     &compressed_msgs,
                     &key_entities,
                 ),
-                None => axagent_harness::IntegrityResult {
-                    is_valid: true,
-                    checks: Vec::new(),
-                },
+                None => axagent_harness::IntegrityResult { is_valid: true, checks: Vec::new() },
             };
             if !integrity.is_valid {
                 let failed_checks: Vec<&str> = integrity
@@ -655,39 +636,7 @@ impl SessionManager {
             session
         };
 
-        // Create permission policy from the provided mode
-        let permission_policy = PermissionPolicy::new(permission_mode);
-
-        // Get app handle for event emission
-        let app_handle = self.app_handle.lock().await.clone();
-
-        // Create runtime with ToolRegistry and progress reporter
-        let mut runtime = ConversationRuntime::new(
-            session.session().clone(),
-            api_client,
-            tool_executor,
-            permission_policy,
-            system_prompt,
-        )
-        .with_max_iterations(dynamic_max_iterations(
-            &self
-                .trajectory
-                .as_ref()
-                .map(|s| s.estimate_complexity(&user_input))
-                .unwrap_or(TaskComplexity::Medium),
-        ))
-        .with_auto_compaction_input_tokens_threshold(AUTO_COMPACTION_TOKEN_THRESHOLD as u32);
-
-        // Attach cancel token if provided
-        if let Some(token) = cancel_token {
-            runtime = runtime.with_cancel_token(token);
-        }
-
-        // Create execution progress tracker for frontend panels.
-        // The runtime updates it synchronously during run_turn(); the
-        // agent_runtime_stats IPC reads it asynchronously.
-        // Also shared with TauriHookProgressReporter so agent-status events
-        // carry rich progress data (currentTool, iteration, toolCount, errors).
+        // Compute dynamic config from trajectory, then configure runtime
         let max_iters = dynamic_max_iterations(
             &self
                 .trajectory
@@ -695,22 +644,30 @@ impl SessionManager {
                 .map(|s| s.estimate_complexity(&user_input))
                 .unwrap_or(TaskComplexity::Medium),
         );
+        runtime.set_max_iterations(max_iters);
+        runtime.set_auto_compaction_threshold(AUTO_COMPACTION_TOKEN_THRESHOLD as u32);
+
+        // Attach cancel token if provided
+        if let Some(token) = cancel_token {
+            runtime.set_cancel_token(Some(token));
+        }
+
+        // Create execution progress tracker for frontend panels.
         let progress = Arc::new(AgentExecutionProgress::new(max_iters));
-        runtime = runtime.with_progress(progress.clone());
+        runtime.set_progress(progress.clone());
         {
             let mut trackers = self.progress_trackers.write().await;
             trackers.insert(conversation_id.clone(), progress.clone());
         }
 
-        // Add Tauri event reporter for tool progress — wired to the shared
-        // progress tracker so agent-status events include live execution data.
-        if let Some(handle) = app_handle {
+        // Add Tauri event reporter for tool progress.
+        if let Some(handle) = self.app_handle.lock().await.clone() {
             let reporter = Box::new(TauriHookProgressReporter::with_progress(
                 handle,
                 conversation_id.clone(),
                 progress,
             ));
-            runtime = runtime.with_hook_progress_reporter(reporter);
+            runtime.set_hook_progress_reporter(reporter);
         }
 
         // Run turn with prompter if available for this conversation
@@ -735,9 +692,9 @@ impl SessionManager {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let result = if let Some(ref mut p) = prompter_opt {
-                runtime.run_turn(user_input, Some(p))
+                runtime.run_turn(&user_input, Some(p))
             } else {
-                runtime.run_turn(user_input, None)
+                runtime.run_turn(&user_input, None)
             };
             let payload = result.map(|summary| (summary, runtime.into_session()));
             let _ = tx.send(payload);
@@ -759,15 +716,16 @@ impl SessionManager {
             // authoritative cost comes from the event payload.
             let cost_delta = 0.0;
 
-            let _ = agent_session::update_agent_session_after_query(
-                &self.db,
-                axagent_session_id,
-                "idle",
-                None,
-                tokens_delta,
-                cost_delta,
-            )
-            .await;
+            let _ = self
+                .agent_session_repo
+                .update_agent_session_after_query(
+                    axagent_session_id,
+                    "idle",
+                    None,
+                    tokens_delta,
+                    cost_delta,
+                )
+                .await;
         }
 
         // Store updated session back
@@ -843,11 +801,7 @@ impl ChannelPermissionPrompter {
 
     /// Returns the number of pending permission requests.
     pub fn pending_count(&self) -> usize {
-        self.inner
-            .pending_senders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.inner.pending_senders.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Register a sender for a pending request. Called by `agent_approve` command
@@ -873,11 +827,7 @@ impl ChannelPermissionPrompter {
 
     /// Get the current "always allowed" set.
     pub fn get_always_allowed(&self) -> HashSet<String> {
-        self.inner
-            .always_allowed
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.inner.always_allowed.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// Clean up any stale pending senders (e.g. on conversation switch).
@@ -900,7 +850,7 @@ impl Clone for ChannelPermissionPrompter {
 
 impl PermissionPrompter for ChannelPermissionPrompter {
     fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
-        // Check "always allowed" first
+        // Check "always allowed" first — match by tool_name
         if let Ok(set) = self.inner.always_allowed.lock()
             && set.contains(&request.tool_name)
         {
@@ -914,7 +864,7 @@ impl PermissionPrompter for ChannelPermissionPrompter {
         // Fine-grained enforcement checks before prompting the user.
         // These catch operations that should be hard-denied regardless of user choice
         // (e.g., writing outside workspace, dangerous bash commands in read-only mode).
-        let enforcer = axagent_runtime_core::permission_enforcer::PermissionEnforcer::new(
+        let enforcer = axagent_harness::runtime_types::permission_enforcer::PermissionEnforcer::new(
             PermissionPolicy::new(request.current_mode),
         );
         let tool_name_lower = request.tool_name.to_lowercase();
@@ -935,15 +885,11 @@ impl PermissionPrompter for ChannelPermissionPrompter {
                     .unwrap_or("");
                 if !path.is_empty() {
                     // Use the cwd as workspace root if available
-                    let workspace_root = self
-                        .inner
-                        .workspace_root
-                        .lock()
-                        .map(|s| s.clone())
-                        .unwrap_or_default();
+                    let workspace_root =
+                        self.inner.workspace_root.lock().map(|s| s.clone()).unwrap_or_default();
                     if !workspace_root.is_empty() {
                         let result = enforcer.check_file_write(path, &workspace_root);
-                        if let axagent_runtime_core::permission_enforcer::EnforcementResult::Denied {
+                        if let axagent_harness::runtime_types::permission_enforcer::EnforcementResult::Denied {
                             reason,
                             ..
                         } = result
@@ -966,13 +912,10 @@ impl PermissionPrompter for ChannelPermissionPrompter {
             || tool_name_lower.contains("run"))
             && let Ok(input_val) = serde_json::from_str::<serde_json::Value>(&request.input)
         {
-            let command = input_val
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let command = input_val.get("command").and_then(|v| v.as_str()).unwrap_or("");
             if !command.is_empty() {
                 let result = enforcer.check_bash(command);
-                if let axagent_runtime_core::permission_enforcer::EnforcementResult::Denied {
+                if let axagent_harness::runtime_types::permission_enforcer::EnforcementResult::Denied {
                     reason,
                     ..
                 } = result
@@ -1094,11 +1037,7 @@ pub struct TauriHookProgressReporter {
 
 impl TauriHookProgressReporter {
     pub fn new(app_handle: AppHandle, conversation_id: String) -> Self {
-        Self {
-            app_handle,
-            conversation_id,
-            progress: None,
-        }
+        Self { app_handle, conversation_id, progress: None }
     }
 
     pub fn with_progress(
@@ -1106,11 +1045,7 @@ impl TauriHookProgressReporter {
         conversation_id: String,
         progress: Arc<AgentExecutionProgress>,
     ) -> Self {
-        Self {
-            app_handle,
-            conversation_id,
-            progress: Some(progress),
-        }
+        Self { app_handle, conversation_id, progress: Some(progress) }
     }
 }
 
@@ -1231,6 +1166,7 @@ impl HookProgressReporter for TauriHookProgressReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axagent_harness::conversation_model::MessageRole as HarnessMessageRole;
 
     #[test]
     fn test_estimate_tokens_from_text() {
@@ -1249,18 +1185,15 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_messages_empty() {
-        let messages: Vec<axagent_runtime_core::ConversationMessage> = vec![];
+        let messages: Vec<HarnessConversationMessage> = vec![];
         assert_eq!(estimate_tokens_from_messages(&messages), 0);
     }
 
     #[test]
     fn test_estimate_tokens_from_messages_with_text() {
-        use axagent_runtime_core::{ContentBlock, ConversationMessage, MessageRole};
-        let messages = vec![ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::Text {
-                text: "hello world".to_string(),
-            }],
+        let messages = vec![HarnessConversationMessage {
+            role: HarnessMessageRole::User,
+            blocks: vec![HarnessContentBlock::Text { text: "hello world".to_string() }],
             usage: None,
         }];
         assert_eq!(estimate_tokens_from_messages(&messages), 2);
@@ -1268,10 +1201,9 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_messages_with_tool_use() {
-        use axagent_runtime_core::{ContentBlock, ConversationMessage, MessageRole};
-        let messages = vec![ConversationMessage {
-            role: MessageRole::Assistant,
-            blocks: vec![ContentBlock::ToolUse {
+        let messages = vec![HarnessConversationMessage {
+            role: HarnessMessageRole::Assistant,
+            blocks: vec![HarnessContentBlock::ToolUse {
                 id: "tool-1".to_string(),
                 name: "read_file".to_string(),
                 input: "{}".to_string(),
@@ -1284,10 +1216,9 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_messages_with_tool_result() {
-        use axagent_runtime_core::{ContentBlock, ConversationMessage, MessageRole};
-        let messages = vec![ConversationMessage {
-            role: MessageRole::Tool,
-            blocks: vec![ContentBlock::ToolResult {
+        let messages = vec![HarnessConversationMessage {
+            role: HarnessMessageRole::Tool,
+            blocks: vec![HarnessContentBlock::ToolResult {
                 tool_use_id: "tu-1".to_string(),
                 tool_name: "read_file".to_string(),
                 output: "file contents here".to_string(),
@@ -1316,7 +1247,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_with_actual_usage() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 100,
             output_tokens: 50,
             cache_creation_input_tokens: 0,
@@ -1332,7 +1263,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_with_estimated_chars() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 0,
             output_tokens: 0,
             cache_creation_input_tokens: 0,
@@ -1346,7 +1277,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_tokens_delta() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 100,
             output_tokens: 50,
             cache_creation_input_tokens: 0,
@@ -1429,16 +1360,14 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_content_blocks_text() {
-        let blocks = vec![axagent_runtime_core::ContentBlock::Text {
-            text: "hello world test!".to_string(),
-        }];
+        let blocks = vec![HarnessContentBlock::Text { text: "hello world test!".to_string() }];
         let tokens = estimate_tokens_from_content_blocks(&blocks);
         assert_eq!(tokens, 4);
     }
 
     #[test]
     fn test_estimate_tokens_from_content_blocks_tool_use() {
-        let blocks = vec![axagent_runtime_core::ContentBlock::ToolUse {
+        let blocks = vec![HarnessContentBlock::ToolUse {
             id: "id-1234".to_string(),
             name: "read_file".to_string(),
             input: "{\"path\": \"/test\"}".to_string(),
@@ -1449,7 +1378,7 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_content_blocks_tool_result() {
-        let blocks = vec![axagent_runtime_core::ContentBlock::ToolResult {
+        let blocks = vec![HarnessContentBlock::ToolResult {
             tool_use_id: "tu-1234".to_string(),
             tool_name: "bash".to_string(),
             output: "command output here".to_string(),
@@ -1462,12 +1391,8 @@ mod tests {
     #[test]
     fn test_estimate_tokens_from_content_blocks_multiple() {
         let blocks = vec![
-            axagent_runtime_core::ContentBlock::Text {
-                text: "hello".to_string(),
-            },
-            axagent_runtime_core::ContentBlock::Text {
-                text: "world".to_string(),
-            },
+            HarnessContentBlock::Text { text: "hello".to_string() },
+            HarnessContentBlock::Text { text: "world".to_string() },
         ];
         let tokens = estimate_tokens_from_content_blocks(&blocks);
         assert_eq!(tokens, 2);
@@ -1475,7 +1400,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_zero_tokens_zero_chars() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 0,
             output_tokens: 0,
             cache_creation_input_tokens: 0,
@@ -1489,7 +1414,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_actual_overrides_estimate() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 50,
             output_tokens: 25,
             cache_creation_input_tokens: 0,
@@ -1518,7 +1443,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_serialization() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 100,
             output_tokens: 50,
             cache_creation_input_tokens: 0,
@@ -1534,38 +1459,28 @@ mod tests {
         assert!(!deserialized.estimated_from_chars);
     }
 
-    async fn setup_test_db() -> DatabaseConnection {
-        let db = sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-            .await
-            .unwrap();
-        axagent_migration::run_initialization(&db).await.unwrap();
-        db
-    }
-
     #[tokio::test]
     async fn test_session_manager_new() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         assert_eq!(mgr.session_count().await, 0);
         assert!(!mgr.has_app_handle().await);
     }
 
     #[tokio::test]
     async fn test_session_manager_set_default_workspace_dir() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.set_default_workspace_dir(Some("/tmp/workspace".to_string()))
-            .await;
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.set_default_workspace_dir(Some("/tmp/workspace".to_string())).await;
         let default_dir = mgr.default_workspace_dir.lock().await;
         assert_eq!(*default_dir, Some("/tmp/workspace".to_string()));
     }
 
     #[tokio::test]
     async fn test_session_manager_set_default_workspace_dir_none() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.set_default_workspace_dir(Some("/tmp/workspace".to_string()))
-            .await;
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.set_default_workspace_dir(Some("/tmp/workspace".to_string())).await;
         mgr.set_default_workspace_dir(None).await;
         let default_dir = mgr.default_workspace_dir.lock().await;
         assert!(default_dir.is_none());
@@ -1573,35 +1488,33 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_has_app_handle_initially_false() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         assert!(!mgr.has_app_handle().await);
     }
 
     #[tokio::test]
     async fn test_session_manager_get_session_not_found() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         let result = mgr.get_session("nonexistent").await;
         assert!(result.is_none());
     }
 
     #[tokio::test]
     async fn test_session_manager_remove_session_not_found() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         let result = mgr.remove_session("nonexistent").await;
         assert!(result.is_none());
     }
 
     #[tokio::test]
     async fn test_session_manager_create_session() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        let session = mgr
-            .create_session("provider-1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        let session =
+            mgr.create_session("provider-1".to_string(), "conv-1".to_string()).await.unwrap();
         assert_eq!(session.provider_id(), "provider-1");
         assert_eq!(session.conversation_id(), "conv-1");
         assert!(session.axagent_session_id().is_some());
@@ -1610,12 +1523,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_create_and_get_session() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        let session = mgr
-            .create_session("provider-1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        let session =
+            mgr.create_session("provider-1".to_string(), "conv-1".to_string()).await.unwrap();
         let session_id = session.session().session_id.clone();
         let retrieved = mgr.get_session(&session_id).await;
         assert!(retrieved.is_some());
@@ -1624,12 +1535,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_create_and_remove_session() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        let session = mgr
-            .create_session("provider-1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        let session =
+            mgr.create_session("provider-1".to_string(), "conv-1".to_string()).await.unwrap();
         let session_id = session.session().session_id.clone();
         assert_eq!(mgr.session_count().await, 1);
         let removed = mgr.remove_session(&session_id).await;
@@ -1640,8 +1549,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_get_or_create_session_new() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         let session = mgr
             .get_or_create_session("provider-1".to_string(), "conv-1".to_string())
             .await
@@ -1652,8 +1561,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_get_or_create_session_existing() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
         let session1 = mgr
             .get_or_create_session("provider-1".to_string(), "conv-1".to_string())
             .await
@@ -1668,11 +1577,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_clear_session() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.create_session("provider-1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.create_session("provider-1".to_string(), "conv-1".to_string()).await.unwrap();
         assert_eq!(mgr.session_count().await, 1);
         mgr.clear_session("conv-1").await;
         assert_eq!(mgr.session_count().await, 0);
@@ -1680,49 +1587,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_manager_clear_session_nonexistent() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.create_session("provider-1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.create_session("provider-1".to_string(), "conv-1".to_string()).await.unwrap();
         mgr.clear_session("nonexistent").await;
         assert_eq!(mgr.session_count().await, 1);
     }
 
     #[tokio::test]
     async fn test_session_manager_multiple_sessions() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.create_session("p1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
-        mgr.create_session("p2".to_string(), "conv-2".to_string())
-            .await
-            .unwrap();
-        mgr.create_session("p3".to_string(), "conv-3".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.create_session("p1".to_string(), "conv-1".to_string()).await.unwrap();
+        mgr.create_session("p2".to_string(), "conv-2".to_string()).await.unwrap();
+        mgr.create_session("p3".to_string(), "conv-3".to_string()).await.unwrap();
         assert_eq!(mgr.session_count().await, 3);
     }
 
     #[tokio::test]
     async fn test_session_manager_conversation_index() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.create_session("p1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.create_session("p1".to_string(), "conv-1".to_string()).await.unwrap();
         let conv_index = mgr.conversation_index.lock().await;
         assert!(conv_index.contains_key("conv-1"));
     }
 
     #[tokio::test]
     async fn test_session_manager_session_last_access_updated() {
-        let db = setup_test_db().await;
-        let mgr = SessionManager::new(db);
-        mgr.create_session("p1".to_string(), "conv-1".to_string())
-            .await
-            .unwrap();
+        let mgr =
+            SessionManager::new_for_test(axagent_harness::test_support::empty_agent_session_repo());
+        mgr.create_session("p1".to_string(), "conv-1".to_string()).await.unwrap();
         let session_id = {
             let conv_index = mgr.conversation_index.lock().await;
             conv_index.get("conv-1").cloned().unwrap()
@@ -1739,14 +1634,7 @@ mod tests {
             workspace_root: std::sync::Mutex::new("/workspace".to_string()),
         };
         let inner = Arc::new(inner);
-        assert_eq!(
-            inner
-                .pending_senders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            0
-        );
+        assert_eq!(inner.pending_senders.lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
     }
 
     #[test]
@@ -1758,11 +1646,11 @@ mod tests {
         };
         let inner = Arc::new(inner);
         {
-            let mut set = inner.always_allowed.lock().unwrap();
+            let mut set = inner.always_allowed.lock().expect("session_manager lock");
             set.insert("read_file".to_string());
             set.insert("bash".to_string());
         }
-        let set = inner.always_allowed.lock().unwrap();
+        let set = inner.always_allowed.lock().expect("session_manager lock");
         assert_eq!(set.len(), 2);
         assert!(set.contains("read_file"));
         assert!(set.contains("bash"));
@@ -1777,7 +1665,7 @@ mod tests {
         };
         let inner = Arc::new(inner);
         let result = {
-            let mut map = inner.pending_senders.lock().unwrap();
+            let mut map = inner.pending_senders.lock().expect("session_manager lock");
             if let Some(sender) = map.remove("nonexistent") {
                 sender.send(PermissionPromptDecision::Allow).is_ok()
             } else {
@@ -1797,16 +1685,16 @@ mod tests {
         let inner = Arc::new(inner);
         let (tx, rx) = std::sync::mpsc::channel::<PermissionPromptDecision>();
         {
-            let mut map = inner.pending_senders.lock().unwrap();
+            let mut map = inner.pending_senders.lock().expect("session_manager lock");
             map.insert("req-1".to_string(), tx);
         }
         {
-            let mut map = inner.pending_senders.lock().unwrap();
+            let mut map = inner.pending_senders.lock().expect("session_manager lock");
             assert_eq!(map.len(), 1);
             map.clear();
         }
         {
-            let map = inner.pending_senders.lock().unwrap();
+            let map = inner.pending_senders.lock().expect("session_manager lock");
             assert!(map.is_empty());
         }
         drop(rx);
@@ -1822,11 +1710,11 @@ mod tests {
         let inner = Arc::new(inner);
         let (tx, rx) = std::sync::mpsc::channel::<PermissionPromptDecision>();
         {
-            let mut map = inner.pending_senders.lock().unwrap();
+            let mut map = inner.pending_senders.lock().expect("session_manager lock");
             map.insert("req-1".to_string(), tx);
         }
         let result = {
-            let mut map = inner.pending_senders.lock().unwrap();
+            let mut map = inner.pending_senders.lock().expect("session_manager lock");
             if let Some(sender) = map.remove("req-1") {
                 sender.send(PermissionPromptDecision::Allow).is_ok()
             } else {
@@ -1834,9 +1722,7 @@ mod tests {
             }
         };
         assert!(result);
-        let decision = rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .unwrap();
+        let decision = rx.recv_timeout(std::time::Duration::from_millis(100)).unwrap();
         assert!(matches!(decision, PermissionPromptDecision::Allow));
     }
 
@@ -1850,7 +1736,7 @@ mod tests {
             workspace_root: std::sync::Mutex::new(String::new()),
         };
         let inner = Arc::new(inner);
-        let set = inner.always_allowed.lock().unwrap();
+        let set = inner.always_allowed.lock().expect("session_manager lock");
         assert!(set.contains("read_file"));
         assert!(!set.contains("bash"));
     }
@@ -1863,28 +1749,23 @@ mod tests {
             workspace_root: std::sync::Mutex::new("/my/workspace".to_string()),
         };
         let inner = Arc::new(inner);
-        let root = inner.workspace_root.lock().unwrap();
+        let root = inner.workspace_root.lock().expect("session_manager lock");
         assert_eq!(*root, "/my/workspace");
     }
 
     #[test]
     fn test_estimate_tokens_from_messages_mixed_blocks() {
-        use axagent_runtime_core::{ContentBlock, ConversationMessage, MessageRole};
         let messages = vec![
-            ConversationMessage {
-                role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "hello".to_string(),
-                }],
+            HarnessConversationMessage {
+                role: HarnessMessageRole::User,
+                blocks: vec![HarnessContentBlock::Text { text: "hello".to_string() }],
                 usage: None,
             },
-            ConversationMessage {
-                role: MessageRole::Assistant,
+            HarnessConversationMessage {
+                role: HarnessMessageRole::Assistant,
                 blocks: vec![
-                    ContentBlock::Text {
-                        text: "response text here".to_string(),
-                    },
-                    ContentBlock::ToolUse {
+                    HarnessContentBlock::Text { text: "response text here".to_string() },
+                    HarnessContentBlock::ToolUse {
                         id: "id-1".to_string(),
                         name: "bash".to_string(),
                         input: "{\"command\":\"ls\"}".to_string(),
@@ -1899,7 +1780,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_negative_delta() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 0,
             output_tokens: 0,
             cache_creation_input_tokens: 0,
@@ -1912,7 +1793,7 @@ mod tests {
 
     #[test]
     fn test_token_usage_breakdown_large_values() {
-        let usage = axagent_runtime_core::TokenUsage {
+        let usage = HarnessTokenUsage {
             input_tokens: 100000,
             output_tokens: 50000,
             cache_creation_input_tokens: 0,
@@ -1926,33 +1807,26 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_from_content_blocks_empty() {
-        let blocks: Vec<axagent_runtime_core::ContentBlock> = vec![];
+        let blocks: Vec<HarnessContentBlock> = vec![];
         assert_eq!(estimate_tokens_from_content_blocks(&blocks), 0);
     }
 
     #[test]
     fn test_estimate_tokens_from_messages_multiple_messages() {
-        use axagent_runtime_core::{ContentBlock, ConversationMessage, MessageRole};
         let messages = vec![
-            ConversationMessage {
-                role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "first message".to_string(),
-                }],
+            HarnessConversationMessage {
+                role: HarnessMessageRole::User,
+                blocks: vec![HarnessContentBlock::Text { text: "first message".to_string() }],
                 usage: None,
             },
-            ConversationMessage {
-                role: MessageRole::Assistant,
-                blocks: vec![ContentBlock::Text {
-                    text: "second message".to_string(),
-                }],
+            HarnessConversationMessage {
+                role: HarnessMessageRole::Assistant,
+                blocks: vec![HarnessContentBlock::Text { text: "second message".to_string() }],
                 usage: None,
             },
-            ConversationMessage {
-                role: MessageRole::User,
-                blocks: vec![ContentBlock::Text {
-                    text: "third message here".to_string(),
-                }],
+            HarnessConversationMessage {
+                role: HarnessMessageRole::User,
+                blocks: vec![HarnessContentBlock::Text { text: "third message here".to_string() }],
                 usage: None,
             },
         ];

@@ -31,6 +31,10 @@ pub struct Skill {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// 连续失败次数：Success/Partial 时清零，Failure 时累加
+    pub consecutive_failures: u32,
+    /// 最近一次失败时间（ISO8601），用于失败窗口分析
+    pub last_failure_at: Option<DateTime<Utc>>,
     pub metadata: SkillMetadata,
 }
 
@@ -169,13 +173,7 @@ pub struct SkillContext {
     pub entities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskComplexity {
-    Low,
-    Medium,
-    High,
-}
+pub use axagent_harness::TaskComplexity;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillModification {
@@ -184,7 +182,7 @@ pub struct SkillModification {
     pub new_content: String,
     pub reason: String,
     pub confidence: f64,
-    pub validation_result: Option<ValidationResult>,
+    pub validation_result: Option<SkillValidationResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +196,7 @@ pub enum ModificationType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationResult {
+pub struct SkillValidationResult {
     pub success: bool,
     pub quality_delta: f64,
     pub issues: Vec<String>,
@@ -260,6 +258,8 @@ impl Skill {
             created_at: now,
             updated_at: now,
             last_used_at: None,
+            consecutive_failures: 0,
+            last_failure_at: None,
             metadata: SkillMetadata::default(),
         }
     }
@@ -321,8 +321,18 @@ impl Skill {
         match execution.outcome {
             SkillOutcome::Success => {
                 self.successful_usages += 1;
+                // 成功清零连续失败计数
+                self.consecutive_failures = 0;
             },
-            SkillOutcome::Partial | SkillOutcome::Failure => {},
+            SkillOutcome::Partial => {
+                // Partial 视为部分成功，清零连续失败计数
+                self.consecutive_failures = 0;
+            },
+            SkillOutcome::Failure => {
+                // Failure 累加连续失败计数并记录时间
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.last_failure_at = Some(execution.timestamp);
+            },
         }
 
         let n = self.total_usages as f64;
@@ -392,9 +402,7 @@ impl Skill {
         );
         if !self.metadata.hermes.config.is_empty()
             && let Some(input_obj) = props.get_mut("input").and_then(|v| v.as_object_mut())
-            && let Some(props_obj) = input_obj
-                .get_mut("properties")
-                .and_then(|v| v.as_object_mut())
+            && let Some(props_obj) = input_obj.get_mut("properties").and_then(|v| v.as_object_mut())
         {
             for config in &self.metadata.hermes.config {
                 props_obj.insert(
@@ -474,26 +482,18 @@ fn slugify(text: &str) -> String {
         .join("-")
 }
 
-#[allow(dead_code)]
 pub(crate) struct SkillOptimizer {
     min_usages_for_analysis: u32,
-    #[allow(dead_code)]
     improvement_threshold: f64,
-    #[allow(dead_code)]
     quality_threshold: f64,
 }
 
 impl Default for SkillOptimizer {
     fn default() -> Self {
-        Self {
-            min_usages_for_analysis: 5,
-            improvement_threshold: 0.5,
-            quality_threshold: 0.3,
-        }
+        Self { min_usages_for_analysis: 5, improvement_threshold: 0.5, quality_threshold: 0.3 }
     }
 }
 
-#[allow(dead_code)]
 impl SkillOptimizer {
     pub fn new() -> Self {
         Self::default()
@@ -562,11 +562,7 @@ impl SkillOptimizer {
                 skill.content,
                 analysis.suggestions.join("\n")
             );
-        } else if analysis
-            .suggestions
-            .iter()
-            .any(|s| s.contains("error handling"))
-        {
+        } else if analysis.suggestions.iter().any(|s| s.contains("error handling")) {
             modification_type = ModificationType::LogicRevision;
             reason = "Add error handling guidance".to_string();
             new_content = format!(
@@ -574,11 +570,7 @@ impl SkillOptimizer {
                 skill.content,
                 analysis.suggestions.join("\n")
             );
-        } else if analysis
-            .suggestions
-            .iter()
-            .any(|s| s.contains("verification"))
-        {
+        } else if analysis.suggestions.iter().any(|s| s.contains("verification")) {
             modification_type = ModificationType::StepRefinement;
             reason = "Add verification checkpoints".to_string();
             new_content = format!(
@@ -611,7 +603,7 @@ impl SkillOptimizer {
         skill: &Skill,
         modification: &SkillModification,
         test_trajectories: &[&Trajectory],
-    ) -> ValidationResult {
+    ) -> SkillValidationResult {
         let mut issues = Vec::new();
         let mut improvements: f64 = 0.0;
 
@@ -645,7 +637,7 @@ impl SkillOptimizer {
             issues.push("Modification significantly increases skill complexity".to_string());
         }
 
-        ValidationResult {
+        SkillValidationResult {
             success: issues.is_empty() && improvements >= 0.0,
             quality_delta: improvements,
             issues,
@@ -654,14 +646,12 @@ impl SkillOptimizer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Impact {
     High,
     Medium,
     Low,
 }
 
-#[allow(dead_code)]
 impl Impact {
     fn to_confidence(self) -> f64 {
         match self {
@@ -673,7 +663,6 @@ impl Impact {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct SkillAnalysis {
     pub skill_id: String,
     pub suggestions: Vec<String>,
@@ -682,7 +671,6 @@ pub(crate) struct SkillAnalysis {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct SkillAnalytics {
     pub total_executions: u32,
     pub success_rate: f64,
@@ -690,7 +678,6 @@ pub(crate) struct SkillAnalytics {
     pub recent_executions: u32,
 }
 
-#[allow(dead_code)]
 pub(crate) struct SkillCreator {
     min_tool_calls: usize,
     complexity_threshold: TaskComplexity,
@@ -698,14 +685,10 @@ pub(crate) struct SkillCreator {
 
 impl Default for SkillCreator {
     fn default() -> Self {
-        Self {
-            min_tool_calls: 3,
-            complexity_threshold: TaskComplexity::Medium,
-        }
+        Self { min_tool_calls: 3, complexity_threshold: TaskComplexity::Medium }
     }
 }
 
-#[allow(dead_code)]
 impl SkillCreator {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -716,11 +699,7 @@ impl SkillCreator {
             return false;
         }
 
-        let tool_call_count = trajectory
-            .steps
-            .iter()
-            .filter(|s| s.tool_calls.is_some())
-            .count();
+        let tool_call_count = trajectory.steps.iter().filter(|s| s.tool_calls.is_some()).count();
 
         if tool_call_count < self.min_tool_calls {
             return false;
@@ -730,19 +709,14 @@ impl SkillCreator {
         complexity >= self.complexity_threshold
     }
 
-    #[allow(dead_code)]
     fn assess_complexity(&self, trajectory: &Trajectory) -> TaskComplexity {
-        let tool_count: usize = trajectory
+        let tool_count: usize =
+            trajectory.steps.iter().filter_map(|s| s.tool_calls.as_ref().map(|c| c.len())).sum();
+
+        let has_error = trajectory
             .steps
             .iter()
-            .filter_map(|s| s.tool_calls.as_ref().map(|c| c.len()))
-            .sum();
-
-        let has_error = trajectory.steps.iter().any(|s| {
-            s.tool_results
-                .as_ref()
-                .is_some_and(|r| r.iter().any(|tr| tr.is_error))
-        });
+            .any(|s| s.tool_results.as_ref().is_some_and(|r| r.iter().any(|tr| tr.is_error)));
 
         let has_reasoning = trajectory.steps.iter().any(|s| s.reasoning.is_some());
 
@@ -783,7 +757,6 @@ impl SkillCreator {
         }
     }
 
-    #[allow(dead_code)]
     fn generate_skill_name(&self, topic: &str) -> String {
         let words: Vec<&str> = topic.split_whitespace().take(3).collect();
         let base = words.join("-");

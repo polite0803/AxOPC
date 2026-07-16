@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 use tokio::net::lookup_host;
 
 use crate::work_engine::execution_state::ExecutionState;
@@ -217,10 +217,8 @@ impl NodeExecutorTrait for HttpRequestExecutor {
 
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let body_text = response
-            .text()
-            .await
-            .unwrap_or_else(|e| format!("Failed to read response body: {e}"));
+        let body_text =
+            response.text().await.unwrap_or_else(|e| format!("Failed to read response body: {e}"));
 
         let output = serde_json::json!({
             "status": status,
@@ -237,6 +235,7 @@ impl NodeExecutorTrait for HttpRequestExecutor {
             } else {
                 Some(config.output_var.clone())
             },
+            control: None,
         })
     }
 }

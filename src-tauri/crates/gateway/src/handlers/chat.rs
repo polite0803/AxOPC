@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{
@@ -8,6 +9,7 @@ use futures::StreamExt;
 use serde_json::json;
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -21,6 +23,19 @@ use crate::handlers::models::{
     build_provider_public_id_map, parse_model_field, resolve_provider_for_model,
 };
 use crate::server::GatewayAppState;
+
+/// Maximum key failover retries for a single request.
+const KEY_FAILOVER_MAX_RETRIES: u32 = 2;
+
+/// Checks whether a provider error is retriable by switching to the next key.
+fn is_retriable_key_error(msg: &str) -> bool {
+    msg.contains("API error 401")
+        || msg.contains("API error 403")
+        || msg.contains("API error 429")
+        || msg.contains("401 Unauthorized")
+        || msg.contains("403 Forbidden")
+        || msg.contains("rate limit")
+}
 
 /// POST /v1/chat/completions — main proxy handler
 pub async fn chat_completions(
@@ -46,8 +61,12 @@ pub async fn chat_completions(
                 )
             })
             .collect(),
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        Err(_e) => {
+            tracing::error!(error = ?_e, "Failed to list providers for chat completion");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "An internal error occurred while listing providers",
+            );
         },
     };
     let public_id_map = build_provider_public_id_map(&providers);
@@ -75,11 +94,7 @@ pub async fn chat_completions(
         },
     };
 
-    let api_key = match state
-        .adapter
-        .crypto()
-        .decrypt_key(&provider_key.key_encrypted)
-    {
+    let api_key = match state.adapter.crypto().decrypt_key(&provider_key.key_encrypted) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!("Failed to decrypt provider key: {}", e);
@@ -89,13 +104,11 @@ pub async fn chat_completions(
 
     let provider_type_str = provider_type_to_str(&provider.provider_type);
 
-    let global_settings = state
-        .adapter
-        .settings()
-        .get_settings()
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let global_settings = state.adapter.settings().get_settings().await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
 
     let ctx = ProviderRequestContext {
         api_key,
@@ -104,10 +117,11 @@ pub async fn chat_completions(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path.clone(),
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| {
+            serde_json::from_str(s)
+                .map_err(|e| tracing::warn!(error = %e, "Failed to parse custom headers"))
+                .ok()
+        }),
         api_mode: request.api_mode.clone(),
         conversation: request.conversation.clone(),
         previous_response_id: request.previous_response_id.clone(),
@@ -144,7 +158,7 @@ pub async fn chat_completions(
         )
         .await
     } else {
-        handle_non_stream(
+        handle_non_stream_with_failover(
             adapter_ref,
             &ctx,
             request,
@@ -158,10 +172,15 @@ pub async fn chat_completions(
     }
 }
 
+/// Non-streaming handler with automatic key failover.
+///
+/// On 401/403/429 errors, the current key is reported as failed and the
+/// next available key (via the provider's round-robin) is tried, up to
+/// `KEY_FAILOVER_MAX_RETRIES`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_non_stream(
+pub(crate) async fn handle_non_stream_with_failover(
     adapter: &dyn ProviderAdapter,
-    ctx: &ProviderRequestContext,
+    initial_ctx: &ProviderRequestContext,
     request: ChatRequest,
     state: &GatewayAppState,
     gateway_key: &GatewayKey,
@@ -169,58 +188,118 @@ pub(crate) async fn handle_non_stream(
     model_id: &str,
     start_time: Instant,
 ) -> axum::response::Response {
-    match adapter.chat(ctx, request).await {
-        Ok(response) => {
-            // Record usage
-            let _ = state
-                .adapter
-                .gateway_keys()
-                .record_usage(
-                    &gateway_key.id,
-                    provider_id,
+    let mut current_ctx = initial_ctx.clone();
+    let mut last_error: Option<axagent_harness::core_error::AxAgentError> = None;
+    let request = Arc::new(request);
+
+    for attempt in 0..=KEY_FAILOVER_MAX_RETRIES {
+        match adapter.chat(&current_ctx, request.clone()).await {
+            Ok(response) => {
+                if attempt > 0 {
+                    tracing::info!(
+                        key_id = %current_ctx.key_id,
+                        attempt,
+                        "Chat completion succeeded after key failover"
+                    );
+                }
+                // Record usage
+                let _ = state
+                    .adapter
+                    .gateway_keys()
+                    .record_usage(
+                        &gateway_key.id,
+                        provider_id,
+                        Some(model_id),
+                        response.usage.input_tokens as u64,
+                        response.usage.output_tokens as u64,
+                        response.usage.cache_read_input_tokens as u64,
+                    )
+                    .await;
+
+                let elapsed = start_time.elapsed().as_millis() as i32;
+                record_log!(
+                    &state.adapter,
+                    gateway_key,
+                    "POST",
+                    "/v1/chat/completions",
                     Some(model_id),
-                    response.usage.prompt_tokens as u64,
-                    response.usage.completion_tokens as u64,
-                    response.usage.cache_read_tokens.unwrap_or(0) as u64,
-                )
-                .await;
+                    provider_id,
+                    200,
+                    elapsed,
+                    response.usage.input_tokens as i64,
+                    response.usage.output_tokens as i64,
+                    None
+                );
 
-            let elapsed = start_time.elapsed().as_millis() as i32;
-            record_log!(
-                &state.adapter,
-                gateway_key,
-                "POST",
-                "/v1/chat/completions",
-                Some(model_id),
-                provider_id,
-                200,
-                elapsed,
-                response.usage.prompt_tokens as i64,
-                response.usage.completion_tokens as i64,
-                None
-            );
+                return Json(build_non_stream_response_body(&response)).into_response();
+            },
+            Err(e) => {
+                let should_retry = attempt < KEY_FAILOVER_MAX_RETRIES
+                    && matches!(&e, axagent_harness::core_error::AxAgentError::Provider(msg) if is_retriable_key_error(msg));
 
-            Json(build_non_stream_response_body(&response)).into_response()
-        },
-        Err(e) => {
-            let elapsed = start_time.elapsed().as_millis() as i32;
-            record_log!(
-                &state.adapter,
-                gateway_key,
-                "POST",
-                "/v1/chat/completions",
-                Some(model_id),
-                provider_id,
-                502,
-                elapsed,
-                0,
-                0,
-                Some(&e.to_string())
-            );
+                if should_retry {
+                    let _ = state
+                        .adapter
+                        .providers()
+                        .report_key_failure(&current_ctx.key_id, &e.to_string())
+                        .await;
 
-            error_response(StatusCode::BAD_GATEWAY, &e.to_string())
-        },
+                    match state.adapter.providers().get_active_key(provider_id).await {
+                        Ok(new_key) if new_key.id != current_ctx.key_id => {
+                            match state.adapter.crypto().decrypt_key(&new_key.key_encrypted) {
+                                Ok(new_api_key) => {
+                                    tracing::info!(
+                                        old_key = %current_ctx.key_id,
+                                        new_key = %new_key.id,
+                                        attempt,
+                                        "Failing over to next API key"
+                                    );
+                                    current_ctx.key_id = new_key.id;
+                                    current_ctx.api_key = new_api_key;
+                                    continue;
+                                },
+                                Err(decrypt_err) => {
+                                    tracing::error!(
+                                        key_id = %new_key.id,
+                                        error = %decrypt_err,
+                                        "Failed to decrypt failover key"
+                                    );
+                                },
+                            }
+                        },
+                        Ok(_) => {
+                            tracing::debug!("No alternative key available for failover");
+                        },
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to fetch next key for failover");
+                        },
+                    }
+                }
+
+                last_error = Some(e);
+                break;
+            },
+        }
     }
+
+    let elapsed = start_time.elapsed().as_millis() as i32;
+    let err_msg = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
+    record_log!(
+        &state.adapter,
+        gateway_key,
+        "POST",
+        "/v1/chat/completions",
+        Some(model_id),
+        provider_id,
+        502,
+        elapsed,
+        0,
+        0,
+        Some(&err_msg)
+    );
+
+    tracing::error!(error = %err_msg, provider = %provider_id, model = %model_id, "Chat completion request failed");
+    error_response(StatusCode::BAD_GATEWAY, "Chat completion request failed")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -235,7 +314,12 @@ pub(crate) async fn handle_stream(
     start_time: Instant,
 ) -> axum::response::Response {
     let model_str = model_id.to_string();
-    let mut stream = adapter.chat_stream(ctx, request, None);
+    let llm_config = axagent_harness::LlmCallConfig::default();
+    let mut stream =
+        match axagent_harness::execute_llm_stream(adapter, ctx, request, &llm_config, None).await {
+            Ok(s) => s,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+        };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     let platform_adapter = state.adapter.clone();
@@ -265,10 +349,10 @@ pub(crate) async fn handle_stream(
             match chunk_result {
                 Ok(chunk) => {
                     if let Some(usage) = &chunk.usage {
-                        total_prompt = usage.prompt_tokens;
-                        total_completion = usage.completion_tokens;
-                        total_cached = usage.cache_read_tokens.unwrap_or(0);
-                        total_cache_creation = usage.cache_creation_tokens.unwrap_or(0);
+                        total_prompt = usage.input_tokens;
+                        total_completion = usage.output_tokens;
+                        total_cached = usage.cache_read_input_tokens;
+                        total_cache_creation = usage.cache_creation_input_tokens;
                     }
 
                     if chunk.done {
@@ -279,24 +363,26 @@ pub(crate) async fn handle_stream(
                             total_cached,
                             total_cache_creation,
                         );
-                        let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
+                        if tx.send(Ok(Event::default().data(data.to_string()))).await.is_err() {
+                            break;
+                        }
                         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                         break;
                     }
 
                     if let Some(data) = build_stream_chunk_response_body(&model_str, &chunk)
-                        && tx
-                            .send(Ok(Event::default().data(data.to_string())))
-                            .await
-                            .is_err()
+                        && tx.send(Ok(Event::default().data(data.to_string()))).await.is_err()
                     {
+                        // Client disconnected after checking is_closed() but before sending
+                        // Break immediately to avoid wasting more tokens
                         break;
                     }
                 },
                 Err(e) => {
                     stream_error = Some(e.to_string());
+                    tracing::error!(error = %e, "Stream processing error in chat completion");
                     let data = json!({
-                        "error": { "message": e.to_string() }
+                        "error": { "message": "Stream processing error" }
                     });
                     let _ = tx.send(Ok(Event::default().data(data.to_string()))).await;
                     break;
@@ -335,9 +421,7 @@ pub(crate) async fn handle_stream(
     });
 
     let sse_stream = ReceiverStream::new(rx);
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response()
 }
 
 fn build_non_stream_response_body(response: &ChatResponse) -> serde_json::Value {
@@ -345,29 +429,26 @@ fn build_non_stream_response_body(response: &ChatResponse) -> serde_json::Value 
         ("role".to_string(), json!("assistant")),
         ("content".to_string(), json!(response.content)),
     ]);
-    if let Some(reasoning) = response
-        .thinking
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(reasoning) = response.thinking.as_deref().filter(|value| !value.is_empty()) {
         message.insert("reasoning_content".to_string(), json!(reasoning));
     }
 
     let mut usage = serde_json::Map::from_iter([
-        ("prompt_tokens".to_string(), json!(response.usage.prompt_tokens)),
-        ("completion_tokens".to_string(), json!(response.usage.completion_tokens)),
-        ("total_tokens".to_string(), json!(response.usage.total_tokens)),
+        ("prompt_tokens".to_string(), json!(response.usage.input_tokens)),
+        ("completion_tokens".to_string(), json!(response.usage.output_tokens)),
+        ("total_tokens".to_string(), json!(response.usage.total_tokens())),
         (
             "prompt_tokens_details".to_string(),
             json!({
-                "cached_tokens": response.usage.cache_read_tokens.unwrap_or(0),
+                "cached_tokens": response.usage.cache_read_input_tokens,
             }),
         ),
     ]);
-    if let Some(cache_creation) = response.usage.cache_creation_tokens
-        && cache_creation > 0
-    {
-        usage.insert("cache_creation_input_tokens".to_string(), json!(cache_creation));
+    if response.usage.cache_creation_input_tokens > 0 {
+        usage.insert(
+            "cache_creation_input_tokens".to_string(),
+            json!(response.usage.cache_creation_input_tokens),
+        );
     }
 
     json!({

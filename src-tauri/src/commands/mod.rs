@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod _shared_state;
+pub(crate) mod _workflow_ai_protocol;
 pub mod agency_expert;
 pub mod agent;
 pub mod agent_advanced;
@@ -26,6 +28,7 @@ pub mod conversations;
 pub mod conversations_search;
 pub mod crash_report;
 pub mod dashboard;
+pub mod db_config;
 #[cfg(not(mobile))]
 pub mod desktop;
 pub mod dream;
@@ -34,6 +37,7 @@ pub mod error;
 pub mod error_code;
 pub mod evaluator;
 pub mod evolution;
+pub mod evolution_engine;
 pub(crate) mod file_cleanup;
 pub mod files;
 pub mod files_page;
@@ -46,6 +50,7 @@ pub mod image_gen;
 pub mod image_gen_settings;
 pub mod index_jobs;
 pub mod knowledge;
+pub mod learning_graph;
 pub mod llm_wiki;
 pub mod local_models;
 pub mod local_tool;
@@ -54,6 +59,7 @@ pub mod memory;
 pub mod message_continuation;
 pub mod messages;
 pub mod migration;
+pub mod nl_to_cron;
 pub mod onboarding;
 pub mod orchestrator;
 pub mod parallel_execution;
@@ -66,12 +72,14 @@ pub mod profile;
 pub mod prompt_templates;
 pub mod provider_balance;
 pub mod providers;
+#[cfg(not(mobile))]
 pub mod pty;
 #[cfg(not(mobile))]
 pub mod quickbar;
 pub mod reflection;
+pub mod reminder;
 pub mod research;
-pub mod rl;
+pub mod rl_training;
 pub mod sandbox;
 pub mod scheduled_task;
 #[cfg(not(mobile))]
@@ -79,12 +87,14 @@ pub mod screen_vision;
 pub mod search;
 pub mod session_share;
 pub mod settings;
-pub mod shared_state;
 pub mod skill_decomposition;
 pub mod skills;
 pub mod skills_hub;
+pub mod smart_router;
 pub mod sources;
+pub mod spawn_guard;
 pub mod storage;
+pub mod sub_agent;
 #[cfg(not(mobile))]
 pub mod terminal;
 pub mod theme;
@@ -98,7 +108,7 @@ pub mod work_engine;
 pub mod workflow_ai;
 pub mod workflow_ai_apply;
 pub mod workflow_ai_diagnose;
-pub mod workflow_ai_protocol;
 pub mod workflow_template;
 pub mod opc;
 pub mod workflow_yaml;
+pub mod workflows;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 
 use crate::work_engine::execution_state::ExecutionState;
 use crate::work_engine::node_executor_trait::{NodeError, NodeExecutorTrait, NodeOutput};
@@ -36,6 +36,7 @@ impl NodeExecutorTrait for ApprovalExecutor {
         let c = &n.config;
         Ok(NodeOutput {
             output: serde_json::json!({"status": "pending", "message": c.message, "timeout_secs": c.timeout_secs, "node_id": node.base_id()}),
+            control: None,
             output_var: if c.output_var.is_empty() {
                 None
             } else {

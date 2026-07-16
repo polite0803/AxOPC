@@ -11,6 +11,8 @@ pub struct PreferenceLearner {
     analyzer: PatternAnalyzer,
     last_analysis: DateTime<Utc>,
     batch_size: usize,
+    /// 偏好变更历史记录，用于时间线展示
+    preference_history: Vec<ProfileUpdate>,
 }
 
 impl PreferenceLearner {
@@ -21,6 +23,7 @@ impl PreferenceLearner {
             analyzer: PatternAnalyzer::new(),
             last_analysis: Utc::now(),
             batch_size: 50,
+            preference_history: Vec::new(),
         }
     }
 
@@ -31,6 +34,7 @@ impl PreferenceLearner {
             analyzer: PatternAnalyzer::new(),
             last_analysis: Utc::now(),
             batch_size: 50,
+            preference_history: Vec::new(),
         }
     }
 
@@ -42,16 +46,20 @@ impl PreferenceLearner {
         &mut self.profile
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn process_event(&mut self, event: BehaviorEvent) -> Vec<ProfileUpdate> {
-        self.event_buffer.push(event);
-        self.profile.learning_state.increment_interactions();
-
-        if self.event_buffer.len() >= self.batch_size {
-            self.analyze_and_update()
+    /// 获取偏好变更历史（按时间倒序，限制最近 N 条）
+    pub fn get_preference_history(&self, limit: usize, since_hours: i64) -> Vec<ProfileUpdate> {
+        let cutoff = if since_hours > 0 {
+            Utc::now() - chrono::Duration::hours(since_hours)
         } else {
-            Vec::new()
-        }
+            DateTime::from_timestamp(0, 0).unwrap_or(Utc::now())
+        };
+        let cutoff_ms = cutoff.timestamp_millis();
+
+        let mut filtered: Vec<ProfileUpdate> =
+            self.preference_history.iter().filter(|u| u.timestamp >= cutoff_ms).cloned().collect();
+        filtered.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+        filtered.truncate(limit);
+        filtered
     }
 
     pub fn analyze_and_update(&mut self) -> Vec<ProfileUpdate> {
@@ -63,11 +71,10 @@ impl PreferenceLearner {
         }
 
         let patterns = self.analyzer.analyze(&events);
+        let now_ts = Utc::now().timestamp_millis();
 
         let old_coding = self.profile.coding_style.clone();
-        let new_coding = self
-            .analyzer
-            .infer_coding_profile(&patterns.coding_patterns);
+        let new_coding = self.analyzer.infer_coding_profile(&patterns.coding_patterns);
         if old_coding != new_coding {
             let confidence_change = new_coding.confidence - old_coding.confidence;
             updates.push(ProfileUpdate {
@@ -76,6 +83,7 @@ impl PreferenceLearner {
                 new_value: serde_json::to_value(&new_coding).unwrap_or_default(),
                 confidence_change,
                 source: UpdateSource::Inferred,
+                timestamp: now_ts,
             });
             self.profile.coding_style = new_coding;
         }
@@ -90,6 +98,7 @@ impl PreferenceLearner {
                 new_value: serde_json::to_value(&new_comm).unwrap_or_default(),
                 confidence_change,
                 source: UpdateSource::Inferred,
+                timestamp: now_ts,
             });
             self.profile.communication = new_comm;
         }
@@ -107,6 +116,7 @@ impl PreferenceLearner {
                 new_value: serde_json::to_value(&new_work).unwrap_or_default(),
                 confidence_change,
                 source: UpdateSource::Inferred,
+                timestamp: now_ts,
             });
             self.profile.work_habits = new_work;
         }
@@ -116,6 +126,12 @@ impl PreferenceLearner {
         self.last_analysis = Utc::now();
         self.profile.update_timestamp();
 
+        // 将本次更新追加到历史记录中，上限 200 条
+        self.preference_history.extend(updates.clone());
+        if self.preference_history.len() > 200 {
+            self.preference_history.drain(0..self.preference_history.len() - 200);
+        }
+
         updates
     }
 
@@ -123,13 +139,7 @@ impl PreferenceLearner {
         for topic in topics {
             if topic.topic.starts_with("code:") {
                 let lang = topic.topic.trim_start_matches("code:");
-                if !self
-                    .profile
-                    .domain_knowledge
-                    .expertise_areas
-                    .iter()
-                    .any(|a| a.name == lang)
-                {
+                if !self.profile.domain_knowledge.expertise_areas.iter().any(|a| a.name == lang) {
                     self.profile.domain_knowledge.expertise_areas.push(
                         crate::user_profile::ExpertiseArea {
                             name: lang.to_string(),
@@ -140,16 +150,9 @@ impl PreferenceLearner {
                     );
                 }
             } else if !topic.topic.contains(':')
-                && !self
-                    .profile
-                    .domain_knowledge
-                    .interest_topics
-                    .contains(&topic.topic)
+                && !self.profile.domain_knowledge.interest_topics.contains(&topic.topic)
             {
-                self.profile
-                    .domain_knowledge
-                    .interest_topics
-                    .push(topic.topic.clone());
+                self.profile.domain_knowledge.interest_topics.push(topic.topic.clone());
             }
         }
 
@@ -226,9 +229,7 @@ impl PreferenceLearner {
             _ => {},
         }
 
-        self.profile
-            .learning_state
-            .add_explicit_setting(field.to_string());
+        self.profile.learning_state.add_explicit_setting(field.to_string());
         self.profile.update_timestamp();
 
         ProfileUpdate {
@@ -237,6 +238,7 @@ impl PreferenceLearner {
             new_value: value,
             confidence_change: 0.1,
             source: UpdateSource::Explicit,
+            timestamp: Utc::now().timestamp_millis(),
         }
     }
 

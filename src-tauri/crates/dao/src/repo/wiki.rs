@@ -77,10 +77,8 @@ pub async fn get_wiki_model(db: &DatabaseConnection, id: &str) -> Result<wikis::
 }
 
 pub async fn list_wikis(db: &DatabaseConnection) -> Result<Vec<Wiki>> {
-    let models = wikis::Entity::find()
-        .order_by(wikis::Column::UpdatedAt, Order::Desc)
-        .all(db)
-        .await?;
+    let models =
+        wikis::Entity::find().order_by(wikis::Column::UpdatedAt, Order::Desc).all(db).await?;
 
     Ok(models.into_iter().map(model_to_wiki).collect())
 }
@@ -155,18 +153,7 @@ pub async fn increment_source_count(db: &DatabaseConnection, wiki_id: &str) -> R
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NoteVersion {
-    pub id: i64,
-    pub wiki_id: String,
-    pub note_id: String,
-    pub title: String,
-    pub content: String,
-    pub content_hash: String,
-    pub author: String,
-    pub created_at: i64,
-}
+pub use axagent_harness::wiki_dtos::NoteVersion;
 
 fn model_to_version(m: wiki_page_versions::Model) -> NoteVersion {
     NoteVersion {
@@ -247,9 +234,7 @@ pub async fn delete_old_versions(
     let count = to_delete.len();
 
     for id in to_delete {
-        wiki_page_versions::Entity::delete_by_id(id)
-            .exec(db)
-            .await?;
+        wiki_page_versions::Entity::delete_by_id(id).exec(db).await?;
     }
 
     Ok(count)

@@ -26,10 +26,7 @@ pub struct DecompositionCache {
 
 impl DecompositionCache {
     pub fn new(ttl_seconds: u64) -> Self {
-        Self {
-            cache: HashMap::new(),
-            ttl: Duration::from_secs(ttl_seconds),
-        }
+        Self { cache: HashMap::new(), ttl: Duration::from_secs(ttl_seconds) }
     }
 
     pub fn get(&self, key: &str) -> Option<CachedDecomposition> {
@@ -52,14 +49,15 @@ impl DecompositionCache {
 }
 
 lazy_static::lazy_static! {
-    pub static ref DECOMPOSITION_CACHE: tokio::sync::Mutex<DecompositionCache> =
-        tokio::sync::Mutex::new(DecompositionCache::new(300));
+    /// P3-2.24: 使用 RwLock 替代 Mutex，读操作不互斥，仅写操作（set/cleanup）互斥
+    pub static ref DECOMPOSITION_CACHE: tokio::sync::RwLock<DecompositionCache> =
+        tokio::sync::RwLock::new(DecompositionCache::new(300));
 }
 
 fn compute_content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 // ── Types ──
@@ -245,9 +243,7 @@ fn find_similar_local_tools(
     }
 
     matches.sort_by(|a, b| {
-        b.similarity_score
-            .partial_cmp(&a.similarity_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.similarity_score.partial_cmp(&a.similarity_score).unwrap_or(std::cmp::Ordering::Equal)
     });
     matches
 }
@@ -300,7 +296,7 @@ pub struct ConfirmDecompositionRequest {
 
 fn create_plugin_manager() -> Result<PluginManager, String> {
     let home = dirs::home_dir().ok_or_else(|| "Cannot determine home directory".to_string())?;
-    let config_home = home.join(".claw");
+    let config_home = crate::paths::axagent_home().join("plugins");
     let mut config = PluginManagerConfig::new(config_home);
     config.external_dirs = vec![
         home.join(".axagent").join("skills"),
@@ -311,13 +307,12 @@ fn create_plugin_manager() -> Result<PluginManager, String> {
 }
 
 async fn get_mcp_tool_names(db: &sea_orm::DatabaseConnection) -> Result<Vec<String>, String> {
-    let servers = axagent_core::repo::mcp_server::list_mcp_servers(db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let servers =
+        axagent_dao::repo::mcp_server::list_mcp_servers(db).await.map_err(|e| e.to_string())?;
     let mut tool_names = Vec::new();
     for server in servers {
         if let Ok(tools) =
-            axagent_core::repo::mcp_server::list_tools_for_server(db, &server.id).await
+            axagent_dao::repo::mcp_server::list_tools_for_server(db, &server.id).await
         {
             for tool in tools {
                 tool_names.push(tool.name);
@@ -335,10 +330,7 @@ async fn get_local_tool_names(state: &AppState) -> Vec<String> {
 fn get_plugin_tool_names() -> Result<Vec<String>, String> {
     let manager = create_plugin_manager()?;
     let tools = manager.aggregated_tools().map_err(|e| e.to_string())?;
-    Ok(tools
-        .into_iter()
-        .map(|t| t.definition().name.clone())
-        .collect())
+    Ok(tools.into_iter().map(|t| t.definition().name.clone()).collect())
 }
 
 // ── Commands ──
@@ -351,14 +343,14 @@ pub async fn preview_decomposition(
     let content_hash = compute_content_hash(&request.content);
 
     {
-        let mut cache = DECOMPOSITION_CACHE.lock().await;
-        cache.cleanup_expired();
+        DECOMPOSITION_CACHE.write().await.cleanup_expired();
+    }
+    {
+        let cache = DECOMPOSITION_CACHE.read().await;
         if let Some(cached) = cache.get(&content_hash) {
             let dep_results = ToolResolver::check_tool_dependencies(
                 &cached.result.tool_dependencies,
-                &get_mcp_tool_names(state.harness.db())
-                    .await
-                    .unwrap_or_default(),
+                &get_mcp_tool_names(state.harness.db()).await.unwrap_or_default(),
                 &get_local_tool_names(&state).await,
                 &get_plugin_tool_names().unwrap_or_default(),
             );
@@ -399,9 +391,7 @@ pub async fn preview_decomposition(
 
     let result = axagent_trajectory::SkillDecomposer::decompose(&parsed).map_err(|e| e.message)?;
 
-    let mcp_tools = get_mcp_tool_names(state.harness.db())
-        .await
-        .unwrap_or_default();
+    let mcp_tools = get_mcp_tool_names(state.harness.db()).await.unwrap_or_default();
     let local_tools = get_local_tool_names(&state).await;
     let plugin_tools = get_plugin_tool_names().unwrap_or_default();
 
@@ -415,7 +405,7 @@ pub async fn preview_decomposition(
     let cache_id = uuid::Uuid::new_v4().to_string();
 
     {
-        let mut cache = DECOMPOSITION_CACHE.lock().await;
+        let mut cache = DECOMPOSITION_CACHE.write().await;
         cache.set(
             content_hash,
             CachedDecomposition {
@@ -470,7 +460,7 @@ pub async fn confirm_decomposition(
     let now = chrono::Utc::now().timestamp_millis();
     let composite_source = serde_json::to_string(&result.original_source).ok();
 
-    let template = axagent_core::entity::workflow_template::ActiveModel {
+    let template = axagent_entities::workflow_template::ActiveModel {
         id: Set(workflow_id.clone()),
         name: Set(request.workflow_name),
         description: Set(request.workflow_description),
@@ -493,7 +483,7 @@ pub async fn confirm_decomposition(
         updated_at: Set(now),
     };
 
-    axagent_core::repo::workflow_template::insert_workflow_template(state.harness.db(), template)
+    axagent_dao::repo::workflow_template::insert_workflow_template(state.harness.db(), template)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -504,7 +494,7 @@ pub async fn confirm_decomposition(
 
 #[tauri::command]
 pub async fn generate_missing_tool(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     name: String,
     description: String,
     input_schema: serde_json::Value,
@@ -525,9 +515,7 @@ pub async fn generate_missing_tool(
             .map_err(|e| e.to_string())?;
 
     // Persist to database
-    axagent_runtime::tool_generator::persist_to_db(&tool, state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    axagent_runtime::tool_generator::persist_to_db(&tool).await.map_err(|e| e.to_string())?;
 
     Ok(serde_json::json!({
         "tool_name": tool.tool_name,
@@ -566,9 +554,7 @@ pub async fn check_tool_semantic_matches(
         }
     }
 
-    Ok(ToolSemanticCheckResponse {
-        matches: all_matches,
-    })
+    Ok(ToolSemanticCheckResponse { matches: all_matches })
 }
 
 #[tauri::command]
@@ -576,7 +562,7 @@ pub async fn upgrade_tool_with_llm(
     state: State<'_, AppState>,
     request: ToolUpgradeRequest,
 ) -> Result<ToolUpgradeResponse, String> {
-    let settings = axagent_core::repo::settings::get_settings(state.harness.db())
+    let settings = axagent_dao::repo::settings::get_settings(state.harness.db())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -589,16 +575,16 @@ pub async fn upgrade_tool_with_llm(
         .as_ref()
         .ok_or_else(|| "No default model configured".to_string())?;
 
-    let provider = axagent_core::repo::provider::get_provider(state.harness.db(), provider_id)
+    let provider = axagent_dao::repo::provider::get_provider(state.harness.db(), provider_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let key_row = axagent_core::repo::provider::get_active_key(state.harness.db(), &provider.id)
+    let key_row = axagent_dao::repo::provider::get_active_key(state.harness.db(), &provider.id)
         .await
         .map_err(|e| e.to_string())?;
 
     let decrypted_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
             .map_err(|e| e.to_string())?;
 
     let registry_key = match provider.provider_type {
@@ -732,10 +718,11 @@ Only output the JSON, no other text."#,
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     let response = adapter
-        .chat(&ctx, llm_request)
+        .chat(&ctx, llm_request.into())
         .await
         .map_err(|e| format!("LLM call failed: {}", e))?;
 
@@ -796,14 +783,9 @@ pub async fn get_marketplace_skill_content(
             ));
         }
 
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse repo info: {}", e))?;
-        body["default_branch"]
-            .as_str()
-            .unwrap_or("main")
-            .to_string()
+        let body: serde_json::Value =
+            response.json().await.map_err(|e| format!("Failed to parse repo info: {}", e))?;
+        body["default_branch"].as_str().unwrap_or("main").to_string()
     };
 
     let contents_url = format!(
@@ -822,29 +804,22 @@ pub async fn get_marketplace_skill_content(
         return Err(format!("GitHub Contents API returned {}", response.status()));
     }
 
-    let contents: Vec<serde_json::Value> = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse contents: {}", e))?;
+    let contents: Vec<serde_json::Value> =
+        response.json().await.map_err(|e| format!("Failed to parse contents: {}", e))?;
 
     let md_files: Vec<&serde_json::Value> = contents
         .iter()
         .filter(|item| {
             item["type"].as_str() == Some("file")
-                && item["name"]
-                    .as_str()
-                    .map(|n| n.to_uppercase().ends_with(".MD"))
-                    .unwrap_or(false)
+                && item["name"].as_str().map(|n| n.to_uppercase().ends_with(".MD")).unwrap_or(false)
         })
         .collect();
 
     for filename in &SKILL_FILENAMES {
-        if let Some(file) = md_files.iter().find(|f| {
-            f["name"]
-                .as_str()
-                .map(|n| n.eq_ignore_ascii_case(filename))
-                .unwrap_or(false)
-        }) {
+        if let Some(file) = md_files
+            .iter()
+            .find(|f| f["name"].as_str().map(|n| n.eq_ignore_ascii_case(filename)).unwrap_or(false))
+        {
             let download_url = file["download_url"].as_str().unwrap_or("");
             if download_url.is_empty() {
                 continue;

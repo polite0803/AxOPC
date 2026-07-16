@@ -24,7 +24,7 @@ pub fn train(optimizer: &mut RLOptimizer) -> Result<TrainingStats, RLError> {
         return Err(RLError::TrainingError("ExperiencePool is empty, nothing to train on".into()));
     }
 
-    let samples: Vec<_> = pool.sample(batch_size as usize).into_iter().collect();
+    let samples: Vec<_> = pool.sample(batch_size).into_iter().collect();
 
     if samples.is_empty() {
         return Err(RLError::TrainingError("No samples drawn from ExperiencePool".into()));
@@ -37,8 +37,9 @@ pub fn train(optimizer: &mut RLOptimizer) -> Result<TrainingStats, RLError> {
     // 统计成功经验数（reward > 0）
     let successful: usize = samples.iter().filter(|e| e.reward > 0.0).count();
 
-    // 更新 epsilon（衰减探索率）
-    optimizer.config.epsilon = (optimizer.config.epsilon * optimizer.config.epsilon_decay)
+    // 更新探索率（衰减 exploration_rate）
+    optimizer.config.exploration_rate = (optimizer.config.exploration_rate
+        * optimizer.config.epsilon_decay)
         .max(optimizer.config.epsilon_min);
 
     // 更新每个策略的训练统计
@@ -64,19 +65,19 @@ pub fn train(optimizer: &mut RLOptimizer) -> Result<TrainingStats, RLError> {
             // 更新策略内奖励信号的权重（简单指数平滑）
             for signal in policy.reward_signals.iter_mut() {
                 let adjustment = match signal.signal_type {
-                    super::RewardSignalType::TaskCompletion => {
+                    super::PolicyRewardSignalType::TaskCompletion => {
                         (successful as f32 / samples.len() as f32) * 0.01
                     },
-                    super::RewardSignalType::TimeEfficiency => avg_reward * 0.005,
-                    super::RewardSignalType::ErrorRate => {
+                    super::PolicyRewardSignalType::TimeEfficiency => avg_reward * 0.005,
+                    super::PolicyRewardSignalType::ErrorRate => {
                         if successful < samples.len() {
                             -0.01 * (1.0 - successful as f32 / samples.len() as f32)
                         } else {
                             0.0
                         }
                     },
-                    super::RewardSignalType::ToolDiversity => 0.001,
-                    super::RewardSignalType::UserFeedback => avg_reward * 0.01,
+                    super::PolicyRewardSignalType::ToolDiversity => 0.001,
+                    super::PolicyRewardSignalType::UserFeedback => avg_reward * 0.01,
                 };
                 signal.weight = (signal.weight + adjustment).clamp(-1.0, 1.0);
             }
@@ -98,10 +99,10 @@ pub fn train(optimizer: &mut RLOptimizer) -> Result<TrainingStats, RLError> {
     };
 
     tracing::info!(
-        "[RL Training] batch={}, avg_reward={:.3}, epsilon={:.4}, success_ratio={:.2}",
+        "[RL Training] batch={}, avg_reward={:.3}, exploration_rate={:.4}, success_ratio={:.2}",
         samples.len(),
         avg_reward,
-        optimizer.config.epsilon,
+        optimizer.config.exploration_rate,
         successful as f32 / samples.len() as f32
     );
 
@@ -156,12 +157,7 @@ pub struct ThresholdScheduler {
 
 impl ThresholdScheduler {
     pub fn new(increment_threshold: usize, pool_threshold: usize) -> Self {
-        Self {
-            last_train_pool_size: 0,
-            increment_threshold,
-            pool_threshold,
-            train_count: 0,
-        }
+        Self { last_train_pool_size: 0, increment_threshold, pool_threshold, train_count: 0 }
     }
 
     /// 检查当前经验池状态，必要时触发训练。
@@ -304,8 +300,7 @@ mod tests {
     fn test_auto_train_below_threshold() {
         let mut opt = RLOptimizer::new("test".into(), "test".into());
         for i in 0..5 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         let result = auto_train_if_needed(&mut opt, 10);
         assert!(result.is_none());
@@ -315,8 +310,7 @@ mod tests {
     fn test_auto_train_above_threshold() {
         let mut opt = RLOptimizer::new("test".into(), "test".into());
         for i in 0..50 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         let result = auto_train_if_needed(&mut opt, 10);
         assert!(result.is_some());
@@ -329,15 +323,13 @@ mod tests {
 
         // 先加 5 条 — 不触发
         for i in 0..5 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         assert!(sched.check_and_train(&mut opt).is_none());
 
         // 再加 5 条 — 增量达到 10，应触发
         for i in 5..10 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         let result = sched.check_and_train(&mut opt);
         assert!(result.is_some());
@@ -352,8 +344,7 @@ mod tests {
 
         // 加 20 条 — 池大小触发
         for i in 0..20 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         let result = sched.check_and_train(&mut opt);
         assert!(result.is_some());
@@ -367,8 +358,7 @@ mod tests {
         let mut sched = ThresholdScheduler::new(5, 1000);
 
         for i in 0..10 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         assert!(sched.check_and_train(&mut opt).is_some());
         assert_eq!(sched.train_count(), 1);
@@ -378,8 +368,7 @@ mod tests {
 
         // 再次加 10 条 — reset 后增量从 0 重新计数，应触发
         for i in 10..20 {
-            opt.experience_pool
-                .add(make_experience(&format!("e{}", i), 0.5));
+            opt.experience_pool.add(make_experience(&format!("e{}", i), 0.5));
         }
         assert!(sched.check_and_train(&mut opt).is_some());
         assert_eq!(sched.train_count(), 2);

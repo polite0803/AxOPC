@@ -3,14 +3,18 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::backup as backup_err;
-use axagent_core::crypto::{decrypt_key, encrypt_key};
-use axagent_core::repo::{backup, settings as settings_repo};
-use axagent_core::webdav::{self, WebDavClient, WebDavConfig, WebDavFileInfo};
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Statement};
+use crate::commands::spawn_guard::panic_message;
+use axagent_crypto::{decrypt_key, encrypt_key};
+use axagent_dao::repo::{backup, settings as settings_repo};
+use axagent_storage::webdav::{self, WebDavClient, WebDavConfig, WebDavFileInfo};
+use futures::FutureExt;
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
+use tauri::Emitter;
 use tauri::State;
 
 #[derive(Default)]
@@ -40,6 +44,34 @@ impl Drop for RestoreCleanup {
     }
 }
 
+/// RAII guard clearing temp files on drop — ensures cleanup even when
+/// the function returns early via `?` before reaching explicit cleanup.
+struct WebdavTempCleanup {
+    files: Vec<PathBuf>,
+}
+
+impl WebdavTempCleanup {
+    fn new() -> Self {
+        Self { files: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    fn clear(mut self) {
+        self.files.clear();
+    }
+}
+
+impl Drop for WebdavTempCleanup {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Get WebDAV configuration (password decrypted).
 #[tauri::command]
 pub async fn get_webdav_config(state: State<'_, AppState>) -> Result<WebDavConfig, String> {
@@ -52,18 +84,22 @@ pub async fn save_webdav_config(
     state: State<'_, AppState>,
     config: WebDavConfig,
 ) -> Result<(), String> {
-    let mut settings = settings_repo::get_settings(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut settings =
+        settings_repo::get_settings(state.harness.db()).await.map_err(|e| e.to_string())?;
+
+    // SECURITY (S8): 用户启用 accept_invalid_certs 时记录安全警告
+    if config.accept_invalid_certs && !settings.webdav_accept_invalid_certs {
+        tracing::warn!(
+            "SECURITY: WebDAV accept_invalid_certs 已启用 — 跳过 TLS 证书验证，可能遭受中间人攻击"
+        );
+    }
 
     settings.webdav_host = Some(config.host);
     settings.webdav_username = Some(config.username);
     settings.webdav_path = Some(config.path);
     settings.webdav_accept_invalid_certs = config.accept_invalid_certs;
 
-    settings_repo::save_settings(state.harness.db(), &settings)
-        .await
-        .map_err(|e| e.to_string())?;
+    settings_repo::save_settings(state.harness.db(), &settings).await.map_err(|e| e.to_string())?;
 
     // Encrypt and store password separately
     if !config.password.is_empty() {
@@ -118,11 +154,10 @@ pub async fn webdav_restore(
         return Err("Backup file name must not contain path separators or traversal".to_string());
     }
     let config = get_webdav_config_from_db(state.harness.db(), state.harness.master_key()).await?;
-    let settings = settings_repo::get_settings(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    let settings =
+        settings_repo::get_settings(state.harness.db()).await.map_err(|e| e.to_string())?;
 
-    let decoded_backup_dir = axagent_core::path_vars::decode_path_opt(&settings.backup_dir);
+    let decoded_backup_dir = axagent_storage::path_vars::decode_path_opt(&settings.backup_dir);
     let backup_dir = backup::resolve_backup_dir(decoded_backup_dir.as_deref(), &state.app_data_dir);
     backup::ensure_backup_dir(&backup_dir).map_err(|e| e.to_string())?;
 
@@ -132,23 +167,20 @@ pub async fn webdav_restore(
     let zip_path = backup_dir.join(&file_name);
     cleanup.track_file(&zip_path);
     let client = WebDavClient::new(config).map_err(|e| e.to_string())?;
-    client
-        .download_file(&file_name, &zip_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    client.download_file(&file_name, &zip_path).await.map_err(|e| e.to_string())?;
 
     // 2. Extract to temp directory
     let temp_dir = backup_dir.join("_webdav_restore_temp");
     let _ = std::fs::remove_dir_all(&temp_dir);
     cleanup.track_dir(&temp_dir);
-    let contents = webdav::extract_backup_zip(&zip_path, &temp_dir).map_err(|e| e.to_string())?;
+    let crypto = axagent_crypto::platform_adapter_impl::DefaultCryptoService::new(
+        state.harness.master_key_owned(),
+    );
+    let contents =
+        webdav::extract_backup_zip(&zip_path, &temp_dir, &crypto).map_err(|e| e.to_string())?;
 
     // 3. Verify checksum
-    if let Some(expected) = contents
-        .metadata
-        .get("db_checksum")
-        .and_then(|v| v.as_str())
-    {
+    if let Some(expected) = contents.metadata.get("db_checksum").and_then(|v| v.as_str()) {
         let ok =
             webdav::verify_db_checksum(&contents.db_path, expected).map_err(|e| e.to_string())?;
         if !ok {
@@ -159,16 +191,22 @@ pub async fn webdav_restore(
     }
 
     // 4. Create a safety backup of current database and master.key
-    let db_path = state
-        .harness
-        .db_path()
-        .strip_prefix("sqlite:")
-        .unwrap_or(state.harness.db_path());
+    //    失败时必须中止恢复，否则数据不可恢复。
+    let db_path =
+        state.harness.db_path().strip_prefix("sqlite:").unwrap_or(state.harness.db_path());
     let safety_backup = backup_dir.join("_pre_webdav_restore_safety.db");
-    let _ = std::fs::copy(db_path, &safety_backup);
+    std::fs::copy(db_path, &safety_backup).map_err(|e| {
+        format!("创建数据库安全备份失败 ({}): {} — 已中止恢复", safety_backup.display(), e)
+    })?;
     let master_key_dest = state.app_data_dir.join("master.key");
     let safety_key_backup = temp_dir.join("_pre_webdav_restore_safety.key");
-    let _ = std::fs::copy(&master_key_dest, &safety_key_backup);
+    std::fs::copy(&master_key_dest, &safety_key_backup).map_err(|e| {
+        format!(
+            "创建 master.key 安全备份失败 ({}): {} — 已中止恢复",
+            safety_key_backup.display(),
+            e
+        )
+    })?;
     cleanup.track_file(&safety_key_backup);
     #[cfg(unix)]
     {
@@ -176,8 +214,27 @@ pub async fn webdav_restore(
         let _ = std::fs::set_permissions(&safety_key_backup, perms);
     }
 
-    // 5. Restore master.key if present in backup (required for decrypting API keys)
+    // 5. Restore master.key if present in backup — with integrity check
+    // SECURITY (S7): 恢复 master.key 前验证文件完整性（非空 + 32 字节）
     if let Some(ref key_path) = contents.master_key_path {
+        let key_meta = std::fs::metadata(key_path)
+            .map_err(|e| format!("Failed to stat master.key in backup: {}", e))?;
+        if key_meta.len() != 32 {
+            return Err(ErrorResponse::new(backup_err::RESTORE_FAILED)
+                .with_detail(format!(
+                    "master.key 大小异常 ({})，期望 32 字节 — 备份文件可能损坏",
+                    key_meta.len(),
+                ))
+                .into());
+        }
+        // 额外校验：读取文件内容确认非空
+        let key_data = std::fs::read(key_path)
+            .map_err(|e| format!("Failed to read master.key from backup: {}", e))?;
+        if key_data.iter().all(|&b| b == 0) {
+            return Err(ErrorResponse::new(backup_err::RESTORE_FAILED)
+                .with_detail("master.key 内容全零 — 备份文件可能损坏".to_string())
+                .into());
+        }
         std::fs::copy(key_path, &master_key_dest)
             .map_err(|e| format!("Failed to restore master.key: {}", e))?;
         #[cfg(unix)]
@@ -189,11 +246,20 @@ pub async fn webdav_restore(
 
     // 6. Restore database — also remove stale WAL/SHM files so SQLite
     //    doesn't try to replay a journal that belongs to the old database.
+    //    NotFound 属正常路径，其他 I/O 错误必须打 warn 而非静默吞错。
     backup::restore_sqlite_backup(contents.db_path.to_str().unwrap_or(""), db_path)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(format!("{}-wal", db_path));
-    let _ = std::fs::remove_file(format!("{}-shm", db_path));
+    for suffix in ["-wal", "-shm"] {
+        let aux_path = format!("{db_path}{suffix}");
+        match std::fs::remove_file(&aux_path) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => {
+                tracing::warn!("failed to remove auxiliary db file {aux_path}: {e}");
+            },
+        }
+    }
 
     // 7. Restore documents if present
     if contents.has_documents {
@@ -227,10 +293,7 @@ pub async fn webdav_delete_backup(
 ) -> Result<(), String> {
     let config = get_webdav_config_from_db(state.harness.db(), state.harness.master_key()).await?;
     let client = WebDavClient::new(config).map_err(|e| e.to_string())?;
-    client
-        .delete_file(&file_name)
-        .await
-        .map_err(|e| e.to_string())
+    client.delete_file(&file_name).await.map_err(|e| e.to_string())
 }
 
 /// Get WebDAV sync status (last sync time and result).
@@ -253,10 +316,12 @@ pub async fn get_webdav_sync_status(
 
 /// Restart the WebDAV auto-sync scheduler based on current settings.
 #[tauri::command]
-pub async fn restart_webdav_sync(state: State<'_, AppState>) -> Result<(), String> {
-    let settings = settings_repo::get_settings(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+pub async fn restart_webdav_sync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let settings =
+        settings_repo::get_settings(state.harness.db()).await.map_err(|e| e.to_string())?;
 
     let mut guard: tokio::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> =
         state.webdav_sync_handle.lock().await;
@@ -276,6 +341,7 @@ pub async fn restart_webdav_sync(state: State<'_, AppState>) -> Result<(), Strin
     let interval_minutes = settings.webdav_sync_interval_minutes;
     let shutdown_token = state.shutdown_token.clone();
     let task = spawn_webdav_sync_task(
+        app,
         db,
         master_key,
         app_data_dir,
@@ -294,9 +360,7 @@ pub(crate) async fn get_webdav_config_from_db(
     db: &DatabaseConnection,
     master_key: &[u8; 32],
 ) -> Result<WebDavConfig, String> {
-    let settings = settings_repo::get_settings(db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let settings = settings_repo::get_settings(db).await.map_err(|e| e.to_string())?;
     let encrypted_pw = settings_repo::get_setting(db, "webdav_password_encrypted")
         .await
         .map_err(|e| e.to_string())?;
@@ -309,9 +373,7 @@ pub(crate) async fn get_webdav_config_from_db(
         host: settings.webdav_host.unwrap_or_default(),
         username: settings.webdav_username.unwrap_or_default(),
         password,
-        path: settings
-            .webdav_path
-            .unwrap_or_else(|| "/axagent/".to_string()),
+        path: settings.webdav_path.unwrap_or_else(|| "/axagent/".to_string()),
         accept_invalid_certs: settings.webdav_accept_invalid_certs,
     })
 }
@@ -340,12 +402,10 @@ async fn do_webdav_backup_once(
             .into());
     }
 
-    let settings = settings_repo::get_settings(db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let settings = settings_repo::get_settings(db).await.map_err(|e| e.to_string())?;
 
     // 2. Create local SQLite snapshot via VACUUM INTO
-    let decoded_backup_dir = axagent_core::path_vars::decode_path_opt(&settings.backup_dir);
+    let decoded_backup_dir = axagent_storage::path_vars::decode_path_opt(&settings.backup_dir);
     let backup_dir = backup::resolve_backup_dir(decoded_backup_dir.as_deref(), app_data_dir);
     backup::ensure_backup_dir(&backup_dir).map_err(|e| e.to_string())?;
 
@@ -356,6 +416,11 @@ async fn do_webdav_backup_once(
     let temp_db_path = backup_dir.join(format!("_webdav_temp_{}.db", temp_id));
     let _ = std::fs::remove_file(&temp_db_path);
 
+    // RAII cleanup guard: always removes temp_db_path and zip_path on drop,
+    // regardless of whether the function returns Ok or Err.
+    let mut temp_cleanup = WebdavTempCleanup::new();
+    temp_cleanup.track(temp_db_path.clone());
+
     let db_str = temp_db_path.to_string_lossy().to_string();
     db.execute_raw(Statement::from_string(
         sea_orm::DatabaseBackend::Sqlite,
@@ -365,7 +430,10 @@ async fn do_webdav_backup_once(
     .map_err(|e| format!("VACUUM INTO failed: {}", e))?;
 
     // 3. Object counts for metadata
-    let object_counts = count_objects_json(db).await;
+    let object_counts = backup::count_objects(db).await.unwrap_or_else(|e| {
+        tracing::warn!("Failed to count objects for WebDAV backup metadata: {}", e);
+        r#"{"conversations":0,"messages":0,"providers":0}"#.to_string()
+    });
 
     // 4. Documents directory (optional)
     let include_docs = settings.webdav_include_documents;
@@ -392,6 +460,8 @@ async fn do_webdav_backup_once(
     let master_key_path = app_data_dir.join("master.key");
     let zip_filename = webdav::generate_backup_filename();
     let zip_path = backup_dir.join(&zip_filename);
+    temp_cleanup.track(zip_path.clone());
+    let crypto = axagent_crypto::platform_adapter_impl::DefaultCryptoService::new(*master_key);
     webdav::create_backup_zip(
         &temp_db_path,
         documents_dir.as_deref(),
@@ -400,19 +470,16 @@ async fn do_webdav_backup_once(
         &zip_path,
         env!("CARGO_PKG_VERSION"),
         &object_counts,
+        &crypto,
     )
     .map_err(|e| e.to_string())?;
 
     // 6. Upload
     let client = WebDavClient::new(config).map_err(|e| e.to_string())?;
-    client
-        .upload_file(&zip_filename, &zip_path)
-        .await
-        .map_err(|e| e.to_string())?;
+    client.upload_file(&zip_filename, &zip_path).await.map_err(|e| e.to_string())?;
 
-    // 7. Cleanup temp files
-    let _ = std::fs::remove_file(&temp_db_path);
-    let _ = std::fs::remove_file(&zip_path);
+    // 7. Clear temp files (RAII guard still ensures cleanup on early return)
+    temp_cleanup.clear();
 
     // 8. Cleanup old remote backups
     let max_backups = settings.webdav_max_remote_backups;
@@ -421,21 +488,6 @@ async fn do_webdav_backup_once(
     }
 
     Ok(zip_filename)
-}
-
-async fn count_objects_json(db: &DatabaseConnection) -> String {
-    use axagent_core::entity::*;
-
-    let conv_count = conversations::Entity::find().count(db).await.unwrap_or(0);
-    let msg_count = messages::Entity::find().count(db).await.unwrap_or(0);
-    let provider_count = providers::Entity::find().count(db).await.unwrap_or(0);
-
-    serde_json::json!({
-        "conversations": conv_count,
-        "messages": msg_count,
-        "providers": provider_count,
-    })
-    .to_string()
 }
 
 async fn cleanup_remote_backups(client: &WebDavClient, max_per_host: u32) {
@@ -484,6 +536,7 @@ async fn record_webdav_sync_status(db: &DatabaseConnection, status: &str) {
 }
 
 pub(crate) fn spawn_webdav_sync_task(
+    app: tauri::AppHandle,
     db: DatabaseConnection,
     master_key: [u8; 32],
     app_data_dir: std::path::PathBuf,
@@ -491,6 +544,7 @@ pub(crate) fn spawn_webdav_sync_task(
     initial_delay_secs: u64,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let app_for_emit = app.clone();
     tokio::spawn(async move {
         let interval = std::time::Duration::from_secs(interval_minutes as u64 * 60);
         // Initial wait (may be shorter if overdue)
@@ -502,9 +556,47 @@ pub(crate) fn spawn_webdav_sync_task(
                     break;
                 }
                 _ = tokio::time::sleep(interval) => {
-                    match do_webdav_backup_impl(&db, &master_key, &app_data_dir).await {
-                        Ok(name) => tracing::info!("WebDAV auto-sync completed: {}", name),
-                        Err(e) => tracing::warn!("WebDAV auto-sync failed: {}", e),
+                    // 读取 notify_backup 设置（gated emit）
+                    let notify = settings_repo::get_settings(&db)
+                        .await
+                        .map(|s| s.notify_backup)
+                        .unwrap_or(true);
+
+                    // 用 catch_unwind 包裹单次同步执行体；panic 不会杀死整个周期任务
+                    let result = AssertUnwindSafe(async {
+                        match do_webdav_backup_impl(&db, &master_key, &app_data_dir).await {
+                            Ok(name) => {
+                                tracing::info!("WebDAV auto-sync completed: {}", name);
+                                if notify {
+                                    let _ = app_for_emit.emit("webdav-sync-completed", serde_json::json!({
+                                        "success": true,
+                                        "name": name,
+                                    }));
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!("WebDAV auto-sync failed: {}", e);
+                                if notify {
+                                    let _ = app_for_emit.emit("webdav-sync-completed", serde_json::json!({
+                                        "success": false,
+                                        "error": e.to_string(),
+                                    }));
+                                }
+                            },
+                        }
+                    })
+                    .catch_unwind()
+                    .await;
+
+                    if let Err(p) = result {
+                        tracing::error!(
+                            "[webdav_sync] PANIC 在一次周期同步执行中: {}",
+                            panic_message(&p)
+                        );
+                        let _ = app_for_emit.emit("webdav-sync-completed", serde_json::json!({
+                            "success": false,
+                            "error": "Internal panic during WebDAV sync",
+                        }));
                     }
                 }
             }
@@ -519,7 +611,7 @@ mod tests {
     #[test]
     fn restore_cleanup_removes_tracked_safety_key_files() {
         let temp_root = std::env::temp_dir()
-            .join(format!("axagent-webdav-restore-cleanup-{}", axagent_core::utils::gen_id()));
+            .join(format!("axagent-webdav-restore-cleanup-{}", axagent_kit::utils::gen_id()));
         std::fs::create_dir_all(&temp_root).expect("create temp root");
         let safety_key = temp_root.join("_pre_webdav_restore_safety.key");
         std::fs::write(&safety_key, b"secret").expect("write safety key");
@@ -542,18 +634,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp_root = std::env::temp_dir()
-            .join(format!("axagent-webdav-restore-perms-{}", axagent_core::utils::gen_id()));
+            .join(format!("axagent-webdav-restore-perms-{}", axagent_kit::utils::gen_id()));
         std::fs::create_dir_all(&temp_root).expect("create temp root");
         let safety_key = temp_root.join("_pre_webdav_restore_safety.key");
         std::fs::write(&safety_key, b"secret").expect("write safety key");
         std::fs::set_permissions(&safety_key, std::fs::Permissions::from_mode(0o600))
             .expect("set permissions");
 
-        let mode = std::fs::metadata(&safety_key)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = std::fs::metadata(&safety_key).expect("metadata").permissions().mode() & 0o777;
 
         assert_eq!(mode, 0o600, "safety key backups must be owner-readable only");
         let _ = std::fs::remove_dir_all(&temp_root);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
-use axagent_core::repo::agent_profile;
+use crate::commands::error::{CommandError, ErrorCategory};
+use axagent_dao::repo::agent_profile;
 use axagent_harness::types::{AgentProfile, CreateAgentProfileInput, UpdateAgentProfileInput};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
@@ -20,9 +21,9 @@ pub async fn list_agent_profiles(
     source: Option<String>,
 ) -> Result<Vec<AgentProfile>, String> {
     let db = app_state.harness.db();
-    agent_profile::list_agent_profiles(db, source.as_deref())
+    Ok(agent_profile::list_agent_profiles(db, source.as_deref())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?)
 }
 
 /// 根据 ID 获取智能体能力集
@@ -32,9 +33,9 @@ pub async fn get_agent_profile(
     id: String,
 ) -> Result<AgentProfile, String> {
     let db = app_state.harness.db();
-    agent_profile::get_agent_profile(db, &id)
+    Ok(agent_profile::get_agent_profile(db, &id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?)
 }
 
 /// 创建新的智能体能力集
@@ -44,10 +45,10 @@ pub async fn create_agent_profile(
     input: CreateAgentProfileInput,
 ) -> Result<AgentProfile, String> {
     let db = app_state.harness.db();
-    let id = format!("custom-{}", axagent_core::utils::now_ts());
+    let id = format!("custom-{}", axagent_kit::utils::now_ts());
 
     let tags = input.tags.unwrap_or_default();
-    agent_profile::upsert_agent_profile(
+    Ok(agent_profile::upsert_agent_profile(
         db,
         &id,
         &input.name,
@@ -69,7 +70,7 @@ pub async fn create_agent_profile(
         None, // expert_id is set via import or manual binding
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?)
 }
 
 /// 更新智能体能力集
@@ -80,7 +81,7 @@ pub async fn update_agent_profile(
     input: UpdateAgentProfileInput,
 ) -> Result<AgentProfile, String> {
     let db = app_state.harness.db();
-    agent_profile::update_agent_profile(
+    Ok(agent_profile::update_agent_profile(
         db,
         &id,
         input.name.as_deref(),
@@ -92,7 +93,7 @@ pub async fn update_agent_profile(
         input.is_enabled,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?)
 }
 
 /// 删除智能体能力集
@@ -102,9 +103,9 @@ pub async fn delete_agent_profile(
     id: String,
 ) -> Result<(), String> {
     let db = app_state.harness.db();
-    agent_profile::delete_agent_profile(db, &id)
+    Ok(agent_profile::delete_agent_profile(db, &id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?)
 }
 
 /// 从 agency_experts 导入到 agent_profiles（兼容导入）
@@ -116,11 +117,11 @@ pub async fn import_agent_profiles_from_agency(
     let mut count = 0u32;
     let mut errors = Vec::new();
 
-    let rows = axagent_core::entity::agency_experts::Entity::find()
-        .filter(axagent_core::entity::agency_experts::Column::IsEnabled.eq(1))
+    let rows = axagent_entities::agency_experts::Entity::find()
+        .filter(axagent_entities::agency_experts::Column::IsEnabled.eq(1))
         .all(db)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CommandError::from_error(e, ErrorCategory::Unrecoverable))?;
 
     for row in rows {
         let agent_profile_id = row.id.clone();
@@ -180,15 +181,12 @@ pub async fn ensure_agent_profile(
     let db = app_state.harness.db();
 
     // 已存在则直接返回
-    if axagent_core::repo::agent_profile::get_agent_profile(db, &id)
-        .await
-        .is_ok()
-    {
+    if axagent_dao::repo::agent_profile::get_agent_profile(db, &id).await.is_ok() {
         return Ok(id);
     }
 
     // 创建最小 profile
-    axagent_core::repo::agent_profile::create_agent_profile(
+    axagent_dao::repo::agent_profile::create_agent_profile(
         db,
         &id,
         &name,
@@ -205,14 +203,14 @@ pub async fn ensure_agent_profile(
     // 如果有 expert_id，设置绑定
     if let Some(ref eid) = expert_id {
         use sea_orm::{ActiveModelTrait, EntityTrait, Set};
-        if let Some(row) = axagent_core::entity::agent_profiles::Entity::find_by_id(&id)
+        if let Some(row) = axagent_entities::agent_profiles::Entity::find_by_id(&id)
             .one(db)
             .await
             .map_err(|e| e.to_string())?
         {
-            let mut am: axagent_core::entity::agent_profiles::ActiveModel = row.into();
+            let mut am: axagent_entities::agent_profiles::ActiveModel = row.into();
             am.expert_id = Set(Some(eid.clone()));
-            am.updated_at = Set(axagent_core::utils::now_ts());
+            am.updated_at = Set(axagent_kit::utils::now_ts());
             am.update(db).await.map_err(|e| e.to_string())?;
         }
     }

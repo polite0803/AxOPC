@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-/* eslint-disable react-hooks/refs, react-refresh/only-export-components */
-// 本文件大量使用 refs 做渲染时缓存，React Compiler 规则与之冲突，主动禁用。
+// 本文件使用状态变量做渲染时缓存
 
 // Local message types (replacing @ant-design/x Bubble)
 import { type CSSProperties, type ReactNode } from "react";
@@ -120,6 +119,7 @@ import { ModelSelector } from "./ModelSelector";
 import { ModelTags } from "./ModelTags";
 import { LayoutSwitcher, MultiModelDisplay, type MultiModelDisplayMode } from "./MultiModelDisplay";
 import { PermissionCard } from "./PermissionCard";
+import { ToolCallBlockView } from "./ToolCallBlockView";
 import { ToolCallCard } from "./ToolCallCard";
 import { buildAssistantDisplayContent, shouldHideAssistantBubble } from "./toolCallDisplay";
 import { TopicGroupDivider } from "./TopicGroupDivider";
@@ -620,14 +620,32 @@ export function useChatViewMessages({
 
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [summaryModalText, setSummaryModalText] = useState("");
-  const contentRendererMessageIdsRef = useRef<Set<string>>(new Set());
+
+  // ── AI 消息折叠状态 ──
+  const [collapsedAiIds, setCollapsedAiIds] = useState<Record<string, boolean>>({});
+  const prevStreamingRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const prev = prevStreamingRef.current;
+    const curr = streamingMessageId;
+    if (prev === curr) { return; }
+    prevStreamingRef.current = curr;
+
+    setCollapsedAiIds((prevMap) => {
+      const next = { ...prevMap };
+      if (prev) { next[prev] = true; }
+      if (curr) { delete next[curr]; }
+      return next;
+    });
+  }, [streamingMessageId]);
+  const [contentRendererMessageIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!streaming || !streamingMessageId) {
       return;
     }
-    contentRendererMessageIdsRef.current.add(streamingMessageId);
-  }, [streaming, streamingMessageId]);
+    contentRendererMessageIds.add(streamingMessageId);
+  }, [streaming, streamingMessageId, contentRendererMessageIds]);
 
   const activeMessages = useMemo(
     () => messages.filter((msg) => msg.is_active !== false),
@@ -672,14 +690,14 @@ export function useChatViewMessages({
     return result;
   }, [messages]);
 
-  const multiModelVersionsRef = useRef<Map<string, Message[]>>(new Map());
+  const [multiModelVersions] = useState<Map<string, Message[]>>(() => new Map());
   const prevConvIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (prevConvIdRef.current !== undefined && prevConvIdRef.current !== activeConversationId) {
-      multiModelVersionsRef.current.clear();
+      multiModelVersions.clear();
     }
     prevConvIdRef.current = activeConversationId ?? undefined;
-  }, [activeConversationId]);
+  }, [activeConversationId, multiModelVersions]);
 
   const [displayModeOverrides, setDisplayModeOverrides] = useState<
     Map<string, MultiModelDisplayMode>
@@ -696,12 +714,12 @@ export function useChatViewMessages({
   );
   const handleMultiModelDetected = useCallback(
     (parentMsgId: string, versions: Message[]) => {
-      const hadCached = multiModelVersionsRef.current.has(parentMsgId);
+      const hadCached = multiModelVersions.has(parentMsgId);
       const stillMultiModel = hasMultipleModelVersions(versions);
       if (stillMultiModel) {
-        multiModelVersionsRef.current.set(parentMsgId, versions);
+        multiModelVersions.set(parentMsgId, versions);
       } else {
-        multiModelVersionsRef.current.delete(parentMsgId);
+        multiModelVersions.delete(parentMsgId);
       }
       if (
         hadCached !== stillMultiModel
@@ -710,7 +728,7 @@ export function useChatViewMessages({
         setDisplayModeOverrides((prev) => new Map(prev));
       }
     },
-    [multiModelResponseParents],
+    [multiModelResponseParents, multiModelVersions],
   );
 
   const userSearchContentById = useMemo(() => {
@@ -723,11 +741,11 @@ export function useChatViewMessages({
     return next;
   }, [activeMessages]);
 
-  const bubbleItemCacheRef = useRef<
+  const [bubbleItemCache] = useState<
     Map<string, { signature: string; item: BubbleItemType }>
-  >(new Map());
+  >(() => new Map());
   const bubbleItems: BubbleItemType[] = useMemo(() => {
-    const cache = bubbleItemCacheRef.current;
+    const cache = bubbleItemCache;
     const nextCache = new Map<
       string,
       { signature: string; item: BubbleItemType }
@@ -819,7 +837,7 @@ export function useChatViewMessages({
       }
 
       const stableKey = msg.parent_message_id
-        ? `ai:${msg.parent_message_id}`
+        ? `ai:${msg.parent_message_id}:${msg.id}`
         : msg.id;
       if (nextCache.has(stableKey)) {
         continue;
@@ -833,11 +851,15 @@ export function useChatViewMessages({
       nextItems.push(item);
     }
 
-    bubbleItemCacheRef.current = nextCache;
+    cache.clear();
+    for (const [key, value] of nextCache) {
+      cache.set(key, value);
+    }
     return nextItems;
-  }, [activeMessages, thinkingActiveMessageIds, userSearchContentById]);
+  }, [activeMessages, thinkingActiveMessageIds, userSearchContentById, bubbleItemCache]);
 
   const [expertSwitchBubble, setExpertSwitchBubble] = useState<BubbleItemType | null>(null);
+  const expertSwitchCounterRef = useRef(0);
   useEffect(() => {
     if (!activeConversationId) {
       return;
@@ -850,7 +872,7 @@ export function useChatViewMessages({
     const name = role?.name ?? t("chat.generalAssistant");
     const icon = role?.icon ?? "\uD83E\uDD16";
     setExpertSwitchBubble({
-      key: `__expert-switch__${sw.roleId}__${Date.now()}`,
+      key: `__expert-switch__${sw.roleId}__${++expertSwitchCounterRef.current}`,
       role: "expert-switch",
       content: JSON.stringify({ icon, name: t("chat.switchedTo", { name }) }),
       variant: "borderless" as const,
@@ -923,16 +945,16 @@ export function useChatViewMessages({
   ]);
 
   const visibleBubbleItems = useMemo(() => {
-    return allBubbleItems;
+    return [...allBubbleItems].reverse();
   }, [allBubbleItems]);
 
   const hiddenEarlierCount = 0;
 
-  const aiContentNodesCacheRef = useRef<
+  const [aiContentNodesCache] = useState<
     Map<string, { content: string; nodes: ChatMarkdownNode[] }>
-  >(new Map());
+  >(() => new Map());
   const aiContentNodesById = useMemo(() => {
-    const cache = aiContentNodesCacheRef.current;
+    const cache = aiContentNodesCache;
     const next = new Map<string, ChatMarkdownNode[]>();
     for (const item of bubbleItems) {
       if (item.role !== "ai" || typeof item.content !== "string") {
@@ -945,7 +967,7 @@ export function useChatViewMessages({
       }
       const shouldRenderFromContent = shouldRenderAssistantMarkdownFromContent(
         streaming && msg?.id === streamingMessageId,
-        Boolean(msg?.id && contentRendererMessageIdsRef.current.has(msg.id)),
+        Boolean(msg?.id && contentRendererMessageIds.has(msg.id)),
       );
       if (shouldRenderFromContent) {
         continue;
@@ -978,11 +1000,21 @@ export function useChatViewMessages({
     messageById,
     streaming,
     streamingMessageId,
+    aiContentNodesCache,
+    contentRendererMessageIds,
   ]);
 
   const formatTime = useCallback((ts: number) => {
     const d = new Date(ts);
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    const now = new Date();
+    const isToday = d.getFullYear() === now.getFullYear()
+      && d.getMonth() === now.getMonth()
+      && d.getDate() === now.getDate();
+    const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    if (isToday) {
+      return timeStr;
+    }
+    return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${timeStr}`;
   }, []);
 
   const getModelDisplayInfo = useCallback(
@@ -1011,9 +1043,9 @@ export function useChatViewMessages({
     } => {
       switch (bubbleStyle) {
         case "compact":
-          return { variant: "borderless" };
+          return { variant: "borderless", style: { borderLeft: "2px solid var(--color-primary)", padding: "4px 8px" } };
         case "minimal":
-          return { variant: "borderless", style: { padding: "4px 8px" } };
+          return { variant: "borderless", style: { padding: "4px 8px", borderLeft: "2px solid var(--color-primary)" } };
         case "modern":
         default:
           return { variant: isUser ? "shadow" : "outlined" };
@@ -1319,7 +1351,7 @@ export function useChatViewMessages({
       const isStreaming = streaming && msg?.id === streamingMessageId;
       const shouldRenderFromContent = shouldRenderAssistantMarkdownFromContent(
         isStreaming,
-        Boolean(msg?.id && contentRendererMessageIdsRef.current.has(msg.id)),
+        Boolean(msg?.id && contentRendererMessageIds.has(msg.id)),
       );
       const assistantCopyText = stripAxAgentTags(
         msg?.content
@@ -1339,7 +1371,7 @@ export function useChatViewMessages({
       const parentId = msg?.parent_message_id;
       const hasMultiModels = !!parentId
         && (multiModelResponseParents.has(parentId)
-          || multiModelVersionsRef.current.has(parentId));
+          || multiModelVersions.has(parentId));
       const effectiveDisplayMode: MultiModelDisplayMode = hasMultiModels
         ? (displayModeOverrides.get(parentId)
           ?? settings.multi_model_display_mode
@@ -1398,7 +1430,7 @@ export function useChatViewMessages({
           }
 
           if (isNonTabsMultiModel && parentId && activeConversationId) {
-            const refVersions = multiModelVersionsRef.current.get(parentId);
+            const refVersions = multiModelVersions.get(parentId);
             const storeVersions = messages.filter(
               (m) => m.parent_message_id === parentId && m.role === "assistant",
             );
@@ -1419,37 +1451,31 @@ export function useChatViewMessages({
                   multiModelDoneMessageIds={multiModelDoneMessageIds}
                   getModelDisplayInfo={getModelDisplayInfo}
                   renderContent={(vMsg, isVersionStreaming) => (
-                    <AssistantMarkdown
-                      content={buildAssistantDisplayContent(
-                        vMsg,
-                        activeMessages,
-                      )}
-                      isDarkMode={isDarkMode}
-                      isStreaming={isVersionStreaming}
-                      codeBlockDarkTheme={codeBlockDarkTheme}
-                      codeBlockLightTheme={codeBlockLightTheme}
-                      codeBlockThemes={codeBlockThemes}
-                      codeFontFamily={settings.code_font_family || undefined}
-                    />
+                    <>
+                      <AssistantMarkdown
+                        content={buildAssistantDisplayContent(
+                          vMsg,
+                          activeMessages,
+                        )}
+                        isDarkMode={isDarkMode}
+                        isStreaming={isVersionStreaming}
+                        codeBlockDarkTheme={codeBlockDarkTheme}
+                        codeBlockLightTheme={codeBlockLightTheme}
+                        codeBlockThemes={codeBlockThemes}
+                        codeFontFamily={settings.code_font_family || undefined}
+                      />
+                      {vMsg?.blocks
+                        && vMsg.blocks.some((b) => b.type === "tool_use")
+                        && !isVersionStreaming
+                        && <ToolCallBlockView blocks={vMsg.blocks} />}
+                    </>
                   )}
                 />
               </>
             );
           }
 
-          if (isMultiModelMsg && rawBubbleLoading) {
-            return (
-              <>
-                {msgMarker}
-                <span className="axagent-streaming-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-              </>
-            );
-          }
-
+          // Compute agent permissions/askUsers early for unified loading decision
           const isAgentMode = activeConversation?.mode === "agent";
           const msgPermissions = isAgentMode && msg && activeConversationId
             ? Object.values(agentPendingPermissions).filter(
@@ -1470,12 +1496,8 @@ export function useChatViewMessages({
             )
             : [];
 
-          if (
-            isAgentMsg
-            && rawBubbleLoading
-            && msgPermissions.length === 0
-            && msgAskUsers.length === 0
-          ) {
+          // Unified loading dots: show unless Agent mode has pending permissions/askUsers
+          if (rawBubbleLoading && (!isAgentMsg || (msgPermissions.length === 0 && msgAskUsers.length === 0))) {
             return (
               <>
                 {msgMarker}
@@ -1488,19 +1510,63 @@ export function useChatViewMessages({
             );
           }
 
+          // ── AI 消息折叠 ──
+          const msgId = msg?.id;
+          const isCollapsed = !!msgId && !isStreaming && collapsedAiIds[msgId];
+
+          const handleToggleCollapse = () => {
+            if (!msgId) { return; }
+            setCollapsedAiIds((prev) => {
+              const next = { ...prev };
+              if (next[msgId]) {
+                delete next[msgId];
+              } else {
+                next[msgId] = true;
+              }
+              return next;
+            });
+          };
+
+          const handleExpand = () => {
+            if (!msgId) { return; }
+            setCollapsedAiIds((prev) => {
+              const next = { ...prev };
+              delete next[msgId];
+              return next;
+            });
+          };
+
           return (
             <>
               {msgMarker}
-              <AssistantMarkdown
-                content={text}
-                nodes={parsedNodes}
-                isDarkMode={isDarkMode}
-                isStreaming={isStreaming}
-                codeBlockDarkTheme={codeBlockDarkTheme}
-                codeBlockLightTheme={codeBlockLightTheme}
-                codeBlockThemes={codeBlockThemes}
-                codeFontFamily={settings.code_font_family || undefined}
-              />
+              <div className={`ai-content-wrapper${isCollapsed ? " ai-content-collapsed" : ""}`}>
+                <AssistantMarkdown
+                  content={text}
+                  nodes={parsedNodes}
+                  isDarkMode={isDarkMode}
+                  isStreaming={isStreaming}
+                  codeBlockDarkTheme={codeBlockDarkTheme}
+                  codeBlockLightTheme={codeBlockLightTheme}
+                  codeBlockThemes={codeBlockThemes}
+                  codeFontFamily={settings.code_font_family || undefined}
+                />
+                {isCollapsed && (
+                  <div
+                    className="ai-collapse-overlay"
+                    onClick={handleExpand}
+                  >
+                    <span className="ai-collapse-label">{t("chat.expandMessage")}</span>
+                  </div>
+                )}
+                {!isStreaming && !!msgId && (
+                  <button
+                    className="ai-collapse-toggle"
+                    onClick={handleToggleCollapse}
+                  >
+                    {isCollapsed ? t("common.expand") : t("common.collapse")}
+                  </button>
+                )}
+              </div>
               {msgPermissions.map((pr) => {
                 const resolvedTc = agentToolCalls[pr.toolUseId];
                 const permStatus = resolvedTc?.approvalStatus === "approved"
@@ -1527,6 +1593,10 @@ export function useChatViewMessages({
                   options={ask.options}
                 />
               ))}
+              {/* Persisted tool calls from message blocks */}
+              {msg?.blocks && msg.blocks.some((b) => b.type === "tool_use") && !isStreaming && (
+                <ToolCallBlockView blocks={msg.blocks} />
+              )}
               {isAgentMode
                 && msg
                 && activeConversationId
@@ -1684,6 +1754,8 @@ export function useChatViewMessages({
       codeBlockDarkTheme,
       codeBlockLightTheme,
       codeBlockThemes,
+      collapsedAiIds,
+      contentRendererMessageIds,
       deleteMessage,
       displayModeOverrides,
       formatTime,
@@ -1698,8 +1770,10 @@ export function useChatViewMessages({
       multiModelDoneMessageIds,
       multiModelParentId,
       multiModelResponseParents,
+      multiModelVersions,
       renderConvIconForChat,
       settings,
+      setCollapsedAiIds,
       streaming,
       streamingMessageId,
       switchMessageVersion,

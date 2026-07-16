@@ -6,7 +6,7 @@
 //! when available, falling back to inline `smtp_*` fields for backwards compatibility.
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
     transport::smtp::authentication::Credentials,
@@ -38,7 +38,7 @@ struct SmtpConfig {
     tls: bool,
 }
 
-fn resolve_smtp_config(
+async fn resolve_smtp_config(
     ctx: &ExecutionState,
     credential_id: Option<&str>,
     host: Option<&str>,
@@ -55,14 +55,9 @@ fn resolve_smtp_config(
         })?;
         let sc = cm
             .get_smtp_config(cid)
+            .await
             .map_err(|e| NodeError::exec_failed("EMAIL_CREDENTIAL_FAILED", e.to_string()))?;
-        Ok(SmtpConfig {
-            host: sc.host,
-            port: sc.port,
-            user: sc.user,
-            pass: sc.pass,
-            tls: sc.tls,
-        })
+        Ok(SmtpConfig { host: sc.host, port: sc.port, user: sc.user, pass: sc.pass, tls: sc.tls })
     } else {
         let host = host
             .filter(|h| !h.is_empty())
@@ -78,13 +73,7 @@ fn resolve_smtp_config(
         let pass = pass.unwrap_or("").to_string();
         // Default to TLS for port 587, plain for others
         let tls = port == 587;
-        Ok(SmtpConfig {
-            host,
-            port,
-            user,
-            pass,
-            tls,
-        })
+        Ok(SmtpConfig { host, port, user, pass, tls })
     }
 }
 
@@ -111,7 +100,8 @@ impl NodeExecutorTrait for EmailExecutor {
             c.smtp_port,
             c.smtp_user.as_deref(),
             c.smtp_pass.as_deref(),
-        )?;
+        )
+        .await?;
 
         tracing::info!(
             host = %smtp.host,
@@ -177,6 +167,7 @@ impl NodeExecutorTrait for EmailExecutor {
             } else {
                 Some(c.output_var.clone())
             },
+            control: None,
         })
     }
 }

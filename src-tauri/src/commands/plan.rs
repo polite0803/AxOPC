@@ -13,10 +13,11 @@ use crate::app_state::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::provider as provider_err;
 use crate::commands::error_code::workflow as workflow_err;
+use axagent_harness::runtime_types::permissions::PermissionPolicy;
 use axagent_harness::types::{
     ChatContent, ChatMessage, ChatRequest, ChatTool, ChatToolFunction, MessageRole,
-    ProviderProxyConfig,
 };
+use axagent_runtime_core::create_conversation_runtime;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -129,7 +130,7 @@ pub struct Plan {
     pub user_message_id: String,
     pub title: String,
     pub steps: Vec<PlanStep>,
-    pub status: PlanStatus,
+    pub status: FrontendPlanStatus,
     #[serde(rename = "isActive")]
     pub is_active: bool,
     #[serde(rename = "createdUnderStrategy", skip_serializing_if = "Option::is_none")]
@@ -142,7 +143,7 @@ pub struct Plan {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum PlanStatus {
+pub enum FrontendPlanStatus {
     Draft,
     Reviewing,
     Approved,
@@ -233,7 +234,7 @@ async fn generate_plan_via_llm(
     content: &str,
     user_message_id: &str,
 ) -> Result<Plan, String> {
-    use axagent_core::repo::provider::{self, get_active_key};
+    use axagent_dao::repo::provider::{self, get_active_key};
     use axagent_harness::resolve_base_url_for_type;
 
     let db = state.harness.db();
@@ -244,27 +245,24 @@ async fn generate_plan_via_llm(
         .map_err(|e| format!("Failed to load provider: {}", e))?;
 
     // Resolve provider adapter
-    let registry_key = provider_config.provider_type.registry_key();
+    let registry_key = axagent_harness::types::provider_model::provider_registry_key(
+        &provider_config.provider_type,
+    );
 
-    let adapter = state
-        .harness
-        .provider_registry()
-        .get(&registry_key)
-        .ok_or_else(|| {
-            ErrorResponse::err_with_detail(
-                provider_err::ADAPTER_NOT_FOUND,
-                format!("Provider adapter not found for: {}", registry_key),
-            )
-        })?;
+    let adapter = state.harness.provider_registry().get(&registry_key).ok_or_else(|| {
+        ErrorResponse::err_with_detail(
+            provider_err::ADAPTER_NOT_FOUND,
+            format!("Provider adapter not found for: {}", registry_key),
+        )
+    })?;
 
     // Get active key and decrypt
     let key_row = get_active_key(db, provider_id)
         .await
         .map_err(|e| format!("No active provider key: {}", e))?;
 
-    let api_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
-            .map_err(|e| format!("Failed to decrypt provider key: {}", e))?;
+    let api_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        .map_err(|e| format!("Failed to decrypt provider key: {}", e))?;
 
     // Parse proxy config from the provider
     let proxy_config = provider_config.proxy_config.clone();
@@ -326,13 +324,12 @@ async fn generate_plan_via_llm(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
     // Call LLM
-    let response = adapter
-        .chat(&ctx, request)
-        .await
-        .map_err(|e| format!("LLM call failed: {}", e))?;
+    let response =
+        adapter.chat(&ctx, request.into()).await.map_err(|e| format!("LLM call failed: {}", e))?;
 
     // Parse JSON from response
     let plan_json = extract_json_from_text(&response.content).map_err(|e| {
@@ -341,10 +338,7 @@ async fn generate_plan_via_llm(
     })?;
 
     // Validate and build Plan
-    let title = plan_json["title"]
-        .as_str()
-        .unwrap_or("Execution Plan")
-        .to_string();
+    let title = plan_json["title"].as_str().unwrap_or("Execution Plan").to_string();
     let steps_raw = plan_json["steps"]
         .as_array()
         .ok_or_else(|| "Plan response missing 'steps' array".to_string())?;
@@ -363,18 +357,13 @@ async fn generate_plan_via_llm(
         .iter()
         .enumerate()
         .map(|(idx, s)| {
-            let temp_id = s["id"]
-                .as_str()
-                .unwrap_or(&format!("step_{}", idx))
-                .to_string();
+            let temp_id = s["id"].as_str().unwrap_or(&format!("step_{}", idx)).to_string();
             let uuid = Uuid::new_v4().to_string();
             temp_id_to_uuid.insert(temp_id, uuid.clone());
 
-            let tools = s["estimatedTools"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            });
+            let tools = s["estimatedTools"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect());
             PlanStep {
                 id: uuid,
                 title: s["title"].as_str().unwrap_or("Unnamed Step").to_string(),
@@ -413,7 +402,7 @@ async fn generate_plan_via_llm(
         user_message_id: user_message_id.to_string(),
         title,
         steps,
-        status: PlanStatus::Reviewing,
+        status: FrontendPlanStatus::Reviewing,
         is_active: true,
         created_under_strategy: Some("plan".to_string()),
         created_at: now,
@@ -423,7 +412,7 @@ async fn generate_plan_via_llm(
 
 /// Extract JSON from LLM response text, stripping markdown code fences if present.
 fn extract_json_from_text(text: &str) -> Result<Value, String> {
-    use axagent_core::extract_json_from_llm_response;
+    use axagent_kit::utils::extract_json_from_llm_response;
 
     let text = text.trim();
     let extracted = extract_json_from_llm_response(text);
@@ -485,7 +474,7 @@ async fn build_agent_context(
 
     let db = state.harness.db();
 
-    let prov = axagent_core::repo::provider::get_provider(db, provider_id)
+    let prov = axagent_dao::repo::provider::get_provider(db, provider_id)
         .await
         .map_err(|e| format!("Failed to load provider: {}", e))?;
 
@@ -495,12 +484,10 @@ async fn build_agent_context(
         .find(|k| k.enabled)
         .ok_or_else(|| "No active API key for provider".to_string())?;
 
-    let api_key = axagent_core::crypto::decrypt_key(&key.key_encrypted, state.harness.master_key())
+    let api_key = axagent_crypto::decrypt_key(&key.key_encrypted, state.harness.master_key())
         .map_err(|e| e.to_string())?;
 
-    let settings = axagent_core::repo::settings::get_settings(db)
-        .await
-        .unwrap_or_default();
+    let settings = axagent_dao::repo::settings::get_settings(db).await.unwrap_or_default();
 
     let ctx = axagent_harness::ProviderRequestContext {
         api_key,
@@ -508,42 +495,23 @@ async fn build_agent_context(
         provider_id: prov.id.clone(),
         base_url: Some(resolve_base_url_for_type(&prov.api_host, &prov.provider_type)),
         api_path: prov.api_path.clone(),
-        proxy_config: ProviderProxyConfig::resolve(&prov.proxy_config, &settings),
-        custom_headers: prov
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        proxy_config: axagent_harness::types::provider_model::resolve_provider_proxy(
+            &prov.proxy_config,
+            &settings,
+        ),
+        custom_headers: prov.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
         store_response: None,
     };
 
-    let adapter: Arc<dyn ProviderAdapter> = match prov.provider_type {
-        axagent_harness::types::ProviderType::OpenAI => {
-            Arc::new(axagent_providers::openai::OpenAIAdapter::new())
-        },
-        axagent_harness::types::ProviderType::OpenAIResponses => {
-            Arc::new(axagent_providers::openai_responses::OpenAIResponsesAdapter::new())
-        },
-        axagent_harness::types::ProviderType::Anthropic => {
-            Arc::new(axagent_providers::anthropic::AnthropicAdapter::new())
-        },
-        axagent_harness::types::ProviderType::Gemini => {
-            Arc::new(axagent_providers::gemini::GeminiAdapter::new())
-        },
-        axagent_harness::types::ProviderType::OpenClaw => {
-            Arc::new(axagent_providers::openclaw::OpenClawAdapter::new())
-        },
-        axagent_harness::types::ProviderType::Hermes => {
-            Arc::new(axagent_providers::hermes::HermesAdapter::new())
-        },
-        axagent_harness::types::ProviderType::Ollama => {
-            Arc::new(axagent_providers::ollama::OllamaAdapter::new())
-        },
-    };
+    let adapter: Arc<dyn ProviderAdapter> =
+        state.harness.get_adapter_for_provider(&prov).await.ok_or_else(|| {
+            format!("No adapter available for provider type {:?}", prov.provider_type)
+        })?;
 
-    let conversation = axagent_core::repo::conversation::get_conversation(db, conversation_id)
+    let conversation = axagent_dao::repo::conversation::get_conversation(db, conversation_id)
         .await
         .map_err(|e| format!("Failed to load conversation: {}", e))?;
 
@@ -565,19 +533,17 @@ async fn build_step_tools(
     let mut chat_tools: Vec<ChatTool> = Vec::new();
 
     for server_id in &agent_ctx.enabled_mcp_server_ids {
-        let server = match axagent_core::repo::mcp_server::get_mcp_server(db, server_id).await {
+        let server = match axagent_dao::repo::mcp_server::get_mcp_server(db, server_id).await {
             Ok(s) => s,
             Err(_) => continue,
         };
 
         if let Ok(descriptors) =
-            axagent_core::repo::mcp_server::list_tools_for_server(db, server_id).await
+            axagent_dao::repo::mcp_server::list_tools_for_server(db, server_id).await
         {
             for td in descriptors {
-                let parameters: Option<Value> = td
-                    .input_schema_json
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str(s).ok());
+                let parameters: Option<Value> =
+                    td.input_schema_json.as_ref().and_then(|s| serde_json::from_str(s).ok());
 
                 chat_tools.push(ChatTool {
                     r#type: "function".to_string(),
@@ -683,17 +649,23 @@ async fn execute_step_with_agent(
     // Build fresh api_client + tool_registry for this step
     let (api_client, tool_registry) = build_step_tools(agent_ctx, state.harness.db()).await;
 
+    // Build runtime via factory
+    let runtime = create_conversation_runtime(
+        session.session().clone(),
+        Box::new(api_client),
+        Box::new(tool_registry),
+        PermissionPolicy::new(axagent_runtime::PermissionMode::Prompt),
+        system_prompt,
+    );
+
     let result = session_manager
         .run_turn_with_tools(
             &session_id,
             format!("Execute this plan step: {}\n\nContext: {}", step.title, step.description),
-            api_client,
-            tool_registry,
-            system_prompt,
+            runtime,
             conversation_id.to_string(),
-            axagent_runtime::PermissionMode::Prompt,
-            state.agent_prompters.clone(),
             None,
+            state.agent_prompters.clone(),
         )
         .await;
 
@@ -774,12 +746,12 @@ pub async fn plan_generate(
 
     // Load conversation to get provider/model info
     let conversation =
-        axagent_core::repo::conversation::get_conversation(db, &request.conversation_id)
+        axagent_dao::repo::conversation::get_conversation(db, &request.conversation_id)
             .await
             .map_err(|e| format!("Conversation not found: {}", e))?;
 
     // Find the latest user message for this conversation
-    let messages = axagent_core::repo::message::list_messages(db, &request.conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(db, &request.conversation_id)
         .await
         .map_err(|e| format!("Failed to get messages: {}", e))?;
 
@@ -791,15 +763,15 @@ pub async fn plan_generate(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     // Deactivate any existing active plans for this conversation
-    let existing_active = axagent_core::entity::plans::Entity::find()
-        .filter(axagent_core::entity::plans::Column::ConversationId.eq(&request.conversation_id))
-        .filter(axagent_core::entity::plans::Column::IsActive.eq(1))
+    let existing_active = axagent_entities::plans::Entity::find()
+        .filter(axagent_entities::plans::Column::ConversationId.eq(&request.conversation_id))
+        .filter(axagent_entities::plans::Column::IsActive.eq(1))
         .all(db)
         .await
         .unwrap_or_default();
 
     for plan in existing_active {
-        let mut am: axagent_core::entity::plans::ActiveModel = plan.into();
+        let mut am: axagent_entities::plans::ActiveModel = plan.into();
         am.is_active = Set(0);
         am.update(db).await.ok();
     }
@@ -819,7 +791,7 @@ pub async fn plan_generate(
     let steps_json = serde_json::to_string(&plan.steps)
         .map_err(|e| format!("Failed to serialize steps: {}", e))?;
 
-    let plan_entity = axagent_core::entity::plans::ActiveModel {
+    let plan_entity = axagent_entities::plans::ActiveModel {
         id: Set(plan.id.clone()),
         conversation_id: Set(plan.conversation_id.clone()),
         user_message_id: Set(plan.user_message_id.clone()),
@@ -833,7 +805,7 @@ pub async fn plan_generate(
         updated_at: Set(plan.updated_at),
     };
 
-    axagent_core::entity::plans::Entity::insert(plan_entity)
+    axagent_entities::plans::Entity::insert(plan_entity)
         .exec(db)
         .await
         .map_err(|e| format!("Failed to save plan: {}", e))?;
@@ -841,10 +813,7 @@ pub async fn plan_generate(
     // Emit plan-generated event
     let _ = app.emit(
         "plan-generated",
-        PlanGeneratedEvent {
-            conversation_id: request.conversation_id.clone(),
-            plan: plan.clone(),
-        },
+        PlanGeneratedEvent { conversation_id: request.conversation_id.clone(), plan: plan.clone() },
     );
 
     Ok(plan)
@@ -860,7 +829,7 @@ pub async fn plan_execute(
     let db = state.harness.db();
 
     // Load plan from database
-    let plan_row = axagent_core::entity::plans::Entity::find_by_id(&request.plan_id)
+    let plan_row = axagent_entities::plans::Entity::find_by_id(&request.plan_id)
         .one(db)
         .await
         .map_err(|e| format!("Failed to load plan: {}", e))?
@@ -883,12 +852,10 @@ pub async fn plan_execute(
     }
 
     // Update plan status to executing
-    let mut am: axagent_core::entity::plans::ActiveModel = plan_row.clone().into();
+    let mut am: axagent_entities::plans::ActiveModel = plan_row.clone().into();
     am.status = Set("executing".to_string());
     am.updated_at = Set(chrono::Utc::now().timestamp_millis());
-    am.update(db)
-        .await
-        .map_err(|e| format!("Failed to update plan: {}", e))?;
+    am.update(db).await.map_err(|e| format!("Failed to update plan: {}", e))?;
 
     // Parse steps
     let steps: Vec<PlanStep> = serde_json::from_str(&plan_row.steps_json)
@@ -899,15 +866,12 @@ pub async fn plan_execute(
         steps.iter().filter(|s| step_ids.contains(&s.id)).collect()
     } else {
         // Only execute explicitly approved steps — pending steps need user approval first
-        steps
-            .iter()
-            .filter(|s| s.status == PlanStepStatus::Approved)
-            .collect()
+        steps.iter().filter(|s| s.status == PlanStepStatus::Approved).collect()
     };
 
     if steps_to_run.is_empty() {
         // No steps to execute — mark as completed
-        let mut am: axagent_core::entity::plans::ActiveModel = plan_row.into();
+        let mut am: axagent_entities::plans::ActiveModel = plan_row.into();
         am.status = Set("completed".to_string());
         am.updated_at = Set(chrono::Utc::now().timestamp_millis());
         am.update(db).await.ok();
@@ -925,7 +889,7 @@ pub async fn plan_execute(
 
     // Load conversation for provider/model info
     let conversation =
-        axagent_core::repo::conversation::get_conversation(db, &request.conversation_id)
+        axagent_dao::repo::conversation::get_conversation(db, &request.conversation_id)
             .await
             .map_err(|e| format!("Failed to load conversation: {}", e))?;
 
@@ -941,17 +905,14 @@ pub async fn plan_execute(
     let mut step_results: Vec<(String, String)> = Vec::new(); // (step_id, result)
 
     // Check if workflow engine is available for DAG execution
-    let use_dag_execution = state
-        .work_engine
-        .registered_executor_types()
-        .await
-        .contains(&"agent");
+    let use_dag_execution = state.work_engine.registered_executor_types().await.contains(&"agent");
 
     if use_dag_execution {
         // 转换 PlanStep → HierarchicalPlanner Plan → compile_plan_to_dag → WorkEngine 执行
         use axagent_agent::hierarchical_planner::{
-            Phase, PhaseStatus, Plan, PlanStatus, PlannedTask, TaskStatus, compile_plan_to_dag,
+            Phase, PhaseStatus, Plan, PlanStatus, PlannedTask, TaskStatus,
         };
+        use axagent_kit::plan_compiler::compile_plan_to_dag;
 
         let mut phases: Vec<Phase> = Vec::new();
         let mut step_id_to_phase: std::collections::HashMap<String, String> =
@@ -965,9 +926,7 @@ pub async fn plan_execute(
                 .dependencies
                 .as_ref()
                 .map(|deps| {
-                    deps.iter()
-                        .filter_map(|sid| step_id_to_phase.get(sid).cloned())
-                        .collect()
+                    deps.iter().filter_map(|sid| step_id_to_phase.get(sid).cloned()).collect()
                 })
                 .unwrap_or_else(|| {
                     if i > 0 {
@@ -1038,17 +997,10 @@ pub async fn plan_execute(
             result_key_to_step_id.insert(key, step.id.clone());
         }
 
-        match state
-            .work_engine
-            .create_workflow(&wf_name, wf_nodes, wf_edges)
-            .await
-        {
+        match state.work_engine.create_workflow(&wf_name, wf_nodes, wf_edges).await {
             Ok(wf) => {
                 // 注册运行中的工作流，plan_cancel 可据此中断执行
-                RUNNING_PLAN_WORKFLOWS
-                    .lock()
-                    .await
-                    .insert(request.plan_id.clone(), wf.id.clone());
+                RUNNING_PLAN_WORKFLOWS.lock().await.insert(request.plan_id.clone(), wf.id.clone());
 
                 let plan_id = request.plan_id.clone();
                 let conversation_id = request.conversation_id.clone();
@@ -1165,12 +1117,10 @@ pub async fn plan_execute(
     }
     let steps_json = serde_json::to_string(&updated_steps).unwrap_or_default();
 
-    let has_errors = updated_steps
-        .iter()
-        .any(|s| s.status == PlanStepStatus::Error);
+    let has_errors = updated_steps.iter().any(|s| s.status == PlanStepStatus::Error);
     let final_status = if has_errors { "partial" } else { "completed" };
 
-    let mut am2: axagent_core::entity::plans::ActiveModel = plan_row.into();
+    let mut am2: axagent_entities::plans::ActiveModel = plan_row.into();
     am2.steps_json = Set(steps_json);
     am2.status = Set(final_status.to_string());
     am2.updated_at = Set(chrono::Utc::now().timestamp_millis());
@@ -1212,13 +1162,10 @@ pub async fn plan_cancel(
         }
     }
 
-    if let Some(row) = axagent_core::entity::plans::Entity::find_by_id(&request.plan_id)
-        .one(db)
-        .await
-        .ok()
-        .flatten()
+    if let Some(row) =
+        axagent_entities::plans::Entity::find_by_id(&request.plan_id).one(db).await.ok().flatten()
     {
-        let mut am: axagent_core::entity::plans::ActiveModel = row.into();
+        let mut am: axagent_entities::plans::ActiveModel = row.into();
         am.status = Set("cancelled".to_string());
         am.is_active = Set(0);
         am.updated_at = Set(chrono::Utc::now().timestamp_millis());
@@ -1249,15 +1196,15 @@ pub async fn plan_activate(
     let db = state.harness.db();
 
     // Deactivate all other active plans for this conversation
-    let existing = axagent_core::entity::plans::Entity::find()
-        .filter(axagent_core::entity::plans::Column::ConversationId.eq(&request.conversation_id))
-        .filter(axagent_core::entity::plans::Column::IsActive.eq(1))
+    let existing = axagent_entities::plans::Entity::find()
+        .filter(axagent_entities::plans::Column::ConversationId.eq(&request.conversation_id))
+        .filter(axagent_entities::plans::Column::IsActive.eq(1))
         .all(db)
         .await
         .map_err(|e| format!("DB error: {}", e))?;
     for row in &existing {
         if row.id != request.plan_id {
-            let mut am: axagent_core::entity::plans::ActiveModel = row.clone().into();
+            let mut am: axagent_entities::plans::ActiveModel = row.clone().into();
             am.is_active = Set(0);
             am.updated_at = Set(chrono::Utc::now().timestamp_millis());
             am.update(db).await.ok();
@@ -1265,7 +1212,7 @@ pub async fn plan_activate(
     }
 
     // Activate target plan
-    let row = axagent_core::entity::plans::Entity::find_by_id(&request.plan_id)
+    let row = axagent_entities::plans::Entity::find_by_id(&request.plan_id)
         .one(db)
         .await
         .map_err(|e| format!("DB error: {}", e))?
@@ -1276,13 +1223,11 @@ pub async fn plan_activate(
             )
         })?;
 
-    let mut am: axagent_core::entity::plans::ActiveModel = row.clone().into();
+    let mut am: axagent_entities::plans::ActiveModel = row.clone().into();
     am.is_active = Set(1);
     am.status = Set("reviewing".to_string());
     am.updated_at = Set(chrono::Utc::now().timestamp_millis());
-    am.update(db)
-        .await
-        .map_err(|e| format!("DB error: {}", e))?;
+    am.update(db).await.map_err(|e| format!("DB error: {}", e))?;
 
     let steps: Vec<PlanStep> = serde_json::from_str(&row.steps_json).unwrap_or_default();
     Ok(Plan {
@@ -1291,7 +1236,7 @@ pub async fn plan_activate(
         user_message_id: row.user_message_id.clone(),
         title: row.title.clone(),
         steps,
-        status: PlanStatus::Reviewing,
+        status: FrontendPlanStatus::Reviewing,
         is_active: true,
         created_under_strategy: row.created_under_strategy.clone(),
         created_at: row.created_at,
@@ -1307,7 +1252,7 @@ pub async fn plan_get(
 ) -> Result<Option<Plan>, String> {
     let db = state.harness.db();
 
-    let row = axagent_core::entity::plans::Entity::find_by_id(&request.plan_id)
+    let row = axagent_entities::plans::Entity::find_by_id(&request.plan_id)
         .one(db)
         .await
         .map_err(|e| format!("DB error: {}", e))?;
@@ -1316,14 +1261,14 @@ pub async fn plan_get(
         Some(row) => {
             let steps: Vec<PlanStep> = serde_json::from_str(&row.steps_json).unwrap_or_default();
             let status = match row.status.as_str() {
-                "draft" => PlanStatus::Draft,
-                "reviewing" => PlanStatus::Reviewing,
-                "approved" => PlanStatus::Approved,
-                "executing" => PlanStatus::Executing,
-                "completed" => PlanStatus::Completed,
-                "partial" => PlanStatus::Partial,
-                "cancelled" => PlanStatus::Cancelled,
-                _ => PlanStatus::Cancelled,
+                "draft" => FrontendPlanStatus::Draft,
+                "reviewing" => FrontendPlanStatus::Reviewing,
+                "approved" => FrontendPlanStatus::Approved,
+                "executing" => FrontendPlanStatus::Executing,
+                "completed" => FrontendPlanStatus::Completed,
+                "partial" => FrontendPlanStatus::Partial,
+                "cancelled" => FrontendPlanStatus::Cancelled,
+                _ => FrontendPlanStatus::Cancelled,
             };
             Ok(Some(Plan {
                 id: row.id,
@@ -1350,15 +1295,15 @@ pub async fn plan_list(
 ) -> Result<Vec<Plan>, String> {
     let db = state.harness.db();
 
-    let mut query = axagent_core::entity::plans::Entity::find()
-        .filter(axagent_core::entity::plans::Column::ConversationId.eq(&request.conversation_id));
+    let mut query = axagent_entities::plans::Entity::find()
+        .filter(axagent_entities::plans::Column::ConversationId.eq(&request.conversation_id));
 
     if !request.include_completed.unwrap_or(false) {
-        query = query.filter(axagent_core::entity::plans::Column::IsActive.eq(1));
+        query = query.filter(axagent_entities::plans::Column::IsActive.eq(1));
     }
 
     let rows = query
-        .order_by_desc(axagent_core::entity::plans::Column::CreatedAt)
+        .order_by_desc(axagent_entities::plans::Column::CreatedAt)
         .all(db)
         .await
         .map_err(|e| format!("DB error: {}", e))?;
@@ -1368,14 +1313,14 @@ pub async fn plan_list(
         .map(|row| {
             let steps: Vec<PlanStep> = serde_json::from_str(&row.steps_json).unwrap_or_default();
             let status = match row.status.as_str() {
-                "draft" => PlanStatus::Draft,
-                "reviewing" => PlanStatus::Reviewing,
-                "approved" => PlanStatus::Approved,
-                "executing" => PlanStatus::Executing,
-                "completed" => PlanStatus::Completed,
-                "partial" => PlanStatus::Partial,
-                "cancelled" => PlanStatus::Cancelled,
-                _ => PlanStatus::Cancelled,
+                "draft" => FrontendPlanStatus::Draft,
+                "reviewing" => FrontendPlanStatus::Reviewing,
+                "approved" => FrontendPlanStatus::Approved,
+                "executing" => FrontendPlanStatus::Executing,
+                "completed" => FrontendPlanStatus::Completed,
+                "partial" => FrontendPlanStatus::Partial,
+                "cancelled" => FrontendPlanStatus::Cancelled,
+                _ => FrontendPlanStatus::Cancelled,
             };
             Plan {
                 id: row.id,
@@ -1403,7 +1348,7 @@ pub async fn plan_modify_step(
 ) -> Result<Option<Plan>, String> {
     let db = state.harness.db();
 
-    let row = axagent_core::entity::plans::Entity::find_by_id(&request.plan_id)
+    let row = axagent_entities::plans::Entity::find_by_id(&request.plan_id)
         .one(db)
         .await
         .map_err(|e| format!("DB error: {}", e))?
@@ -1437,22 +1382,20 @@ pub async fn plan_modify_step(
         serde_json::to_string(&steps).map_err(|e| format!("Failed to serialize steps: {}", e))?;
 
     let now = chrono::Utc::now().timestamp_millis();
-    let mut am: axagent_core::entity::plans::ActiveModel = row.clone().into();
+    let mut am: axagent_entities::plans::ActiveModel = row.clone().into();
     am.steps_json = Set(steps_json);
     am.updated_at = Set(now);
-    am.update(db)
-        .await
-        .map_err(|e| format!("Failed to update plan: {}", e))?;
+    am.update(db).await.map_err(|e| format!("Failed to update plan: {}", e))?;
 
     let status = match row.status.as_str() {
-        "draft" => PlanStatus::Draft,
-        "reviewing" => PlanStatus::Reviewing,
-        "approved" => PlanStatus::Approved,
-        "executing" => PlanStatus::Executing,
-        "completed" => PlanStatus::Completed,
-        "partial" => PlanStatus::Partial,
-        "cancelled" => PlanStatus::Cancelled,
-        _ => PlanStatus::Cancelled,
+        "draft" => FrontendPlanStatus::Draft,
+        "reviewing" => FrontendPlanStatus::Reviewing,
+        "approved" => FrontendPlanStatus::Approved,
+        "executing" => FrontendPlanStatus::Executing,
+        "completed" => FrontendPlanStatus::Completed,
+        "partial" => FrontendPlanStatus::Partial,
+        "cancelled" => FrontendPlanStatus::Cancelled,
+        _ => FrontendPlanStatus::Cancelled,
     };
 
     Ok(Some(Plan {

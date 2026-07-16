@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 
 use crate::expression_engine::{ExpressionContext, resolve_value_templates};
 
@@ -35,9 +35,7 @@ impl Default for NodeDispatcher {
 
 impl NodeDispatcher {
     pub fn new() -> Self {
-        Self {
-            executors: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        }
+        Self { executors: Arc::new(tokio::sync::RwLock::new(HashMap::new())) }
     }
 
     /// 一次性注册所有内置 executor（异步版本）。
@@ -116,12 +114,7 @@ impl NodeDispatcher {
             let outcome = br_engine.evaluate(node_type, &node_input);
             use axagent_harness::business_rules::RuleEvaluationOutcome;
             match &outcome {
-                RuleEvaluationOutcome::Violation {
-                    rule_name,
-                    action,
-                    reason,
-                    ..
-                } => {
+                RuleEvaluationOutcome::Violation { rule_name, action, reason, .. } => {
                     tracing::warn!(
                         node_id = %node.base_id(),
                         node_type,
@@ -153,9 +146,7 @@ impl NodeDispatcher {
                         },
                     }
                 },
-                RuleEvaluationOutcome::RequiresApproval {
-                    rule_name, reason, ..
-                } => {
+                RuleEvaluationOutcome::RequiresApproval { rule_name, reason, .. } => {
                     tracing::warn!(
                         node_id = %node.base_id(),
                         node_type,
@@ -175,9 +166,7 @@ impl NodeDispatcher {
         let executor = {
             let map = self.executors.read().await;
             map.get(node_type).cloned().unwrap_or_else(|| {
-                map.get("fallback")
-                    .cloned()
-                    .expect("FallbackExecutor must be registered")
+                map.get("fallback").cloned().expect("FallbackExecutor must be registered")
             })
         };
         tracing::info!(
@@ -267,7 +256,7 @@ fn is_business_rule_applicable(node_type: &str) -> bool {
 /// 构建节点输入快照，供业务规则评估使用。
 /// 提取节点配置中的关键字段（工具名、URL、操作类型、金额等）。
 fn build_node_input_snapshot(node: &WorkflowNode, context: &ExecutionState) -> serde_json::Value {
-    use axagent_core::workflow_types::WorkflowNode;
+    use axagent_harness::workflow_types::WorkflowNode;
     let mut map = serde_json::Map::new();
     map.insert("node_id".to_string(), serde_json::json!(node.base_id()));
     map.insert("node_title".to_string(), serde_json::json!(node.base_title()));
@@ -345,6 +334,7 @@ mod tests {
             Ok(NodeOutput {
                 output: serde_json::json!({"node_type": self.node_type_str}),
                 output_var: None,
+                control: None,
             })
         }
     }
@@ -355,10 +345,7 @@ mod tests {
 
     #[test]
     fn register_and_lookup() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let disp = NodeDispatcher::new();
         rt.block_on(disp.register(TestExecutor::new("testExec")));
         assert!(rt.block_on(disp.get_executor("testExec")).is_some());
@@ -367,10 +354,7 @@ mod tests {
 
     #[test]
     fn registered_types_collects_keys() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let disp = NodeDispatcher::new();
         rt.block_on(disp.register(TestExecutor::new("customA")));
         rt.block_on(disp.register(TestExecutor::new("customB")));

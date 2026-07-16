@@ -3,6 +3,7 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::proxy as proxy_err;
+use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::Manager;
 
@@ -39,9 +40,7 @@ pub async fn apply_startup_settings(
     always_on_top: bool,
     close_to_tray: bool,
 ) -> Result<(), String> {
-    window
-        .set_always_on_top(always_on_top)
-        .map_err(|e| e.to_string())?;
+    window.set_always_on_top(always_on_top).map_err(|e| e.to_string())?;
     let state = app.state::<AppState>();
     state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
     Ok(())
@@ -64,23 +63,25 @@ pub async fn get_desktop_capabilities() -> Result<serde_json::Value, String> {
     ]))
 }
 
+#[derive(Debug, Serialize)]
+pub struct DesktopNotificationResult {
+    pub sent: bool,
+    pub method: String, // "native" | "log"
+}
+
 #[tauri::command]
 pub async fn send_desktop_notification(
     app: tauri::AppHandle,
     title: String,
     body: String,
-) -> Result<(), String> {
+) -> Result<DesktopNotificationResult, String> {
     #[cfg(feature = "notification")]
     {
         use tauri_plugin_notification::NotificationExt;
-        match app
-            .notification()
-            .builder()
-            .title(&title)
-            .body(&body)
-            .show()
-        {
-            Ok(()) => return Ok(()),
+        match app.notification().builder().title(&title).body(&body).show() {
+            Ok(()) => {
+                return Ok(DesktopNotificationResult { sent: true, method: "native".to_string() });
+            },
             Err(e) => {
                 tracing::warn!("Native notification failed, falling back to log: {}", e);
             },
@@ -91,7 +92,7 @@ pub async fn send_desktop_notification(
         body = %body,
         "Desktop notification (placeholder — notification plugin not available or failed)"
     );
-    Ok(())
+    Ok(DesktopNotificationResult { sent: false, method: "log".to_string() })
 }
 
 #[tauri::command]
@@ -104,10 +105,18 @@ pub async fn get_window_state() -> Result<serde_json::Value, String> {
     }))
 }
 
+/// SECURITY: 仅在调试构建中开放 DevTools 命令，防止生产环境中通过 IPC 调用打开 DevTools。
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn open_devtools(webview_window: tauri::WebviewWindow) -> Result<(), String> {
     webview_window.open_devtools();
     Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+#[tauri::command]
+pub async fn open_devtools() -> Result<(), String> {
+    Err("DevTools are disabled in release builds".to_string())
 }
 
 #[tauri::command]
@@ -128,9 +137,7 @@ pub async fn test_proxy(
         || proxy_address.starts_with("192.168.")
         || proxy_address.starts_with("169.254.")
         || proxy_address.contains(':')
-        || !proxy_address
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
+        || !proxy_address.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
 
     if !is_private {
         if let Some(second_octet) = proxy_address
@@ -151,12 +158,15 @@ pub async fn test_proxy(
     let addr = format!("{}:{}", proxy_address, proxy_port);
     let start = Instant::now();
 
+    // SECURITY (S2): 脱敏错误信息，防止泄露内网拓扑或内部网络细节。
     match timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
         Ok(Ok(_stream)) => {
             let latency = start.elapsed().as_millis();
             Ok(serde_json::json!({ "ok": true, "latency_ms": latency }))
         },
-        Ok(Err(e)) => Ok(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        Ok(Err(_e)) => {
+            Ok(serde_json::json!({ "ok": false, "error": "Connection refused or failed" }))
+        },
         Err(_) => Ok(serde_json::json!({ "ok": false, "error": "Connection timed out (5s)" })),
     }
 }

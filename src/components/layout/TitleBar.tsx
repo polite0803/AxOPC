@@ -232,7 +232,7 @@ export function TitleBar() {
   const { backupSettings, loadBackupSettings } = useBackupStore();
   const evolutionStatus = useEvolutionStatus();
 
-  const fmtCountdown = (ms: number) => {
+  const fmtCountdown = useCallback((ms: number) => {
     if (ms <= 0) {
       return t("titlebar.now");
     }
@@ -243,11 +243,11 @@ export function TitleBar() {
       return `${h}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
     }
     return `${m}:${s.toString().padStart(2, "0")}`;
-  };
+  }, [t]);
 
   // Fetch backup info on mount and when popover opens
   useEffect(() => {
-    loadBackupSettings();
+    loadBackupSettings().catch(logIpcError("TitleBar: loadBackupSettings"));
 
     invoke<{ lastSyncTime: string | null }>("get_webdav_sync_status")
       .then((s) => {
@@ -493,7 +493,9 @@ export function TitleBar() {
       clearTimeout(dragTimerRef.current);
       dragTimerRef.current = null;
     }
-    invoke("toggle_maximize_window");
+    invoke("toggle_maximize_window").catch((err) => {
+      console.warn("[TitleBar] toggle_maximize_window failed:", err);
+    });
   }, []);
 
   return (
@@ -599,7 +601,9 @@ export function TitleBar() {
                   children: themeMenuItems.map((item) => ({
                     ...item,
                     onClick: () => {
-                      saveSettings({ theme_mode: item.key });
+                      saveSettings({ theme_mode: item.key }).catch(
+                        logIpcError("TitleBar: saveSettings(theme_mode)"),
+                      );
                     },
                   })),
                 },
@@ -608,7 +612,9 @@ export function TitleBar() {
                   ...item,
                   onClick: () => {
                     i18n.changeLanguage(item.key);
-                    saveSettings({ language: item.key });
+                    saveSettings({ language: item.key }).catch(
+                      logIpcError("TitleBar: saveSettings(language)"),
+                    );
                   },
                 })),
               ]}

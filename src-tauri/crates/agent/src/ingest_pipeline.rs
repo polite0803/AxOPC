@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
-use axagent_core::entity::wiki_sources;
-use axagent_core::utils::gen_id;
+use axagent_harness::note_dtos::CreateNoteInput;
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
+use axagent_harness::util_fns::gen_id;
+use axagent_harness::util_fns::truncate_to_char_boundary;
+use axagent_harness::wiki_dtos::{
+    InsertWikiSourceInput, NoteRepository, WikiRepository, WikiSource, WikiSourceRepository,
+};
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum IngestSourceType {
@@ -49,6 +52,8 @@ pub struct IngestSource {
     pub url: Option<String>,
     pub title: Option<String>,
     pub folder_context: Option<String>,
+    /// 如果提供，parse_source 将直接使用此内容而非从文件系统读取
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,16 +153,24 @@ struct IngestCache {
 }
 
 pub struct IngestPipeline {
-    db: Arc<DatabaseConnection>,
+    wiki_repo: Arc<dyn WikiRepository>,
+    wiki_source_repo: Arc<dyn WikiSourceRepository>,
+    note_repo: Arc<dyn NoteRepository>,
     llm_adapter: Option<Arc<dyn ProviderAdapter>>,
     llm_ctx: Option<ProviderRequestContext>,
     llm_model: Option<String>,
 }
 
 impl IngestPipeline {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
+    pub fn new(
+        wiki_repo: Arc<dyn WikiRepository>,
+        wiki_source_repo: Arc<dyn WikiSourceRepository>,
+        note_repo: Arc<dyn NoteRepository>,
+    ) -> Self {
         Self {
-            db,
+            wiki_repo,
+            wiki_source_repo,
+            note_repo,
             llm_adapter: None,
             llm_ctx: None,
             llm_model: None,
@@ -174,6 +187,16 @@ impl IngestPipeline {
         self.llm_ctx = Some(ctx);
         self.llm_model = Some(model);
         self
+    }
+
+    /// Test-only constructor: 使用 harness mock 替代真实 DAO（合规铁律 5）
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self::new(
+            axagent_harness::test_support::empty_wiki_repo(),
+            axagent_harness::test_support::empty_wiki_source_repo(),
+            axagent_harness::test_support::empty_note_repo(),
+        )
     }
 
     pub async fn ingest(
@@ -220,8 +243,7 @@ impl IngestPipeline {
             generated_note_ids = note_ids;
         }
 
-        self.update_cache(wiki_id, &source, &content_hash, &source_record.id)
-            .await?;
+        self.update_cache(wiki_id, &source, &content_hash, &source_record.id).await?;
 
         Ok(IngestResult {
             source_id: source_record.id,
@@ -253,9 +275,7 @@ impl IngestPipeline {
 
         let path = PathBuf::from(&raw_path);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
         }
         fs::write(&path, text).await.map_err(|e| e.to_string())?;
 
@@ -275,26 +295,19 @@ impl IngestPipeline {
             _ => "text/markdown",
         };
 
-        let am = wiki_sources::ActiveModel {
-            id: Set(id.clone()),
-            wiki_id: Set(wiki_id.to_string()),
-            source_type: Set(format!("{:?}", source_type).to_lowercase()),
-            source_path: Set(raw_path.clone()),
-            title: Set(metadata
-                .title
-                .clone()
-                .unwrap_or_else(|| "Untitled".to_string())),
-            mime_type: Set(mime_type.to_string()),
-            size_bytes: Set(0),
-            content_hash: Set(content_hash.clone()),
-            metadata_json: Set(Some(serde_json::to_value(&metadata).unwrap_or_default())),
-            created_at: Set(chrono::Utc::now().timestamp()),
-            updated_at: Set(chrono::Utc::now().timestamp()),
-        };
-
-        am.insert(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        self.wiki_source_repo
+            .insert(InsertWikiSourceInput {
+                id: id.clone(),
+                wiki_id: wiki_id.to_string(),
+                source_type: format!("{:?}", source_type).to_lowercase(),
+                source_path: raw_path.clone(),
+                title: metadata.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                mime_type: mime_type.to_string(),
+                size_bytes: 0,
+                content_hash: content_hash.clone(),
+                metadata_json: Some(serde_json::to_value(&metadata).unwrap_or_default()),
+            })
+            .await?;
 
         let mut pages_generated = 0usize;
         let mut generated_note_ids = Vec::new();
@@ -303,9 +316,8 @@ impl IngestPipeline {
             (&self.llm_adapter, &self.llm_ctx, &self.llm_model)
         {
             let purpose = self.load_purpose(wiki_id).await.ok();
-            let analysis = self
-                .analyze_source(adapter.as_ref(), ctx, model, text, purpose.as_deref())
-                .await?;
+            let analysis =
+                self.analyze_source(adapter.as_ref(), ctx, model, text, purpose.as_deref()).await?;
 
             let (count, note_ids) = self
                 .generate_wiki_pages(
@@ -339,12 +351,11 @@ impl IngestPipeline {
         content: &str,
         purpose: Option<&str>,
     ) -> Result<SourceAnalysis, String> {
-        let purpose_context = purpose
-            .map(|p| format!("\n\n## Wiki Purpose\n{}", p))
-            .unwrap_or_default();
+        let purpose_context =
+            purpose.map(|p| format!("\n\n## Wiki Purpose\n{}", p)).unwrap_or_default();
 
         let truncated = if content.len() > 16000 {
-            format!("{}... [truncated]", &content[..16000])
+            format!("{}... [truncated]", truncate_to_char_boundary(content, 16000))
         } else {
             content.to_string()
         };
@@ -431,14 +442,15 @@ Output ONLY valid JSON inside a ```json fenced code block."#
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        let response = adapter
-            .chat(ctx, request)
+        let llm_config = axagent_harness::LlmCallConfig::default();
+        let response = axagent_harness::execute_llm(adapter, ctx, request, &llm_config)
             .await
             .map_err(|e| format!("Analysis LLM call failed: {}", e))?;
 
-        Self::parse_analysis_json(&response.content)
+        Self::parse_analysis_json(&response.response.content)
     }
 
     fn parse_analysis_json(raw_text: &str) -> Result<SourceAnalysis, String> {
@@ -544,14 +556,15 @@ Each page must be valid JSON inside a ```json fenced code block with these field
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        let response = adapter
-            .chat(ctx, request)
+        let llm_config = axagent_harness::LlmCallConfig::default();
+        let response = axagent_harness::execute_llm(adapter, ctx, request, &llm_config)
             .await
             .map_err(|e| format!("Generation LLM call failed: {}", e))?;
 
-        let pages = self.parse_pages_from_response(&response.content, source_id)?;
+        let pages = self.parse_pages_from_response(&response.response.content, source_id)?;
         let count = pages.len();
 
         let mut note_ids = Vec::new();
@@ -636,23 +649,19 @@ Each page must be valid JSON inside a ```json fenced code block with these field
 
         let file_path = format!("notes/{}/{}.md", dir, slug);
 
-        let wiki = axagent_core::entity::wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| format!("DB error: {}", e))?
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
+            .await?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
         let note_path = std::path::Path::new(&wiki.root_path).join(&file_path);
         if let Some(parent) = note_path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
         }
-        fs::write(&note_path, &page.content)
-            .await
-            .map_err(|e| e.to_string())?;
+        fs::write(&note_path, &page.content).await.map_err(|e| e.to_string())?;
 
-        let input = axagent_core::repo::note::CreateNoteInput {
+        let input = CreateNoteInput {
             vault_id: wiki_id.to_string(),
             title: page.title.clone(),
             file_path: file_path.clone(),
@@ -662,9 +671,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
             source_refs: Some(vec![source_id.to_string()]),
         };
 
-        let note = axagent_core::repo::note::create_note(self.db.as_ref(), input)
-            .await
-            .map_err(|e| format!("Failed to create note: {}", e))?;
+        let note = self.note_repo.create_note(input).await?;
 
         Ok(note.id)
     }
@@ -672,7 +679,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
     fn compute_sha256(&self, content: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(content.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 
     fn cache_path(wiki_id: &str) -> String {
@@ -689,11 +696,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
         if let Ok(data) = tokio::fs::read_to_string(&path).await {
             let cache: IngestCache =
                 serde_json::from_str(&data).unwrap_or(IngestCache { entries: vec![] });
-            if let Some(entry) = cache
-                .entries
-                .iter()
-                .find(|e| e.content_hash == content_hash)
-            {
+            if let Some(entry) = cache.entries.iter().find(|e| e.content_hash == content_hash) {
                 tracing::info!("Cache hit for source: {}", source.path);
                 return Ok(Some(IngestResult {
                     source_id: entry.source_id.clone(),
@@ -732,9 +735,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
             .parent()
             .expect("cache_path always produces a path with a parent directory (~/axagent-notes/{wiki_id}/.cache/)")
             .to_path_buf();
-        fs::create_dir_all(&cache_dir)
-            .await
-            .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&cache_dir).await.map_err(|e| e.to_string())?;
         fs::write(&path, serde_json::to_string_pretty(&cache).map_err(|e| e.to_string())?)
             .await
             .map_err(|e| e.to_string())?;
@@ -743,10 +744,10 @@ Each page must be valid JSON inside a ```json fenced code block with these field
     }
 
     async fn load_purpose(&self, wiki_id: &str) -> Result<String, String> {
-        let wiki = axagent_core::entity::wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| format!("DB error: {}", e))?
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
+            .await?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
         let purpose_path = std::path::Path::new(&wiki.root_path).join("purpose.md");
@@ -760,24 +761,24 @@ Each page must be valid JSON inside a ```json fenced code block with these field
     }
 
     async fn parse_source(&self, source: &IngestSource) -> Result<String, String> {
+        // 如果直接提供了内容，优先使用，避免从文件系统读取
+        if let Some(content) = &source.content {
+            return Ok(content.clone());
+        }
         match source.source_type {
             IngestSourceType::WebArticle => {
                 if let Some(url) = &source.url {
                     self.fetch_web_content(url).await
                 } else {
-                    tokio::fs::read_to_string(&source.path)
-                        .await
-                        .map_err(|e| e.to_string())
+                    tokio::fs::read_to_string(&source.path).await.map_err(|e| e.to_string())
                 }
             },
-            IngestSourceType::RawMarkdown => tokio::fs::read_to_string(&source.path)
-                .await
-                .map_err(|e| e.to_string()),
+            IngestSourceType::RawMarkdown => {
+                tokio::fs::read_to_string(&source.path).await.map_err(|e| e.to_string())
+            },
             IngestSourceType::Pdf => self.extract_pdf_text(&source.path).await,
             IngestSourceType::Docx => self.extract_docx_text(&source.path).await,
-            _ => tokio::fs::read_to_string(&source.path)
-                .await
-                .map_err(|e| e.to_string()),
+            _ => tokio::fs::read_to_string(&source.path).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -854,12 +855,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
             }
         }
 
-        Ok(SourceMetadata {
-            title,
-            author,
-            created_date,
-            page_count: None,
-        })
+        Ok(SourceMetadata { title, author, created_date, page_count: None })
     }
 
     async fn save_to_raw(
@@ -881,9 +877,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
 
         let path = PathBuf::from(&raw_path);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
         }
         fs::write(&path, content).await.map_err(|e| e.to_string())?;
 
@@ -898,7 +892,7 @@ Each page must be valid JSON inside a ```json fenced code block with these field
         metadata: &SourceMetadata,
         _content: &str,
         content_hash: &str,
-    ) -> Result<wiki_sources::Model, String> {
+    ) -> Result<WikiSource, String> {
         let id = gen_id();
         let mime_type = match source.source_type {
             IngestSourceType::Pdf => "application/pdf",
@@ -915,24 +909,19 @@ Each page must be valid JSON inside a ```json fenced code block with these field
             _ => "text/markdown",
         };
 
-        let am = wiki_sources::ActiveModel {
-            id: Set(id),
-            wiki_id: Set(wiki_id.to_string()),
-            source_type: Set(format!("{:?}", source.source_type).to_lowercase()),
-            source_path: Set(raw_path.to_string()),
-            title: Set(metadata
-                .title
-                .clone()
-                .unwrap_or_else(|| "Untitled".to_string())),
-            mime_type: Set(mime_type.to_string()),
-            size_bytes: Set(0),
-            content_hash: Set(content_hash.to_string()),
-            metadata_json: Set(Some(serde_json::to_value(metadata).unwrap_or_default())),
-            created_at: Set(chrono::Utc::now().timestamp()),
-            updated_at: Set(chrono::Utc::now().timestamp()),
-        };
-
-        am.insert(self.db.as_ref()).await.map_err(|e| e.to_string())
+        self.wiki_source_repo
+            .insert(InsertWikiSourceInput {
+                id,
+                wiki_id: wiki_id.to_string(),
+                source_type: format!("{:?}", source.source_type).to_lowercase(),
+                source_path: raw_path.to_string(),
+                title: metadata.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                mime_type: mime_type.to_string(),
+                size_bytes: 0,
+                content_hash: content_hash.to_string(),
+                metadata_json: Some(serde_json::to_value(metadata).unwrap_or_default()),
+            })
+            .await
     }
 }
 
@@ -941,12 +930,7 @@ mod tests {
     use super::*;
 
     async fn create_test_pipeline() -> IngestPipeline {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        IngestPipeline::new(db)
+        IngestPipeline::new_for_test()
     }
 
     #[test]
@@ -1141,50 +1125,38 @@ mod tests {
     #[tokio::test]
     async fn test_extract_metadata_title_from_heading() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("# My Document\n\nSome body text")
-            .await
-            .unwrap();
+        let metadata = pipeline.extract_metadata("# My Document\n\nSome body text").await.unwrap();
         assert_eq!(metadata.title.as_deref(), Some("My Document"));
     }
 
     #[tokio::test]
     async fn test_extract_metadata_title_from_prefix() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("Title: My Title\n\nBody text")
-            .await
-            .unwrap();
+        let metadata = pipeline.extract_metadata("Title: My Title\n\nBody text").await.unwrap();
         assert_eq!(metadata.title.as_deref(), Some("My Title"));
     }
 
     #[tokio::test]
     async fn test_extract_metadata_author() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("# Title\nAuthor: John Doe\n\nBody")
-            .await
-            .unwrap();
+        let metadata =
+            pipeline.extract_metadata("# Title\nAuthor: John Doe\n\nBody").await.unwrap();
         assert_eq!(metadata.author.as_deref(), Some("John Doe"));
     }
 
     #[tokio::test]
     async fn test_extract_metadata_author_lowercase() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("# Title\nauthor: Jane Smith\n\nBody")
-            .await
-            .unwrap();
+        let metadata =
+            pipeline.extract_metadata("# Title\nauthor: Jane Smith\n\nBody").await.unwrap();
         assert_eq!(metadata.author.as_deref(), Some("Jane Smith"));
     }
 
     #[tokio::test]
     async fn test_extract_metadata_date() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("# Title\nDate: 2024-01-15\n\nBody")
-            .await
-            .unwrap();
+        let metadata =
+            pipeline.extract_metadata("# Title\nDate: 2024-01-15\n\nBody").await.unwrap();
         assert_eq!(metadata.created_date.as_deref(), Some("2024-01-15"));
     }
 
@@ -1200,10 +1172,8 @@ mod tests {
     #[tokio::test]
     async fn test_extract_metadata_no_title() {
         let pipeline = create_test_pipeline().await;
-        let metadata = pipeline
-            .extract_metadata("Just some text\nwithout any heading")
-            .await
-            .unwrap();
+        let metadata =
+            pipeline.extract_metadata("Just some text\nwithout any heading").await.unwrap();
         assert!(metadata.title.is_none());
     }
 

@@ -3,9 +3,10 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::gateway as gateway_err;
-use axagent_core::repo::cli_config::CliTool;
+use axagent_crypto::platform_adapter_impl::DefaultCryptoService;
+use axagent_dao::repo::cli_config::CliTool;
 use axagent_harness::types::*;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 struct GatewayRuntimeSettings {
     listen_address: String,
@@ -53,7 +54,7 @@ struct CliToolConnectionState {
 }
 
 async fn load_gateway_runtime_settings(state: &AppState) -> Result<GatewayRuntimeSettings, String> {
-    let settings = axagent_core::repo::settings::get_settings(state.harness.db())
+    let settings = axagent_dao::repo::settings::get_settings(state.harness.db())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -62,8 +63,8 @@ async fn load_gateway_runtime_settings(state: &AppState) -> Result<GatewayRuntim
         port: settings.gateway_port,
         ssl_port: settings.gateway_ssl_port,
         ssl_enabled: settings.gateway_ssl_enabled,
-        ssl_cert_path: axagent_core::path_vars::decode_path_opt(&settings.gateway_ssl_cert_path),
-        ssl_key_path: axagent_core::path_vars::decode_path_opt(&settings.gateway_ssl_key_path),
+        ssl_cert_path: axagent_storage::path_vars::decode_path_opt(&settings.gateway_ssl_cert_path),
+        ssl_key_path: axagent_storage::path_vars::decode_path_opt(&settings.gateway_ssl_key_path),
         force_ssl: settings.gateway_force_ssl,
     })
 }
@@ -187,10 +188,7 @@ fn resolve_cli_tool_connection_state(
     https_connected: bool,
 ) -> CliToolConnectionState {
     if !is_installed {
-        return CliToolConnectionState {
-            status: "not_installed",
-            connected_protocol: None,
-        };
+        return CliToolConnectionState { status: "not_installed", connected_protocol: None };
     }
 
     let connected_protocol = if https_connected {
@@ -215,19 +213,19 @@ fn detect_cli_tool_connection_state(
     tool: CliTool,
     gateway_urls: &GatewayUrlOptions,
 ) -> CliToolConnectionState {
-    let is_installed = axagent_core::repo::cli_config::check_installed(tool);
+    let is_installed = axagent_dao::repo::cli_config::check_installed(tool);
     let http_connected = gateway_urls
         .http
         .as_deref()
         .map(|gateway_url| {
-            axagent_core::repo::cli_config::validate_connection(tool, gateway_url).unwrap_or(false)
+            axagent_dao::repo::cli_config::validate_connection(tool, gateway_url).unwrap_or(false)
         })
         .unwrap_or(false);
     let https_connected = gateway_urls
         .https
         .as_deref()
         .map(|gateway_url| {
-            axagent_core::repo::cli_config::validate_connection(tool, gateway_url).unwrap_or(false)
+            axagent_dao::repo::cli_config::validate_connection(tool, gateway_url).unwrap_or(false)
         })
         .unwrap_or(false);
 
@@ -254,13 +252,7 @@ async fn resolve_gateway_urls(
     tool: CliTool,
 ) -> Result<GatewayUrlOptions, String> {
     resolve_gateway_runtime_value(state, |listen_address, http_port, https_port, force_ssl| {
-        Ok(build_gateway_url_options(
-            listen_address,
-            http_port,
-            https_port,
-            force_ssl,
-            tool,
-        ))
+        Ok(build_gateway_url_options(listen_address, http_port, https_port, force_ssl, tool))
     })
     .await
 }
@@ -329,17 +321,17 @@ pub async fn get_all_cli_tool_statuses(
     state: State<'_, AppState>,
 ) -> Result<Vec<CliToolInfo>, String> {
     let mut results = Vec::new();
-    for tool in axagent_core::repo::cli_config::CliTool::all() {
+    for tool in axagent_dao::repo::cli_config::CliTool::all() {
         let gateway_urls = resolve_gateway_urls(&state, *tool).await?;
-        let version = axagent_core::repo::cli_config::check_installed_version(*tool);
-        let config_exists = axagent_core::repo::cli_config::check_config_exists(*tool);
+        let version = axagent_dao::repo::cli_config::check_installed_version(*tool);
+        let config_exists = axagent_dao::repo::cli_config::check_config_exists(*tool);
         let is_installed = version.is_some() || config_exists;
         let connection_state = if is_installed {
             let http_connected = gateway_urls
                 .http
                 .as_deref()
                 .map(|gateway_url| {
-                    axagent_core::repo::cli_config::validate_connection(*tool, gateway_url)
+                    axagent_dao::repo::cli_config::validate_connection(*tool, gateway_url)
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);
@@ -347,7 +339,7 @@ pub async fn get_all_cli_tool_statuses(
                 .https
                 .as_deref()
                 .map(|gateway_url| {
-                    axagent_core::repo::cli_config::validate_connection(*tool, gateway_url)
+                    axagent_dao::repo::cli_config::validate_connection(*tool, gateway_url)
                         .unwrap_or(false)
                 })
                 .unwrap_or(false);
@@ -355,8 +347,8 @@ pub async fn get_all_cli_tool_statuses(
         } else {
             resolve_cli_tool_connection_state(false, false, false)
         };
-        let config_path = axagent_core::repo::cli_config::get_config_path(*tool).ok();
-        let has_backup = axagent_core::repo::cli_config::has_backup(*tool);
+        let config_path = axagent_dao::repo::cli_config::get_config_path(*tool).ok();
+        let has_backup = axagent_dao::repo::cli_config::has_backup(*tool);
         results.push(CliToolInfo {
             id: tool.id().to_string(),
             name: tool.display_name().to_string(),
@@ -383,8 +375,9 @@ pub async fn connect_cli_tool(
     let protocol = QuickConnectProtocol::parse(&protocol)?;
 
     // Get plain key via decryption
-    let plain_key = axagent_core::repo::gateway_key::get_plain_key(
+    let plain_key = axagent_dao::repo::gateway_key::get_plain_key(
         state.harness.db(),
+        &DefaultCryptoService::new(state.harness.master_key_owned()),
         state.harness.master_key(),
         &key_id,
     )
@@ -393,7 +386,7 @@ pub async fn connect_cli_tool(
 
     let gateway_url = resolve_gateway_url_for_selected_protocol(&state, cli_tool, protocol).await?;
 
-    axagent_core::repo::cli_config::connect(cli_tool, &gateway_url, &plain_key)
+    axagent_dao::repo::cli_config::connect(cli_tool, &gateway_url, &plain_key)
         .map_err(|e| e.to_string())
 }
 
@@ -407,7 +400,7 @@ pub async fn disconnect_cli_tool(
     let gateway_urls = resolve_gateway_urls(&state, cli_tool).await?;
     let connection_state = detect_cli_tool_connection_state(cli_tool, &gateway_urls);
     let gateway_url = disconnect_gateway_url_for_cli_tool(&gateway_urls, &connection_state)?;
-    axagent_core::repo::cli_config::disconnect(cli_tool, restore_backup, &gateway_url)
+    axagent_dao::repo::cli_config::disconnect(cli_tool, restore_backup, &gateway_url)
         .map_err(|e| e.to_string())
 }
 
@@ -415,7 +408,7 @@ pub async fn disconnect_cli_tool(
 
 #[tauri::command]
 pub async fn list_gateway_keys(state: State<'_, AppState>) -> Result<Vec<GatewayKey>, String> {
-    axagent_core::repo::gateway::list_gateway_keys(state.harness.db())
+    axagent_dao::repo::gateway::list_gateway_keys(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -425,9 +418,10 @@ pub async fn create_gateway_key(
     state: State<'_, AppState>,
     name: String,
 ) -> Result<CreateGatewayKeyResult, String> {
-    axagent_core::repo::gateway_key::create_gateway_key(
+    axagent_dao::repo::gateway_key::create_gateway_key(
         state.harness.db(),
         &name,
+        &DefaultCryptoService::new(state.harness.master_key_owned()),
         Some(state.harness.master_key()),
     )
     .await
@@ -436,7 +430,7 @@ pub async fn create_gateway_key(
 
 #[tauri::command]
 pub async fn delete_gateway_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    axagent_core::repo::gateway::delete_gateway_key(state.harness.db(), &id)
+    axagent_dao::repo::gateway::delete_gateway_key(state.harness.db(), &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -447,31 +441,37 @@ pub async fn toggle_gateway_key(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    axagent_core::repo::gateway::toggle_gateway_key(state.harness.db(), &id, enabled)
+    axagent_dao::repo::gateway::toggle_gateway_key(state.harness.db(), &id, enabled)
         .await
         .map_err(|e| e.to_string())
 }
 
+/// SECURITY (S3): 仅返回密钥前缀用于 UI 展示，禁止返回完整明文密钥。
+/// 与 `get_decrypted_provider_key` 保持一致的安全策略。
 #[tauri::command]
 pub async fn decrypt_gateway_key(state: State<'_, AppState>, id: String) -> Result<String, String> {
-    axagent_core::repo::gateway_key::get_plain_key(
+    let plain = axagent_dao::repo::gateway_key::get_plain_key(
         state.harness.db(),
+        &DefaultCryptoService::new(state.harness.master_key_owned()),
         state.harness.master_key(),
         &id,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(axagent_crypto::key_prefix(&plain))
 }
 
 #[tauri::command]
 pub async fn get_gateway_metrics(state: State<'_, AppState>) -> Result<GatewayMetrics, String> {
-    axagent_core::repo::gateway::get_gateway_metrics(state.harness.db())
+    // NOTE: active_connections 暂硬编码为 0（DAO 层）。
+    // 真正实现需要 GatewayServer 内置连接计数中间件，留待后续。
+    axagent_dao::repo::gateway::get_gateway_metrics(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn start_gateway(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn start_gateway(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     {
         let gw = state.gateway.lock().await;
         if gw.as_ref().is_some_and(|s| s.is_running()) {
@@ -523,20 +523,27 @@ pub async fn start_gateway(state: State<'_, AppState>) -> Result<(), String> {
                 state.harness.master_key_owned(),
             )),
         ),
+        std::sync::Arc::new(axagent_dao::marketplace_service::MarketplaceServiceImpl),
+        axagent_dao::platform_adapter_impl::build_mcp_server_store(state.harness.db().clone()),
+        axagent_mcp::client_service_impl::build_mcp_client_service(),
     )
     .await
     .map_err(|e| e.to_string())?;
 
     *gw = Some(server);
+    // 通知前端：网关状态已变更（启动）
+    let _ = app.emit("gateway-status-changed", ());
     Ok(())
 }
 
 #[tauri::command]
-pub async fn stop_gateway(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn stop_gateway(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     let mut gw = state.gateway.lock().await;
     if let Some(mut server) = gw.take() {
         server.stop().await.map_err(|e| e.to_string())?;
     }
+    // 通知前端：网关状态已变更（停止）
+    let _ = app.emit("gateway-status-changed", ());
     Ok(())
 }
 
@@ -596,7 +603,7 @@ pub async fn get_gateway_status(state: State<'_, AppState>) -> Result<GatewaySta
 pub async fn get_gateway_usage_by_key(
     state: State<'_, AppState>,
 ) -> Result<Vec<UsageByKey>, String> {
-    axagent_core::repo::gateway::get_usage_by_key(state.harness.db())
+    axagent_dao::repo::gateway::get_usage_by_key(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -605,7 +612,7 @@ pub async fn get_gateway_usage_by_key(
 pub async fn get_gateway_usage_by_provider(
     state: State<'_, AppState>,
 ) -> Result<Vec<UsageByProvider>, String> {
-    axagent_core::repo::gateway::get_usage_by_provider(state.harness.db())
+    axagent_dao::repo::gateway::get_usage_by_provider(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -615,7 +622,7 @@ pub async fn get_gateway_usage_by_day(
     state: State<'_, AppState>,
     days: Option<u32>,
 ) -> Result<Vec<UsageByDay>, String> {
-    axagent_core::repo::gateway::get_usage_by_day(state.harness.db(), days.unwrap_or(30))
+    axagent_dao::repo::gateway::get_usage_by_day(state.harness.db(), days.unwrap_or(30))
         .await
         .map_err(|e| e.to_string())
 }
@@ -624,7 +631,7 @@ pub async fn get_gateway_usage_by_day(
 pub async fn get_connected_programs(
     state: State<'_, AppState>,
 ) -> Result<Vec<ConnectedProgram>, String> {
-    axagent_core::repo::gateway::get_connected_programs(state.harness.db())
+    axagent_dao::repo::gateway::get_connected_programs(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -633,7 +640,7 @@ pub async fn get_connected_programs(
 pub async fn get_gateway_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<Vec<GatewayDiagnostic>, String> {
-    axagent_core::repo::gateway_diagnostic::get_diagnostics(state.harness.db())
+    axagent_dao::repo::gateway_diagnostic::get_diagnostics(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -642,7 +649,7 @@ pub async fn get_gateway_diagnostics(
 pub async fn get_program_policies(
     state: State<'_, AppState>,
 ) -> Result<Vec<ProgramPolicy>, String> {
-    axagent_core::repo::program_policy::list_program_policies(state.harness.db())
+    axagent_dao::repo::program_policy::list_program_policies(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -652,14 +659,14 @@ pub async fn save_program_policy(
     state: State<'_, AppState>,
     input: SaveProgramPolicyInput,
 ) -> Result<ProgramPolicy, String> {
-    axagent_core::repo::program_policy::save_program_policy(state.harness.db(), &input)
+    axagent_dao::repo::program_policy::save_program_policy(state.harness.db(), &input)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn delete_program_policy(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    axagent_core::repo::program_policy::delete_program_policy(state.harness.db(), &id)
+    axagent_dao::repo::program_policy::delete_program_policy(state.harness.db(), &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -737,7 +744,7 @@ pub async fn list_gateway_request_logs(
     limit: Option<u64>,
     offset: Option<u64>,
 ) -> Result<Vec<GatewayRequestLog>, String> {
-    axagent_core::repo::gateway_request_log::list_request_logs(
+    axagent_dao::repo::gateway_request_log::list_request_logs(
         state.harness.db(),
         limit.unwrap_or(100),
         offset.unwrap_or(0),
@@ -748,7 +755,7 @@ pub async fn list_gateway_request_logs(
 
 #[tauri::command]
 pub async fn clear_gateway_request_logs(state: State<'_, AppState>) -> Result<u64, String> {
-    axagent_core::repo::gateway_request_log::clear_request_logs(state.harness.db())
+    axagent_dao::repo::gateway_request_log::clear_request_logs(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -774,14 +781,12 @@ pub async fn generate_self_signed_cert(
     }
 
     let mut params = CertificateParams::new(subject_alt_names).map_err(|e| e.to_string())?;
-    params.distinguished_name.push(
-        rcgen::DnType::CommonName,
-        rcgen::DnValue::Utf8String("AxAgent Gateway".to_string()),
-    );
-    params.distinguished_name.push(
-        rcgen::DnType::OrganizationName,
-        rcgen::DnValue::Utf8String("AxAgent".to_string()),
-    );
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, rcgen::DnValue::Utf8String("AxAgent Gateway".to_string()));
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, rcgen::DnValue::Utf8String("AxAgent".to_string()));
 
     let cert = params.self_signed(&key_pair).map_err(|e| e.to_string())?;
 
@@ -810,11 +815,10 @@ pub async fn generate_self_signed_cert(
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| format!("failed to create temp key file: {}", e))?;
-        file.write_all(key_pair.serialize_pem().as_bytes())
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("failed to write temp key file: {}", e)
-            })?;
+        file.write_all(key_pair.serialize_pem().as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to write temp key file: {}", e)
+        })?;
         // Flush and close before rename so content is durable.
         drop(file);
         std::fs::rename(&tmp_path, &key_path).map_err(|e| {
@@ -844,14 +848,13 @@ pub async fn get_active_gateway_platform(state: State<'_, AppState>) -> Result<S
     }
 
     // 回退：检查 gateway_link 表中是否有激活的平台链接
-    let links = axagent_core::repo::gateway_link::list_gateway_links(state.harness.db())
+    let links = axagent_dao::repo::gateway_link::list_gateway_links(state.harness.db())
         .await
         .map_err(|e| e.to_string())?;
 
     // 常见的平台 link_type 映射
-    let platform_link_types = [
-        "telegram", "discord", "slack", "wechat", "feishu", "dingtalk", "qq", "whatsapp",
-    ];
+    let platform_link_types =
+        ["telegram", "discord", "slack", "wechat", "feishu", "dingtalk", "qq", "whatsapp"];
     for link in &links {
         if link.enabled
             && link.status == "connected"
@@ -871,7 +874,7 @@ mod tests {
         build_gateway_url_options, disconnect_gateway_url_for_cli_tool, gateway_api_base_path,
         list_gateway_templates, resolve_cli_tool_connection_state,
     };
-    use axagent_core::repo::cli_config::CliTool;
+    use axagent_dao::repo::cli_config::CliTool;
 
     #[test]
     fn gateway_api_base_path_matches_native_protocols() {
@@ -882,10 +885,9 @@ mod tests {
         assert_eq!(gateway_api_base_path(CliTool::Cursor), "/v1");
     }
 
-    #[test]
-    fn list_gateway_templates_match_actual_claude_and_cursor_contracts() {
-        let templates =
-            tauri::async_runtime::block_on(list_gateway_templates()).expect("list templates");
+    #[tokio::test]
+    async fn list_gateway_templates_match_actual_claude_and_cursor_contracts() {
+        let templates = list_gateway_templates().await.expect("list templates");
 
         let cursor = templates
             .iter()

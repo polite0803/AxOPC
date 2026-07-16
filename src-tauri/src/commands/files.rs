@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
-use axagent_core::file_authorizer::{AuthorizationRequest, AuthorizationResponse, PermissionLevel};
-use axagent_core::repo::stored_file::StoredFile;
+use axagent_dao::repo::stored_file::StoredFile;
+use axagent_storage::file_authorizer::{
+    AuthorizationRequest, AuthorizationResponse, PermissionLevel,
+};
 use serde::Serialize;
 use tauri::{Emitter, State};
 
@@ -15,24 +17,24 @@ pub async fn upload_file(
     conversation_id: Option<String>,
 ) -> Result<StoredFile, String> {
     const MAX_BASE64_SIZE: usize = 100 * 1024 * 1024;
+    // base64 编码膨胀约 33%，实际文件大小上限约为 75MB
+    const MAX_FILE_SIZE_MB: usize = MAX_BASE64_SIZE * 3 / 4 / (1024 * 1024);
     if data.len() > MAX_BASE64_SIZE {
-        return Err(format!("file too large (max {} MB)", MAX_BASE64_SIZE / (1024 * 1024)));
+        return Err(format!("file too large (max {} MB)", MAX_FILE_SIZE_MB));
     }
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| format!("Invalid base64: {}", e))?;
 
-    axagent_core::storage_paths::ensure_documents_dirs()
+    axagent_storage::storage_paths::ensure_documents_dirs()
         .map_err(|e| format!("Failed to ensure documents dirs: {}", e))?;
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
 
-    let saved = file_store
-        .save_file(&bytes, &file_name, &mime_type)
-        .map_err(|e| e.to_string())?;
+    let saved = file_store.save_file(&bytes, &file_name, &mime_type).map_err(|e| e.to_string())?;
 
-    let id = axagent_core::utils::gen_id();
-    let stored = axagent_core::repo::stored_file::create_stored_file(
+    let id = axagent_kit::utils::gen_id();
+    let stored = axagent_dao::repo::stored_file::create_stored_file(
         state.harness.db(),
         &id,
         &saved.hash,
@@ -51,15 +53,13 @@ pub async fn upload_file(
 #[tauri::command]
 pub async fn download_file(state: State<'_, AppState>, file_id: String) -> Result<String, String> {
     use base64::Engine;
-    let file = axagent_core::repo::stored_file::get_stored_file(state.harness.db(), &file_id)
+    let file = axagent_dao::repo::stored_file::get_stored_file(state.harness.db(), &file_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
 
-    let data = file_store
-        .read_file(&file.storage_path)
-        .map_err(|e| e.to_string())?;
+    let data = file_store.read_file(&file.storage_path).map_err(|e| e.to_string())?;
 
     Ok(base64::engine::general_purpose::STANDARD.encode(&data))
 }
@@ -69,7 +69,7 @@ pub async fn list_files(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<Vec<StoredFile>, String> {
-    axagent_core::repo::stored_file::list_stored_files_by_conversation(
+    axagent_dao::repo::stored_file::list_stored_files_by_conversation(
         state.harness.db(),
         &conversation_id,
     )
@@ -79,7 +79,7 @@ pub async fn list_files(
 
 #[tauri::command]
 pub async fn delete_file(state: State<'_, AppState>, file_id: String) -> Result<(), String> {
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
     super::file_cleanup::delete_attachment_reference(state.harness.db(), &file_store, &file_id)
         .await
 }
@@ -90,7 +90,7 @@ pub async fn file_authorize(
     state: State<'_, AppState>,
     request: AuthorizationRequest,
 ) -> Result<AuthorizationResponse, String> {
-    let response = state.file_authorizer.request_authorization(request);
+    let response = state.file_authorizer.request_authorization(request).await;
     Ok(response)
 }
 
@@ -101,7 +101,7 @@ pub async fn file_check_authorization(
     path: String,
     level: PermissionLevel,
 ) -> Result<bool, String> {
-    Ok(state.file_authorizer.check_authorization(&path, &level))
+    Ok(state.file_authorizer.check_authorization(&path, &level).await)
 }
 
 /// 撤销文件授权
@@ -110,7 +110,7 @@ pub async fn file_revoke_authorization(
     state: State<'_, AppState>,
     auth_id: String,
 ) -> Result<(), String> {
-    if state.file_authorizer.revoke_authorization(&auth_id) {
+    if state.file_authorizer.revoke_authorization(&auth_id).await {
         Ok(())
     } else {
         Err(format!("Authorization not found: {}", auth_id))
@@ -131,6 +131,5 @@ pub async fn request_file_permission(
     reason: String,
 ) -> Result<(), String> {
     let event = FilePermissionRequestEvent { path, reason };
-    app.emit("file-permission-request", event)
-        .map_err(|e| format!("Failed to emit event: {}", e))
+    app.emit("file-permission-request", event).map_err(|e| format!("Failed to emit event: {}", e))
 }

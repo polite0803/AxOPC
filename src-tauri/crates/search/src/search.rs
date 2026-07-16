@@ -123,7 +123,7 @@ pub fn is_safe_url(url_str: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SearchResult {
+pub struct DocSearchResult {
     pub title: String,
     pub content: String,
     pub url: String,
@@ -140,7 +140,7 @@ pub struct SearchResult {
 pub struct SearchResponse {
     pub ok: bool,
     pub query: String,
-    pub results: Vec<SearchResult>,
+    pub results: Vec<DocSearchResult>,
     pub latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -207,9 +207,7 @@ pub fn expand_search_queries(original: &str) -> QueryExpansion {
     let mut queries = vec![original.to_string()];
 
     let trimmed = original.trim();
-    let has_chinese = trimmed
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_chinese = trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
 
     let concise = trimmed
         .split_whitespace()
@@ -269,10 +267,7 @@ pub fn expand_search_queries(original: &str) -> QueryExpansion {
     queries.dedup();
     queries.truncate(5);
 
-    QueryExpansion {
-        original: original.to_string(),
-        queries,
-    }
+    QueryExpansion { original: original.to_string(), queries }
 }
 
 fn extract_technical_terms_chinese(text: &str) -> Vec<String> {
@@ -307,9 +302,7 @@ fn extract_technical_terms_chinese(text: &str) -> Vec<String> {
     }
 
     for word in text.split_whitespace() {
-        if word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        if word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
             && word.len() > 2
         {
             terms.push(word.to_string());
@@ -620,7 +613,7 @@ pub async fn execute_iterative_search(
     let start = Instant::now();
 
     let expansion = expand_search_queries(query);
-    let mut all_results: Vec<SearchResult> = Vec::new();
+    let mut all_results: Vec<DocSearchResult> = Vec::new();
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queries_to_try: Vec<String> = expansion.queries.clone();
 
@@ -661,9 +654,7 @@ pub async fn execute_iterative_search(
     all_results.sort_by(|a, b| {
         let a_score = a.content.len() as f32 * 0.01 + if !a.url.is_empty() { 1.0 } else { 0.0 };
         let b_score = b.content.len() as f32 * 0.01 + if !b.url.is_empty() { 1.0 } else { 0.0 };
-        b_score
-            .partial_cmp(&a_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b_score.partial_cmp(&a_score).unwrap_or(std::cmp::Ordering::Equal)
     });
     all_results.truncate(max_results as usize);
 
@@ -678,16 +669,12 @@ pub async fn execute_iterative_search(
     })
 }
 
-fn extract_covered_topics(results: &[SearchResult]) -> Vec<String> {
+fn extract_covered_topics(results: &[DocSearchResult]) -> Vec<String> {
     let mut words: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for r in results {
         for word in r.title.split_whitespace() {
-            let w = word
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>();
+            let w = word.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
             if w.len() > 3 {
                 *words.entry(w).or_insert(0) += 1;
             }
@@ -724,7 +711,7 @@ fn generate_gap_query(original: &str, covered: &[String]) -> String {
     }
 }
 
-pub fn rerank_search_results(query: &str, results: &mut Vec<SearchResult>) {
+pub fn rerank_search_results(query: &str, results: &mut Vec<DocSearchResult>) {
     if results.len() <= 1 {
         return;
     }
@@ -740,22 +727,18 @@ pub fn rerank_search_results(query: &str, results: &mut Vec<SearchResult>) {
         return;
     }
 
-    let scored: Vec<(SearchResult, f32)> = results
+    let scored: Vec<(DocSearchResult, f32)> = results
         .drain(..)
         .map(|r| {
             let title_lower = r.title.to_lowercase();
             let content_lower = r.content.to_lowercase();
             let _combined = format!("{} {}", title_lower, content_lower);
 
-            let exact_title_matches = query_terms
-                .iter()
-                .filter(|qt| title_lower.contains(qt.as_str()))
-                .count() as f32;
+            let exact_title_matches =
+                query_terms.iter().filter(|qt| title_lower.contains(qt.as_str())).count() as f32;
 
-            let content_matches = query_terms
-                .iter()
-                .filter(|qt| content_lower.contains(qt.as_str()))
-                .count() as f32;
+            let content_matches =
+                query_terms.iter().filter(|qt| content_lower.contains(qt.as_str())).count() as f32;
 
             let title_coverage = exact_title_matches / query_terms.len() as f32;
             let content_coverage = content_matches / query_terms.len() as f32;
@@ -811,9 +794,7 @@ fn is_official_source(url: &str) -> bool {
         "kubernetes.io",
     ];
 
-    official_domains
-        .iter()
-        .any(|d| url.to_lowercase().contains(d))
+    official_domains.iter().any(|d| url.to_lowercase().contains(d))
 }
 
 /// 评估 URL 可信度分数 0.0-1.0
@@ -956,8 +937,8 @@ pub fn shared_http_client() -> Arc<reqwest::Client> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CascadeSearchResult {
     pub query: String,
-    pub local_results: Vec<SearchResult>,
-    pub web_results: Vec<SearchResult>,
+    pub local_results: Vec<DocSearchResult>,
+    pub web_results: Vec<DocSearchResult>,
     pub source_used: CascadeSource,
     pub total_results: usize,
 }
@@ -970,7 +951,7 @@ pub enum CascadeSource {
 }
 
 pub fn should_supplement_with_web(
-    local_results: &[SearchResult],
+    local_results: &[DocSearchResult],
     query: &str,
     min_results: usize,
 ) -> bool {
@@ -992,10 +973,10 @@ pub fn should_supplement_with_web(
 }
 
 pub fn merge_local_and_web(
-    local: Vec<SearchResult>,
-    web: Vec<SearchResult>,
+    local: Vec<DocSearchResult>,
+    web: Vec<DocSearchResult>,
     max_total: usize,
-) -> Vec<SearchResult> {
+) -> Vec<DocSearchResult> {
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut merged = Vec::new();
 
@@ -1081,7 +1062,7 @@ async fn search_tavily(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://api.tavily.com/search");
 
     let client = Client::builder()
@@ -1089,11 +1070,7 @@ async fn search_tavily(
         .build()
         .map_err(|e| AxAgentError::Provider(format!("HTTP client error: {e}")))?;
 
-    let body = TavilyRequest {
-        api_key,
-        query,
-        max_results: max_results.max(1),
-    };
+    let body = TavilyRequest { api_key, query, max_results: max_results.max(1) };
 
     let resp = client
         .post(url)
@@ -1118,7 +1095,7 @@ async fn search_tavily(
         .results
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.title.unwrap_or_else(|| "No title".to_string()),
             content: r.content.unwrap_or_default(),
             url: r.url.unwrap_or_default(),
@@ -1158,7 +1135,7 @@ async fn search_zhipu(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://open.bigmodel.cn/api/paas/v4/web_search");
 
     let client = Client::builder()
@@ -1166,10 +1143,7 @@ async fn search_zhipu(
         .build()
         .map_err(|e| AxAgentError::Provider(format!("HTTP client error: {e}")))?;
 
-    let body = ZhipuRequest {
-        search_query: query,
-        search_engine: "search_std",
-    };
+    let body = ZhipuRequest { search_query: query, search_engine: "search_std" };
 
     let resp = client
         .post(url)
@@ -1195,7 +1169,7 @@ async fn search_zhipu(
     Ok(results
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.title.unwrap_or_else(|| "No title".to_string()),
             content: r.content.unwrap_or_default(),
             url: r.link.unwrap_or_default(),
@@ -1251,7 +1225,7 @@ async fn search_bocha(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://api.bochaai.com/v1/web-search");
 
     let client = Client::builder()
@@ -1259,12 +1233,7 @@ async fn search_bocha(
         .build()
         .map_err(|e| AxAgentError::Provider(format!("HTTP client error: {e}")))?;
 
-    let body = BochaRequest {
-        query,
-        count: max_results.max(1),
-        summary: true,
-        page: 1,
-    };
+    let body = BochaRequest { query, count: max_results.max(1), summary: true, page: 1 };
 
     let resp = client
         .post(url)
@@ -1293,16 +1262,12 @@ async fn search_bocha(
         )));
     }
 
-    let results = data
-        .data
-        .and_then(|d| d.web_pages)
-        .and_then(|wp| wp.value)
-        .unwrap_or_default();
+    let results = data.data.and_then(|d| d.web_pages).and_then(|wp| wp.value).unwrap_or_default();
 
     Ok(results
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.name.unwrap_or_else(|| "No title".to_string()),
             content: r.summary.or(r.snippet).unwrap_or_default(),
             url: r.url.unwrap_or_default(),
@@ -1314,14 +1279,14 @@ async fn search_bocha(
 
 // ── DuckDuckGo (fallback, no API key needed) ────────────────
 
-async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchResult>> {
+async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<DocSearchResult>> {
     let client = Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| AxAgentError::Provider(format!("DDG client error: {e}")))?;
 
-    let mut results: Vec<SearchResult> = Vec::new();
+    let mut results: Vec<DocSearchResult> = Vec::new();
 
     let api_url = format!(
         "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1&t=axagent",
@@ -1334,11 +1299,8 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
         if let Some(abs) = json.get("AbstractText").and_then(|v| v.as_str())
             && !abs.is_empty()
         {
-            let url = json
-                .get("AbstractURL")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            results.push(SearchResult {
+            let url = json.get("AbstractURL").and_then(|v| v.as_str()).unwrap_or("");
+            results.push(DocSearchResult {
                 title: "摘要".to_string(),
                 content: abs.to_string(),
                 url: url.to_string(),
@@ -1350,7 +1312,7 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
             for topic in topics.iter().take(max_results as usize) {
                 if let Some(text) = topic.get("Text").and_then(|v| v.as_str()) {
                     let url = topic.get("FirstURL").and_then(|v| v.as_str()).unwrap_or("");
-                    results.push(SearchResult {
+                    results.push(DocSearchResult {
                         title: text.chars().take(80).collect(),
                         content: text.to_string(),
                         url: url.to_string(),
@@ -1379,8 +1341,7 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
             let title_caps: Vec<String> = DDG_TITLE_RE
                 .captures_iter(&html)
                 .filter_map(|c| {
-                    c.get(1)
-                        .map(|m| DDG_TAG_RE.replace_all(m.as_str(), "").trim().to_string())
+                    c.get(1).map(|m| DDG_TAG_RE.replace_all(m.as_str(), "").trim().to_string())
                 })
                 .filter(|s| !s.is_empty())
                 .take(max_results as usize)
@@ -1389,8 +1350,7 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
             let snippet_caps: Vec<String> = DDG_SNIPPET_RE
                 .captures_iter(&html)
                 .filter_map(|c| {
-                    c.get(1)
-                        .map(|m| DDG_TAG_RE.replace_all(m.as_str(), "").trim().to_string())
+                    c.get(1).map(|m| DDG_TAG_RE.replace_all(m.as_str(), "").trim().to_string())
                 })
                 .filter(|s| !s.is_empty())
                 .take(max_results as usize)
@@ -1404,17 +1364,14 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
                 .take(max_results as usize)
                 .collect();
 
-            let count = title_caps
-                .len()
-                .max(snippet_caps.len())
-                .min(max_results as usize);
+            let count = title_caps.len().max(snippet_caps.len()).min(max_results as usize);
             for i in 0..count {
                 let title = title_caps.get(i).cloned().unwrap_or_default();
                 let snippet = snippet_caps.get(i).cloned().unwrap_or_default();
                 let url = href_caps.get(i).cloned().unwrap_or_default();
 
                 if !title.is_empty() {
-                    results.push(SearchResult {
+                    results.push(DocSearchResult {
                         title,
                         content: snippet,
                         url,
@@ -1425,17 +1382,13 @@ async fn search_duckduckgo(query: &str, max_results: i32) -> Result<Vec<SearchRe
             }
 
             if results.is_empty() {
-                for part in html
-                    .split("result__snippet")
-                    .skip(1)
-                    .take(max_results as usize)
-                {
+                for part in html.split("result__snippet").skip(1).take(max_results as usize) {
                     if let Some(start) = part.find('>')
                         && let Some(end) = part[start + 1..].find("</")
                     {
                         let text = part[start + 1..start + 1 + end].trim();
                         if !text.is_empty() {
-                            results.push(SearchResult {
+                            results.push(DocSearchResult {
                                 title: text.chars().take(80).collect(),
                                 content: text.to_string(),
                                 url: String::new(),
@@ -1473,7 +1426,7 @@ async fn search_serpapi(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://serpapi.com/search");
     let client = Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms as u64))
@@ -1496,15 +1449,13 @@ async fn search_serpapi(
     if !resp.status().is_success() {
         return Err(AxAgentError::Provider(format!("SerpAPI HTTP {}", resp.status())));
     }
-    let data: SerpApiResponse = resp
-        .json()
-        .await
-        .map_err(|e| AxAgentError::Provider(format!("SerpAPI parse: {e}")))?;
+    let data: SerpApiResponse =
+        resp.json().await.map_err(|e| AxAgentError::Provider(format!("SerpAPI parse: {e}")))?;
     let organic = data.organic_results.unwrap_or_default();
     Ok(organic
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.title.unwrap_or_default(),
             content: r.snippet.unwrap_or_default(),
             url: r.link.unwrap_or_default(),
@@ -1541,7 +1492,7 @@ async fn search_brave(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://api.search.brave.com/res/v1/web/search");
     let client = Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms as u64))
@@ -1560,15 +1511,13 @@ async fn search_brave(
     if !resp.status().is_success() {
         return Err(AxAgentError::Provider(format!("Brave HTTP {}", resp.status())));
     }
-    let data: BraveResponse = resp
-        .json()
-        .await
-        .map_err(|e| AxAgentError::Provider(format!("Brave parse: {e}")))?;
+    let data: BraveResponse =
+        resp.json().await.map_err(|e| AxAgentError::Provider(format!("Brave parse: {e}")))?;
     let web = data.web.and_then(|w| w.results).unwrap_or_default();
     Ok(web
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.title.unwrap_or_default(),
             content: r.description.unwrap_or_default(),
             url: r.url.unwrap_or_default(),
@@ -1606,7 +1555,7 @@ async fn search_bing(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://api.bing.microsoft.com/v7.0/search");
     let client = Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms as u64))
@@ -1624,15 +1573,13 @@ async fn search_bing(
     if !resp.status().is_success() {
         return Err(AxAgentError::Provider(format!("Bing HTTP {}", resp.status())));
     }
-    let data: BingResponse = resp
-        .json()
-        .await
-        .map_err(|e| AxAgentError::Provider(format!("Bing parse: {e}")))?;
+    let data: BingResponse =
+        resp.json().await.map_err(|e| AxAgentError::Provider(format!("Bing parse: {e}")))?;
     let web = data.web_pages.and_then(|w| w.value).unwrap_or_default();
     Ok(web
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.name.unwrap_or_default(),
             content: r.snippet.unwrap_or_default(),
             url: r.url.unwrap_or_default(),
@@ -1663,7 +1610,7 @@ async fn search_google_pse(
     query: &str,
     max_results: i32,
     timeout_ms: i32,
-) -> Result<Vec<SearchResult>> {
+) -> Result<Vec<DocSearchResult>> {
     let url = endpoint.unwrap_or("https://www.googleapis.com/customsearch/v1");
     let client = Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms as u64))
@@ -1686,15 +1633,13 @@ async fn search_google_pse(
     if !resp.status().is_success() {
         return Err(AxAgentError::Provider(format!("Google PSE HTTP {}", resp.status())));
     }
-    let data: GooglePseResponse = resp
-        .json()
-        .await
-        .map_err(|e| AxAgentError::Provider(format!("Google PSE parse: {e}")))?;
+    let data: GooglePseResponse =
+        resp.json().await.map_err(|e| AxAgentError::Provider(format!("Google PSE parse: {e}")))?;
     let items = data.items.unwrap_or_default();
     Ok(items
         .into_iter()
         .take(max_results as usize)
-        .map(|r| SearchResult {
+        .map(|r| DocSearchResult {
             title: r.title.unwrap_or_default(),
             content: r.snippet.unwrap_or_default(),
             url: r.link.unwrap_or_default(),
@@ -1702,4 +1647,217 @@ async fn search_google_pse(
             relevance_score: None,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_safe_url_allows_public_https() {
+        assert!(is_safe_url("https://example.com/page"));
+        assert!(is_safe_url("https://api.github.com/repos"));
+        assert!(is_safe_url("http://example.com"));
+    }
+
+    #[test]
+    fn test_is_safe_url_blocks_localhost() {
+        assert!(!is_safe_url("http://localhost:8080"));
+        assert!(!is_safe_url("http://127.0.0.1"));
+        assert!(!is_safe_url("http://127.0.0.1:11434/api"));
+        assert!(!is_safe_url("http://[::1]"));
+        assert!(!is_safe_url("http://[::]"));
+        assert!(!is_safe_url("http://0.0.0.0"));
+    }
+
+    #[test]
+    fn test_is_safe_url_blocks_private_ranges() {
+        assert!(!is_safe_url("http://192.168.1.1"));
+        assert!(!is_safe_url("http://10.0.0.1"));
+        assert!(!is_safe_url("http://172.16.0.1"));
+        assert!(!is_safe_url("http://172.31.255.255"));
+    }
+
+    #[test]
+    fn test_is_safe_url_blocks_link_local_and_multicast() {
+        assert!(!is_safe_url("http://169.254.169.254"));
+        assert!(!is_safe_url("http://224.0.0.1"));
+    }
+
+    #[test]
+    fn test_is_safe_url_blocks_non_http_schemes() {
+        assert!(!is_safe_url("file:///etc/passwd"));
+        assert!(!is_safe_url("ftp://example.com"));
+        assert!(!is_safe_url("data:text/plain,hello"));
+    }
+
+    #[test]
+    fn test_is_safe_url_blocks_cgnat() {
+        assert!(!is_safe_url("http://100.64.0.1"));
+        assert!(!is_safe_url("http://100.127.255.255"));
+        assert!(is_safe_url("http://100.63.255.255"));
+        assert!(is_safe_url("http://100.128.0.1"));
+    }
+
+    #[test]
+    fn test_credibility_high_for_official_sites() {
+        assert_eq!(estimate_credibility("https://arxiv.org/abs/2401.00001"), 0.9);
+        assert_eq!(estimate_credibility("https://github.com/user/repo"), 0.9);
+        assert_eq!(estimate_credibility("https://en.wikipedia.org/wiki/Rust"), 0.9);
+        assert_eq!(estimate_credibility("https://stackoverflow.com/questions/123"), 0.9);
+        assert_eq!(estimate_credibility("https://pubmed.gov/123456"), 0.9);
+        assert_eq!(estimate_credibility("https://rust-lang.org/learn"), 0.9);
+    }
+
+    #[test]
+    fn test_credibility_medium_for_normal_sites() {
+        assert_eq!(estimate_credibility("https://example.com/page"), 0.7);
+        assert_eq!(estimate_credibility("https://news.ycombinator.com/item?id=123"), 0.7);
+    }
+
+    #[test]
+    fn test_credibility_low_for_empty_url() {
+        assert_eq!(estimate_credibility(""), 0.5);
+        assert_eq!(estimate_credibility("no-slash-url"), 0.5);
+    }
+
+    #[test]
+    fn test_default_endpoint_known_providers() {
+        assert_eq!(default_endpoint("tavily"), "https://api.tavily.com/search");
+        assert_eq!(default_endpoint("zhipu"), "https://open.bigmodel.cn/api/paas/v4/web_search");
+        assert_eq!(default_endpoint("bocha"), "https://api.bochaai.com/v1/web-search");
+    }
+
+    #[test]
+    fn test_default_endpoint_unknown_provider() {
+        assert_eq!(default_endpoint("unknown"), "");
+        assert_eq!(default_endpoint(""), "");
+    }
+
+    #[test]
+    fn test_expand_search_queries_adds_year() {
+        let result = expand_search_queries("deep learning");
+        let has_year = result.queries.iter().any(|q| q.contains("最新 2026"));
+        assert!(has_year);
+    }
+
+    #[test]
+    fn test_expand_search_queries_max_five() {
+        let result = expand_search_queries("a long query with many words to test");
+        assert!(result.queries.len() <= 5);
+    }
+
+    #[test]
+    fn test_expand_search_queries_dedup() {
+        let result = expand_search_queries("hello world");
+        let unique: std::collections::HashSet<&str> =
+            result.queries.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), result.queries.len());
+    }
+
+    #[test]
+    fn test_expand_search_queries_chinese_english_terms() {
+        let result = expand_search_queries("机器学习 transformer");
+        let has_en =
+            result.queries.iter().any(|q| q.contains("machine learning") || q.contains("ML"));
+        assert!(has_en);
+    }
+
+    #[test]
+    fn test_rerank_empty_results() {
+        let mut results: Vec<DocSearchResult> = vec![];
+        rerank_search_results("test", &mut results);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_rerank_title_match_first() {
+        let mut results = vec![
+            DocSearchResult {
+                title: "Unrelated".into(),
+                content: "content".into(),
+                url: "https://a.com".into(),
+                credibility: None,
+                relevance_score: None,
+            },
+            DocSearchResult {
+                title: "Rust Programming Guide".into(),
+                content: "learn rust".into(),
+                url: "https://b.com".into(),
+                credibility: None,
+                relevance_score: None,
+            },
+        ];
+        rerank_search_results("rust", &mut results);
+        assert_eq!(results[0].title, "Rust Programming Guide");
+    }
+
+    #[test]
+    fn test_rerank_prefers_url_over_no_url() {
+        let mut results = vec![
+            DocSearchResult {
+                title: "No URL".into(),
+                content: "content".into(),
+                url: "".into(),
+                credibility: None,
+                relevance_score: None,
+            },
+            DocSearchResult {
+                title: "Has URL".into(),
+                content: "content".into(),
+                url: "https://example.com".into(),
+                credibility: None,
+                relevance_score: None,
+            },
+        ];
+        rerank_search_results("test", &mut results);
+        assert!(!results[0].url.is_empty());
+    }
+
+    #[test]
+    fn test_is_official_source_known() {
+        assert!(is_official_source("https://github.com/rust-lang/rust"));
+        assert!(is_official_source("https://docs.microsoft.com/en-us/dotnet"));
+        assert!(is_official_source("https://python.org"));
+    }
+
+    #[test]
+    fn test_is_official_source_unknown() {
+        assert!(!is_official_source("https://randomblog.example.com"));
+    }
+
+    #[test]
+    fn test_search_service_config_default() {
+        let config = SearchServiceConfig::default();
+        assert_eq!(config.provider_type, "ddg");
+        assert_eq!(config.max_results, 5);
+        assert_eq!(config.timeout_ms, 15000);
+    }
+
+    #[test]
+    fn test_classify_search_intent_must_search_news() {
+        assert!(matches!(
+            classify_search_intent("latest technology news today"),
+            SearchIntent::MustSearch
+        ));
+    }
+
+    #[test]
+    fn test_classify_search_intent_should_search_howto() {
+        assert!(matches!(
+            classify_search_intent("how to use async/await in Rust"),
+            SearchIntent::ShouldSearch
+        ));
+    }
+
+    #[test]
+    fn test_classify_search_intent_should_search_definition() {
+        assert!(matches!(classify_search_intent("什么是 REST API"), SearchIntent::ShouldSearch));
+        assert!(matches!(classify_search_intent("define monad"), SearchIntent::ShouldSearch));
+        // default fallback is also ShouldSearch
+        assert!(matches!(
+            classify_search_intent("history of ancient rome"),
+            SearchIntent::ShouldSearch
+        ));
+    }
 }

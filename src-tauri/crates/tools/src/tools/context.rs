@@ -4,6 +4,7 @@
 
 use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -17,14 +18,11 @@ pub struct SnipTool;
 pub struct ContextResolveTool;
 
 fn git_root() -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    let output = cmd.args(["rev-parse", "--show-toplevel"]).output().ok()?;
     if output.status.success() {
-        String::from_utf8(output.stdout)
-            .ok()
-            .map(|s| s.trim().to_string())
+        String::from_utf8(output.stdout).ok().map(|s| s.trim().to_string())
     } else {
         None
     }
@@ -58,15 +56,14 @@ fn dir_size_mb(dir: &str) -> f64 {
 }
 
 fn git_branch() -> String {
-    Command::new("git")
-        .args(["branch", "--show-current"])
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    cmd.args(["branch", "--show-current"])
         .output()
         .ok()
         .and_then(|o| {
             if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
+                String::from_utf8(o.stdout).ok().map(|s| s.trim().to_string())
             } else {
                 None
             }
@@ -75,15 +72,14 @@ fn git_branch() -> String {
 }
 
 fn git_commit_count() -> String {
-    Command::new("git")
-        .args(["rev-list", "--count", "HEAD"])
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    cmd.args(["rev-list", "--count", "HEAD"])
         .output()
         .ok()
         .and_then(|o| {
             if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
+                String::from_utf8(o.stdout).ok().map(|s| s.trim().to_string())
             } else {
                 None
             }
@@ -124,10 +120,7 @@ impl Tool for CtxInspectTool {
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let detail = input
-            .get("detail")
-            .and_then(|v| v.as_str())
-            .unwrap_or("basic");
+        let detail = input.get("detail").and_then(|v| v.as_str()).unwrap_or("basic");
         let is_full = detail == "full";
 
         let cwd = ctx.working_dir.clone();
@@ -155,9 +148,9 @@ impl Tool for CtxInspectTool {
         if is_full {
             lines.push(String::new());
             lines.push("### 最近 Git 日志".to_string());
-            if let Ok(output) = Command::new("git")
-                .args(["log", "--oneline", "-5"])
-                .output()
+            let mut cmd = Command::new("git");
+            hide_window(&mut cmd);
+            if let Ok(output) = cmd.args(["log", "--oneline", "-5"]).output()
                 && output.status.success()
                 && let Ok(text) = String::from_utf8(output.stdout)
             {
@@ -242,11 +235,9 @@ impl Tool for SnipTool {
             "message_id": ctx.message_id,
         });
 
-        let runner = axagent_runtime_core::HookRunner::new(
-            axagent_runtime_core::RuntimeHookConfig::default(),
-        );
-        let _ =
-            runner.run_event(axagent_runtime_core::HookEvent::PreCompact, &hook_data.to_string());
+        if let Some(firer) = crate::tools::agent::HOOK_FIRER.get() {
+            firer.fire_hook("PreCompact", &hook_data.to_string());
+        }
 
         let removed = end - start + 1;
         Ok(ToolResult::success(format!(
@@ -297,10 +288,7 @@ impl Tool for ContextResolveTool {
             return Err(ToolError::invalid_input("text 参数不能为空"));
         }
 
-        let base_dir = input
-            .get("base_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&ctx.working_dir);
+        let base_dir = input.get("base_dir").and_then(|v| v.as_str()).unwrap_or(&ctx.working_dir);
 
         let base_path = Path::new(base_dir);
         let resolved = resolve_references_impl(&text, base_path).await;
@@ -380,7 +368,7 @@ async fn fetch_url_for_ref(url: &str) -> Result<String, String> {
 
 fn resolve_skill_refs(content: &str) -> String {
     let re = regex::Regex::new(r"@skill:([a-zA-Z0-9_-]+)").unwrap();
-    let dirs = axagent_core::skill_dirs::skill_dirs();
+    let dirs = axagent_kit::skill_dirs::skill_dirs();
 
     re.replace_all(content, |caps: &regex::Captures| {
         let skill_name = &caps[1];
@@ -419,9 +407,9 @@ fn eval_condition(condition_type: &str, condition_value: &str) -> bool {
     match condition_type {
         "platform" => std::env::consts::OS == condition_value,
         "toolset" => is_toolset_available(condition_value),
-        "personality" => std::env::var("AXAGENT_PERSONALITY")
-            .unwrap_or_default()
-            .eq(condition_value),
+        "personality" => {
+            std::env::var("AXAGENT_PERSONALITY").unwrap_or_default().eq(condition_value)
+        },
         _ => false,
     }
 }

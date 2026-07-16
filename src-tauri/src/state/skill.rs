@@ -23,7 +23,7 @@ pub struct SkillState {
     pub webhook_subscription_manager:
         Option<Arc<axagent_runtime::webhook_subscription::WebhookSubscriptionManager>>,
     pub plugin_manager: Arc<tokio::sync::RwLock<axagent_plugins::PluginManager>>,
-    pub sync_engine: Option<Arc<axagent_core::cloud_storage::SyncEngine>>,
+    pub sync_engine: Option<Arc<axagent_storage::cloud_storage::SyncEngine>>,
     pub tot_sessions:
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, crate::app_state::TotSession>>>,
     pub planner_sessions: Arc<
@@ -31,7 +31,7 @@ pub struct SkillState {
     >,
     #[cfg(not(target_os = "android"))]
     pub browser_client:
-        Arc<tokio::sync::Mutex<Option<axagent_core::browser_automation::PlaywrightClient>>>,
+        Arc<tokio::sync::Mutex<Option<axagent_kit::browser_automation::PlaywrightClient>>>,
     #[cfg(target_os = "android")]
     pub browser_client: Arc<tokio::sync::Mutex<Option<()>>>,
     // P3 #11: WIP engines — None until implemented
@@ -47,7 +47,6 @@ pub struct SkillState {
     pub proactive_service: Arc<tokio::sync::RwLock<crate::commands::proactive::ProactiveService>>,
 }
 
-#[allow(dead_code)]
 impl SkillState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -60,7 +59,7 @@ impl SkillState {
             Arc<axagent_runtime::webhook_subscription::WebhookSubscriptionManager>,
         >,
         plugin_manager: Arc<tokio::sync::RwLock<axagent_plugins::PluginManager>>,
-        sync_engine: Option<Arc<axagent_core::cloud_storage::SyncEngine>>,
+        sync_engine: Option<Arc<axagent_storage::cloud_storage::SyncEngine>>,
         tot_sessions: Arc<
             tokio::sync::Mutex<std::collections::HashMap<String, crate::app_state::TotSession>>,
         >,
@@ -124,7 +123,6 @@ impl SkillState {
 /// between desktop and Android builds.  Callers construct the right
 /// variant from `create_app_state` (where the `cfg` arms are already
 /// handled) and pass it into [`SkillState::new`].
-#[allow(dead_code)]
 pub enum SandboxExecutorField {
     Real(Arc<axagent_trajectory::SkillSandboxExecutor>),
     Dummy,
@@ -132,10 +130,9 @@ pub enum SandboxExecutorField {
 
 /// Cross-platform wrapper for the browser-client type, which differs
 /// between desktop and Android builds.
-#[allow(dead_code)]
 pub enum BrowserClientField {
     #[cfg(not(target_os = "android"))]
-    Real(Arc<tokio::sync::Mutex<Option<axagent_core::browser_automation::PlaywrightClient>>>),
+    Real(Arc<tokio::sync::Mutex<Option<axagent_kit::browser_automation::PlaywrightClient>>>),
     #[cfg(target_os = "android")]
     Real(Arc<tokio::sync::Mutex<Option<serde_json::Value>>>),
     Dummy,

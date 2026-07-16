@@ -4,7 +4,7 @@
 //!
 //! 将 builtin_handlers 中的 ocr_image、ocr_detect_langs 迁移为 Tool trait。
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::Path;
@@ -26,11 +26,12 @@ impl Tool for OcrImageTool {
         ToolCategory::AiMedia
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let file_path = input
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let file_path = input.get("file_path").and_then(|v| v.as_str()).unwrap_or_default();
         let lang = input.get("lang").and_then(|v| v.as_str()).unwrap_or("eng");
 
         if file_path.is_empty() {
@@ -109,6 +110,11 @@ impl Tool for OcrDetectLangsTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::AiMedia
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -116,9 +122,7 @@ impl Tool for OcrDetectLangsTool {
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            tokio::process::Command::new("tesseract")
-                .arg("--list-langs")
-                .output(),
+            tokio::process::Command::new("tesseract").arg("--list-langs").output(),
         )
         .await;
 

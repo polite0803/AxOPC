@@ -114,12 +114,17 @@ export function useChatViewActions({
   const [statsOpen, setStatsOpen] = useState(false);
   const [stats, setStats] = useState<ConversationStats | null>(null);
 
+  // 顶部「X 个工具」Tag 的数据源。
+  // - 无 profile 时：返回全局已启用工具总数（兼容旧行为）
+  // - 有 profile 时：返回按该 profile 工具域筛选后的工具数（与 agent_query 一致）
+  // 关键：依赖 agent_profile_id，切换专家后自动刷新显示
+  const agentProfileId = activeConversation?.agent_profile_id ?? undefined;
   const [toolCount, setToolCount] = useState(0);
   useEffect(() => {
-    invoke<number>("get_tool_count")
+    invoke<number>("get_tool_count", { agentProfileId })
       .then(setToolCount)
       .catch(logIpcError("get_tool_count"));
-  }, []);
+  }, [agentProfileId]);
 
   useEffect(() => {
     if (editingTitle && titleInputRef.current) {
@@ -242,7 +247,14 @@ export function useChatViewActions({
       setEditingMessageId(null);
       setEditingMessageRole(null);
       setEditingContent("");
-      await regenerateMessage(aiMsg?.id);
+      // Fix: when no active AI message exists (e.g. all versions were deleted),
+      // fall back to any AI response for the edited user message, then to
+      // undefined (which triggers regenerateMessage's built-in last-user fallback).
+      const targetMsgId = aiMsg?.id
+        ?? msgs.find(
+          (m) => m.parent_message_id === editingMessageId && m.role === "assistant",
+        )?.id;
+      await regenerateMessage(targetMsgId);
     } catch (e) {
       messageApi.error(String(e));
     } finally {

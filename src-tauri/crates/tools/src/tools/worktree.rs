@@ -6,17 +6,20 @@
 
 use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::{Value, json};
 use std::process::Command;
 
-fn fire_hook(event: axagent_runtime_core::HookEvent, data: &serde_json::Value) {
-    let runner =
-        axagent_runtime_core::HookRunner::new(axagent_runtime_core::RuntimeHookConfig::default());
-    let _ = runner.run_event(event, &data.to_string());
+fn fire_hook(event: &str, data: &serde_json::Value) {
+    if let Some(firer) = crate::tools::agent::HOOK_FIRER.get() {
+        firer.fire_hook(event, &data.to_string());
+    }
 }
 
 fn git_root() -> Result<String, ToolError> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    let output = cmd
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|e| ToolError::execution_failed(format!("git 命令执行失败: {}", e)))?;
@@ -31,17 +34,15 @@ fn git_root() -> Result<String, ToolError> {
 }
 
 fn default_branch() -> String {
-    let output = Command::new("git")
-        .args(["branch", "-a"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout).ok()
-            } else {
-                None
-            }
-        });
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    let output = cmd.args(["branch", "-a"]).output().ok().and_then(|o| {
+        if o.status.success() {
+            String::from_utf8(o.stdout).ok()
+        } else {
+            None
+        }
+    });
     if let Some(ref branches) = output {
         for name in &["main", "master"] {
             if branches.lines().any(|l| l.contains(name)) {
@@ -53,7 +54,9 @@ fn default_branch() -> String {
 }
 
 fn list_worktrees() -> Result<Vec<(String, String, String)>, ToolError> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    hide_window(&mut cmd);
+    let output = cmd
         .args(["worktree", "list", "--porcelain"])
         .output()
         .map_err(|e| ToolError::execution_failed(format!("git worktree list 失败: {}", e)))?;
@@ -130,7 +133,9 @@ impl Tool for EnterWorktreeTool {
         if existing.iter().any(|(p, _, _)| p == &worktree_path) {
             return Err(ToolError::invalid_input(format!("worktree '{}' 已存在", sanitized)));
         }
-        let branch_status = Command::new("git")
+        let mut branch_cmd = Command::new("git");
+        hide_window(&mut branch_cmd);
+        let branch_status = branch_cmd
             .args(["branch", &branch_name, &base])
             .current_dir(&root)
             .output()
@@ -139,21 +144,22 @@ impl Tool for EnterWorktreeTool {
             let err = String::from_utf8_lossy(&branch_status.stderr);
             return Err(ToolError::execution_failed(format!("创建分支失败: {}", err)));
         }
-        let output = Command::new("git")
+        let mut worktree_cmd = Command::new("git");
+        hide_window(&mut worktree_cmd);
+        let output = worktree_cmd
             .args(["worktree", "add", &worktree_path, &branch_name])
             .current_dir(&root)
             .output()
             .map_err(|e| ToolError::execution_failed(format!("git worktree add 失败: {}", e)))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
-            let _ = Command::new("git")
-                .args(["branch", "-D", &branch_name])
-                .current_dir(&root)
-                .output();
+            let mut cleanup_cmd = Command::new("git");
+            hide_window(&mut cleanup_cmd);
+            let _ = cleanup_cmd.args(["branch", "-D", &branch_name]).current_dir(&root).output();
             return Err(ToolError::execution_failed(format!("创建 worktree 失败: {}", err)));
         }
         fire_hook(
-            axagent_runtime_core::HookEvent::ConfigChange,
+            "ConfigChange",
             &json!({
                 "name": sanitized, "branch": branch_name, "path": worktree_path, "root": root,
             }),
@@ -191,13 +197,12 @@ impl Tool for ExitWorktreeTool {
     async fn call(&self, i: Value, _c: &ToolContext) -> Result<ToolResult, ToolError> {
         let action = i["action"].as_str().unwrap_or("keep");
         if action != "remove" {
-            fire_hook(axagent_runtime_core::HookEvent::ConfigChange, &json!({"action": "keep"}));
+            fire_hook("ConfigChange", &json!({"action": "keep"}));
             return Ok(ToolResult::success("📤 已离开 worktree（文件已保留）"));
         }
         let discard = i["discard_changes"].as_bool().unwrap_or(false);
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let cwd =
+            std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         let worktrees = list_worktrees().unwrap_or_default();
         let current = worktrees.iter().find(|(p, _, _)| cwd.starts_with(p));
         let (wt_path, wt_branch) = match current {
@@ -219,11 +224,12 @@ impl Tool for ExitWorktreeTool {
         if discard {
             args.push("--force");
         }
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&root)
-            .output()
-            .map_err(|e| ToolError::execution_failed(format!("git worktree remove 失败: {}", e)))?;
+        let mut remove_cmd = Command::new("git");
+        hide_window(&mut remove_cmd);
+        let output =
+            remove_cmd.args(&args).current_dir(&root).output().map_err(|e| {
+                ToolError::execution_failed(format!("git worktree remove 失败: {}", e))
+            })?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             let hint = if err.contains("modified") || err.contains("untracked") {
@@ -234,13 +240,12 @@ impl Tool for ExitWorktreeTool {
             return Err(ToolError::execution_failed(format!("删除失败: {}{}", err, hint)));
         }
         if wt_branch != "detached" {
-            let _ = Command::new("git")
-                .args(["branch", "-D", &wt_branch])
-                .current_dir(&root)
-                .output();
+            let mut del_branch_cmd = Command::new("git");
+            hide_window(&mut del_branch_cmd);
+            let _ = del_branch_cmd.args(["branch", "-D", &wt_branch]).current_dir(&root).output();
         }
         fire_hook(
-            axagent_runtime_core::HookEvent::ConfigChange,
+            "ConfigChange",
             &json!({
                 "action": "remove", "path": wt_path, "branch": wt_branch, "discard_changes": discard,
             }),

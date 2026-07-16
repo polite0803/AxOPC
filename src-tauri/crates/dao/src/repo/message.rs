@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use axagent_entities::messages;
 use axagent_harness::constants;
 use axagent_harness::core_error::{AxAgentError, Result};
-use axagent_harness::types::{Attachment, ConversationStats, Message, MessagePage, MessageRole};
+use axagent_harness::types::{
+    Attachment, ConversationStats, DailyUsage, Message, MessagePage, MessageRole,
+};
 use axagent_harness::util_fns::{gen_id, now_ts};
 
 fn parse_role(s: &str) -> MessageRole {
@@ -106,13 +108,11 @@ pub async fn list_messages_page(
             .ok_or_else(|| AxAgentError::NotFound(format!("Message {}", cursor_id)))?;
 
         query = query.filter(
-            Condition::any()
-                .add(messages::Column::CreatedAt.lt(cursor.created_at))
-                .add(
-                    Condition::all()
-                        .add(messages::Column::CreatedAt.eq(cursor.created_at))
-                        .add(messages::Column::Id.lt(cursor.id.clone())),
-                ),
+            Condition::any().add(messages::Column::CreatedAt.lt(cursor.created_at)).add(
+                Condition::all()
+                    .add(messages::Column::CreatedAt.eq(cursor.created_at))
+                    .add(messages::Column::Id.lt(cursor.id.clone())),
+            ),
         );
     }
 
@@ -129,18 +129,10 @@ pub async fn list_messages_page(
     }
     rows.reverse();
 
-    let messages = rows
-        .into_iter()
-        .map(message_from_entity)
-        .collect::<Result<Vec<_>>>()?;
+    let messages = rows.into_iter().map(message_from_entity).collect::<Result<Vec<_>>>()?;
     let oldest_message_id = messages.first().map(|message| message.id.clone());
 
-    Ok(MessagePage {
-        messages,
-        has_older,
-        oldest_message_id,
-        total_active_count,
-    })
+    Ok(MessagePage { messages, has_older, oldest_message_id, total_active_count })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,6 +244,11 @@ pub async fn update_message_usage(
     }
     if let Some(crt) = cache_read_tokens {
         am.cache_read_tokens = Set(Some(crt));
+    }
+    // 同步写入 token_count 字段，作为 prompt+completion 的便利合计，
+    // 避免 dashboard 的 fallback 分支永远拿到 NULL（虽然当前 fallback 几乎不触发）。
+    if let (Some(pt), Some(ct)) = (prompt_tokens, completion_tokens) {
+        am.token_count = Set(Some(pt + ct));
     }
     am.update(db).await?;
     Ok(())
@@ -367,11 +364,8 @@ fn select_next_active_version(
     deleted: &messages::Model,
     versions: &[messages::Model],
 ) -> Option<messages::Model> {
-    let remaining: Vec<messages::Model> = versions
-        .iter()
-        .filter(|version| version.id != deleted.id)
-        .cloned()
-        .collect();
+    let remaining: Vec<messages::Model> =
+        versions.iter().filter(|version| version.id != deleted.id).cloned().collect();
     if remaining.is_empty() {
         return None;
     }
@@ -401,6 +395,7 @@ pub async fn delete_message(db: &DatabaseConnection, id: &str) -> Result<()> {
         .await?
         .ok_or_else(|| AxAgentError::NotFound(format!("Message {}", id)))?;
 
+    let conversation_id = target.conversation_id.clone();
     let txn = db.begin().await?;
 
     if target.role == "assistant"
@@ -423,11 +418,15 @@ pub async fn delete_message(db: &DatabaseConnection, id: &str) -> Result<()> {
     }
 
     let result = messages::Entity::delete_by_id(id).exec(&txn).await?;
-    txn.commit().await?;
 
     if result.rows_affected == 0 {
+        txn.rollback().await?;
         return Err(AxAgentError::NotFound(format!("Message {}", id)));
     }
+
+    crate::repo::conversation::decrement_message_count_in_txn(&txn, &conversation_id).await?;
+
+    txn.commit().await?;
     Ok(())
 }
 
@@ -436,10 +435,15 @@ pub async fn clear_conversation_messages(
     db: &DatabaseConnection,
     conversation_id: &str,
 ) -> Result<u64> {
+    let txn = db.begin().await?;
+
     let result = messages::Entity::delete_many()
         .filter(messages::Column::ConversationId.eq(conversation_id))
-        .exec(db)
+        .exec(&txn)
         .await?;
+
+    crate::repo::conversation::set_message_count(&txn, conversation_id, 0).await?;
+    txn.commit().await?;
 
     Ok(result.rows_affected)
 }
@@ -485,10 +489,8 @@ pub async fn list_message_versions(
         .all(db)
         .await?;
 
-    let tool_parent_ids: HashSet<String> = tool_rows
-        .into_iter()
-        .filter_map(|row| row.parent_message_id)
-        .collect();
+    let tool_parent_ids: HashSet<String> =
+        tool_rows.into_iter().filter_map(|row| row.parent_message_id).collect();
 
     rows.into_iter()
         .filter(|row| !tool_parent_ids.contains(&row.id))
@@ -527,9 +529,7 @@ pub async fn delete_message_group(db: &DatabaseConnection, user_message_id: &str
         .exec(db)
         .await?;
     // Delete the user message itself
-    messages::Entity::delete_by_id(user_message_id)
-        .exec(db)
-        .await?;
+    messages::Entity::delete_by_id(user_message_id).exec(db).await?;
     Ok(ai_result.rows_affected + 1)
 }
 
@@ -651,10 +651,9 @@ pub async fn get_conversation_stats(
         ))
         .await?;
 
-    let total_prompt = row
-        .as_ref()
-        .and_then(|r| r.try_get::<i64>("", "total_prompt_tokens").ok())
-        .unwrap_or(0) as u64;
+    let total_prompt =
+        row.as_ref().and_then(|r| r.try_get::<i64>("", "total_prompt_tokens").ok()).unwrap_or(0)
+            as u64;
     let total_completion = row
         .as_ref()
         .and_then(|r| r.try_get::<i64>("", "total_completion_tokens").ok())
@@ -663,9 +662,8 @@ pub async fn get_conversation_stats(
     let r = row.as_ref();
 
     Ok(ConversationStats {
-        total_messages: r
-            .and_then(|r| r.try_get::<i64>("", "total_messages").ok())
-            .unwrap_or(0) as u64,
+        total_messages: r.and_then(|r| r.try_get::<i64>("", "total_messages").ok()).unwrap_or(0)
+            as u64,
         total_user_messages: r
             .and_then(|r| r.try_get::<i64>("", "total_user_messages").ok())
             .unwrap_or(0) as u64,
@@ -685,6 +683,55 @@ pub async fn get_conversation_stats(
     })
 }
 
+pub async fn get_daily_message_usage(
+    db: &DatabaseConnection,
+    days: u32,
+) -> Result<Vec<DailyUsage>> {
+    use sea_orm::Statement;
+
+    // 用本地时区作为"天"分界，避免凌晨 0–8 点把"今日"算到昨日
+    let since = chrono::Local::now()
+        .checked_sub_signed(chrono::Duration::days(days as i64))
+        .unwrap_or_else(chrono::Local::now)
+        .timestamp_millis();
+
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            r#"
+                SELECT
+                    date(created_at / 1000, 'unixepoch', 'localtime') as date,
+                    COUNT(*) as message_count,
+                    COALESCE(SUM(prompt_tokens), 0) as total_prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) as total_completion_tokens,
+                    COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) as total_tokens
+                FROM messages
+                WHERE is_active = 1 AND created_at >= ?
+                GROUP BY date
+                ORDER BY date ASC
+            "#,
+            vec![since.into()],
+        ))
+        .await?;
+
+    let usage = rows
+        .iter()
+        .filter_map(|r| {
+            let date: Option<String> = r.try_get("", "date").ok();
+            date.map(|d| DailyUsage {
+                date: d,
+                message_count: r.try_get("", "message_count").unwrap_or(0),
+                total_prompt_tokens: r.try_get("", "total_prompt_tokens").unwrap_or(0),
+                total_completion_tokens: r.try_get("", "total_completion_tokens").unwrap_or(0),
+                total_tokens: r.try_get("", "total_tokens").unwrap_or(0),
+                total_cost_usd: 0.0,
+            })
+        })
+        .collect();
+
+    Ok(usage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,9 +743,8 @@ mod tests {
         let h = create_test_pool().await.unwrap();
         let db = &h.conn;
 
-        let conv = conversation::create_conversation(db, "Attach Chat", "m1", "p1", None)
-            .await
-            .unwrap();
+        let conv =
+            conversation::create_conversation(db, "Attach Chat", "m1", "p1", None).await.unwrap();
 
         let msg = create_message(
             db,

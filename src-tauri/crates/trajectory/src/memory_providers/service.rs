@@ -148,13 +148,14 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
+    /// 有效分数 = importance × 访问加成 + 层级奖励
+    ///
+    /// 注意：不再在此处追加时间衰减——衰减已由 `apply_decay_tick` 永久性地修改 importance，
+    /// 两处同时衰减会导致双重衰减（importance 被快速压低到不可用）。
     pub fn effective_score(&self) -> f64 {
-        let now = chrono::Utc::now().timestamp();
-        let hours_elapsed = ((now - self.last_accessed).max(0) as f64) / 3600.0;
-        let time_decay = (-self.decay_rate * hours_elapsed).exp();
         let access_boost = 1.0 + (1.0 + self.access_count as f64).ln();
         let tier_bonus = self.tier.prompt_priority() as f64 * 0.1;
-        self.importance * time_decay * access_boost + tier_bonus
+        self.importance * access_boost + tier_bonus
     }
 
     pub fn is_expired(&self) -> bool {
@@ -227,16 +228,6 @@ pub struct MemoryUsage {
     pub user_count: usize,
     pub total_tokens: usize,
     pub tier_counts: HashMap<String, usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub(crate) struct SearchResult {
-    pub session_id: String,
-    pub session_title: String,
-    pub message_content: String,
-    pub match_type: String,
-    pub score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,55 +399,58 @@ impl MemoryService {
             };
         }
 
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——查找在锁内完成，持锁期间不 .await
+        let (id, updated) = {
+            let mem = self.working_memory.write().await;
 
-        let found = mem
-            .entries
-            .values()
-            .find(|e| e.memory_type == target && e.content.contains(old_text));
+            let found = mem
+                .entries
+                .values()
+                .find(|e| e.memory_type == target && e.content.contains(old_text));
 
-        if let Some(found) = found {
-            let id = found.id.clone();
-            let now = chrono::Utc::now().timestamp();
-            let mut updated = found.clone();
-            updated.content = new_text.to_string();
-            updated.updated_at = now;
-            updated.last_accessed = now;
-
-            if let Err(e) = self.storage.save_memory(&updated).await {
-                return MemoryActionResult {
-                    success: false,
-                    message: format!("替换失败: {}", e),
-                    new_usage: None,
-                };
+            match found {
+                Some(found) => {
+                    let id = found.id.clone();
+                    let now = chrono::Utc::now().timestamp();
+                    let mut updated = found.clone();
+                    updated.content = new_text.to_string();
+                    updated.updated_at = now;
+                    updated.last_accessed = now;
+                    (id, updated)
+                },
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "未找到要替换的记忆".to_string(),
+                        new_usage: None,
+                    };
+                },
             }
+        }; // lock released here
 
-            if let Err(e) = self
-                .storage
-                .index_memory_fts(
-                    &updated.id,
-                    &updated.memory_type,
-                    &updated.content,
-                    &updated.tags,
-                )
-                .await
-            {
-                tracing::warn!("Failed to sync FTS5 index for replaced memory: {}", e);
-            }
-
-            mem.entries.insert(id, updated);
-
-            MemoryActionResult {
-                success: true,
-                message: "已替换记忆".to_string(),
-                new_usage: Some(self.get_memory_usage().await),
-            }
-        } else {
-            MemoryActionResult {
+        if let Err(e) = self.storage.save_memory(&updated).await {
+            return MemoryActionResult {
                 success: false,
-                message: "未找到要替换的记忆".to_string(),
+                message: format!("替换失败: {}", e),
                 new_usage: None,
-            }
+            };
+        }
+
+        if let Err(e) = self
+            .storage
+            .index_memory_fts(&updated.id, &updated.memory_type, &updated.content, &updated.tags)
+            .await
+        {
+            tracing::warn!("Failed to sync FTS5 index for replaced memory: {}", e);
+        }
+
+        let mut mem = self.working_memory.write().await;
+        mem.entries.insert(id, updated);
+
+        MemoryActionResult {
+            success: true,
+            message: "已替换记忆".to_string(),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 
@@ -469,87 +463,113 @@ impl MemoryService {
             };
         }
 
-        let mut mem = self.working_memory.write().await;
-
-        let found = mem
-            .entries
-            .values()
-            .find(|e| e.memory_type == target && e.content.contains(text));
-
-        if let Some(found) = found {
-            let id = found.id.clone();
-            if let Err(e) = self.storage.delete_memory(&id).await {
-                return MemoryActionResult {
-                    success: false,
-                    message: format!("删除失败: {}", e),
-                    new_usage: None,
-                };
+        // P0: 缩小锁范围——查找在锁内完成，持锁期间不 .await
+        let id = {
+            let mem = self.working_memory.read().await;
+            let found =
+                mem.entries.values().find(|e| e.memory_type == target && e.content.contains(text));
+            match found {
+                Some(f) => f.id.clone(),
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "未找到要删除的记忆".to_string(),
+                        new_usage: None,
+                    };
+                },
             }
+        };
 
-            if let Err(e) = self.storage.delete_memory_fts(&id).await {
-                tracing::warn!("Failed to remove memory from FTS5 index: {}", e);
-            }
-
-            mem.entries.remove(&id);
-
-            MemoryActionResult {
-                success: true,
-                message: "已删除记忆".to_string(),
-                new_usage: Some(self.get_memory_usage().await),
-            }
-        } else {
-            MemoryActionResult {
+        if let Err(e) = self.storage.delete_memory(&id).await {
+            return MemoryActionResult {
                 success: false,
-                message: "未找到要删除的记忆".to_string(),
+                message: format!("删除失败: {}", e),
                 new_usage: None,
-            }
+            };
+        }
+
+        if let Err(e) = self.storage.delete_memory_fts(&id).await {
+            tracing::warn!("Failed to remove memory from FTS5 index: {}", e);
+        }
+
+        {
+            let mut mem = self.working_memory.write().await;
+            mem.entries.remove(&id);
+        }
+
+        MemoryActionResult {
+            success: true,
+            message: "已删除记忆".to_string(),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 
     // ── Tier Management ──────────────────────────────────────────────────────
 
     pub async fn promote_memory(&self, id: &str) -> MemoryActionResult {
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——持锁期间不 .await
+        let promote_clone = {
+            let mut mem = self.working_memory.write().await;
 
-        if let Some(entry) = mem.entries.get_mut(id) {
-            if let Some(next_tier) = entry.tier.next_tier() {
-                entry.tier = next_tier;
-                entry.decay_rate = next_tier.default_decay_rate();
-                entry.updated_at = chrono::Utc::now().timestamp();
-
-                if let Err(e) = self.storage.save_memory(entry).await {
+            let entry = match mem.entries.get_mut(id) {
+                Some(e) => e,
+                None => {
                     return MemoryActionResult {
                         success: false,
-                        message: format!("晋升保存失败: {}", e),
+                        message: "未找到指定记忆".to_string(),
                         new_usage: None,
                     };
-                }
+                },
+            };
 
-                return MemoryActionResult {
-                    success: true,
-                    message: format!("记忆已晋升到 {} 层", next_tier.as_str()),
-                    new_usage: Some(self.get_memory_usage().await),
-                };
-            } else {
-                return MemoryActionResult {
-                    success: false,
-                    message: "记忆已在最高层，无法继续晋升".to_string(),
-                    new_usage: None,
-                };
-            }
+            let next_tier = match entry.tier.next_tier() {
+                Some(t) => t,
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "记忆已在最高层，无法继续晋升".to_string(),
+                        new_usage: None,
+                    };
+                },
+            };
+
+            entry.tier = next_tier;
+            entry.decay_rate = next_tier.default_decay_rate();
+            entry.updated_at = chrono::Utc::now().timestamp();
+            entry.clone()
+        }; // lock released here
+
+        if let Err(e) = self.storage.save_memory(&promote_clone).await {
+            return MemoryActionResult {
+                success: false,
+                message: format!("晋升保存失败: {}", e),
+                new_usage: None,
+            };
         }
 
         MemoryActionResult {
-            success: false,
-            message: "未找到指定记忆".to_string(),
-            new_usage: None,
+            success: true,
+            message: format!("记忆已晋升到 {} 层", promote_clone.tier.as_str()),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 
     pub async fn demote_memory(&self, id: &str) -> MemoryActionResult {
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——持锁期间不 .await
+        let demote_clone = {
+            let mut mem = self.working_memory.write().await;
 
-        if let Some(entry) = mem.entries.get_mut(id) {
+            let entry = match mem.entries.get_mut(id) {
+                Some(e) => e,
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "未找到指定记忆".to_string(),
+                        new_usage: None,
+                    };
+                },
+            };
+
             let lower_tier = match entry.tier {
                 MemoryTier::Core => MemoryTier::LongTerm,
                 MemoryTier::LongTerm => MemoryTier::Working,
@@ -566,58 +586,67 @@ impl MemoryService {
             entry.tier = lower_tier;
             entry.decay_rate = lower_tier.default_decay_rate();
             entry.updated_at = chrono::Utc::now().timestamp();
+            entry.clone()
+        }; // lock released here
 
-            if let Err(e) = self.storage.save_memory(entry).await {
-                return MemoryActionResult {
-                    success: false,
-                    message: format!("降级保存失败: {}", e),
-                    new_usage: None,
-                };
-            }
-
+        if let Err(e) = self.storage.save_memory(&demote_clone).await {
             return MemoryActionResult {
-                success: true,
-                message: format!("记忆已降级到 {} 层", lower_tier.as_str()),
-                new_usage: Some(self.get_memory_usage().await),
+                success: false,
+                message: format!("降级保存失败: {}", e),
+                new_usage: None,
             };
         }
 
         MemoryActionResult {
-            success: false,
-            message: "未找到指定记忆".to_string(),
-            new_usage: None,
+            success: true,
+            message: format!("记忆已降级到 {} 层", demote_clone.tier.as_str()),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 
     async fn enforce_tier_capacity(&self, tier: MemoryTier) {
         let capacity = tier.default_capacity();
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——持锁期间不 .await
+        let evict_targets: Vec<String> = {
+            let mem = self.working_memory.read().await;
 
-        let tier_entries: Vec<(String, f64)> = mem
-            .entries
-            .iter()
-            .filter(|(_, e)| e.tier == tier)
-            .map(|(id, e)| (id.clone(), e.effective_score()))
-            .collect();
+            let tier_entries: Vec<(String, f64)> = mem
+                .entries
+                .iter()
+                .filter(|(_, e)| e.tier == tier)
+                .map(|(id, e)| (id.clone(), e.effective_score()))
+                .collect();
 
-        if tier_entries.len() > capacity {
+            if tier_entries.len() <= capacity {
+                return;
+            }
+
             let mut sorted = tier_entries;
             sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
             let to_evict = sorted.len() - capacity;
             let eviction_threshold = self.config.eviction_score_threshold;
-            let storage = self.storage.clone();
-            for (id, score) in sorted.iter().take(to_evict) {
-                if *score < eviction_threshold {
-                    tracing::info!("Evicting low-score memory {} (score={:.4})", id, score);
-                    if let Err(e) = storage.delete_memory(id).await {
-                        tracing::warn!("Failed to evict memory {}: {}", id, e);
-                    }
-                    if let Err(e) = storage.delete_memory_fts(id).await {
-                        tracing::warn!("Failed to remove evicted memory from FTS5: {}", e);
-                    }
-                    mem.entries.remove(id);
-                }
+            sorted
+                .into_iter()
+                .take(to_evict)
+                .filter(|(_, score)| *score < eviction_threshold)
+                .map(|(id, _)| id)
+                .collect()
+        };
+
+        for id in &evict_targets {
+            if let Err(e) = self.storage.delete_memory(id).await {
+                tracing::warn!("Failed to evict memory {}: {}", id, e);
+            }
+            if let Err(e) = self.storage.delete_memory_fts(id).await {
+                tracing::warn!("Failed to remove evicted memory from FTS5: {}", e);
+            }
+        }
+
+        if !evict_targets.is_empty() {
+            let mut mem = self.working_memory.write().await;
+            for id in &evict_targets {
+                mem.entries.remove(id);
             }
         }
     }
@@ -631,12 +660,8 @@ impl MemoryService {
         let mut evicted = 0;
         let mut to_promote = Vec::new();
 
-        let expired_ids: Vec<String> = mem
-            .entries
-            .iter()
-            .filter(|(_, e)| e.is_expired())
-            .map(|(id, _)| id.clone())
-            .collect();
+        let expired_ids: Vec<String> =
+            mem.entries.iter().filter(|(_, e)| e.is_expired()).map(|(id, _)| id.clone()).collect();
 
         for id in &expired_ids {
             if let Err(e) = self.storage.delete_memory(id).await {
@@ -693,10 +718,8 @@ impl MemoryService {
         let mem = self.working_memory.read().await;
 
         let content_lower = content.to_lowercase();
-        let content_words: Vec<&str> = content_lower
-            .split_whitespace()
-            .filter(|w| w.len() > 2)
-            .collect();
+        let content_words: Vec<&str> =
+            content_lower.split_whitespace().filter(|w| w.len() > 2).collect();
 
         if content_words.is_empty() {
             return None;
@@ -704,19 +727,14 @@ impl MemoryService {
 
         for entry in mem.entries.values() {
             let entry_lower = entry.content.to_lowercase();
-            let entry_words: Vec<&str> = entry_lower
-                .split_whitespace()
-                .filter(|w| w.len() > 2)
-                .collect();
+            let entry_words: Vec<&str> =
+                entry_lower.split_whitespace().filter(|w| w.len() > 2).collect();
 
             if entry_words.is_empty() {
                 continue;
             }
 
-            let intersection = content_words
-                .iter()
-                .filter(|w| entry_words.contains(w))
-                .count();
+            let intersection = content_words.iter().filter(|w| entry_words.contains(w)).count();
             let union = content_words.len() + entry_words.len() - intersection;
             let similarity = if union > 0 {
                 intersection as f64 / union as f64
@@ -744,10 +762,8 @@ impl MemoryService {
         let mem = self.working_memory.read().await;
 
         let content_chars: Vec<char> = content.to_lowercase().chars().collect();
-        let content_bigrams: std::collections::HashSet<String> = content_chars
-            .windows(2)
-            .map(|w| w.iter().collect::<String>())
-            .collect();
+        let content_bigrams: std::collections::HashSet<String> =
+            content_chars.windows(2).map(|w| w.iter().collect::<String>()).collect();
 
         let mut best_match: Option<(String, f64, String)> = None;
 
@@ -757,10 +773,8 @@ impl MemoryService {
                     continue;
                 }
                 let entry_chars: Vec<char> = entry.content.to_lowercase().chars().collect();
-                let entry_bigrams: std::collections::HashSet<String> = entry_chars
-                    .windows(2)
-                    .map(|w| w.iter().collect::<String>())
-                    .collect();
+                let entry_bigrams: std::collections::HashSet<String> =
+                    entry_chars.windows(2).map(|w| w.iter().collect::<String>()).collect();
 
                 if entry_bigrams.is_empty() {
                     continue;
@@ -794,9 +808,7 @@ impl MemoryService {
 
         if let Some((_existing_id, _similarity, existing_content)) = best_match {
             let merged = self.merge_content(&existing_content, content);
-            return self
-                .replace_memory(target, &existing_content, &merged)
-                .await;
+            return self.replace_memory(target, &existing_content, &merged).await;
         }
 
         self.add_memory(target, content).await
@@ -827,30 +839,15 @@ impl MemoryService {
 
         let mut tier_counts: HashMap<String, usize> = HashMap::new();
         for entry in mem.entries.values() {
-            *tier_counts
-                .entry(entry.tier.as_str().to_string())
-                .or_insert(0) += 1;
+            *tier_counts.entry(entry.tier.as_str().to_string()).or_insert(0) += 1;
         }
 
-        let memory_count = mem
-            .entries
-            .values()
-            .filter(|e| e.memory_type == "memory")
-            .count();
-        let user_count = mem
-            .entries
-            .values()
-            .filter(|e| e.memory_type == "user")
-            .count();
+        let memory_count = mem.entries.values().filter(|e| e.memory_type == "memory").count();
+        let user_count = mem.entries.values().filter(|e| e.memory_type == "user").count();
 
         let total_tokens: usize = mem.entries.values().map(|e| e.content.len() / 4).sum();
 
-        MemoryUsage {
-            memory_count,
-            user_count,
-            total_tokens,
-            tier_counts,
-        }
+        MemoryUsage { memory_count, user_count, total_tokens, tier_counts }
     }
 
     pub async fn get_working_memory(&self) -> WorkingMemory {
@@ -979,10 +976,8 @@ impl MemoryService {
         let mem = self.working_memory.read().await;
 
         let query_lower = query.to_lowercase();
-        let query_words: Vec<&str> = query_lower
-            .split_whitespace()
-            .filter(|w| w.len() > 1)
-            .collect();
+        let query_words: Vec<&str> =
+            query_lower.split_whitespace().filter(|w| w.len() > 1).collect();
 
         let now = chrono::Utc::now().timestamp();
         let recency_boost = |last_accessed: i64| -> f64 {
@@ -1004,11 +999,8 @@ impl MemoryService {
             .filter(|e| !e.is_expired())
             .filter_map(|entry| {
                 let content_lower = entry.content.to_lowercase();
-                let matched_words: Vec<&str> = query_words
-                    .iter()
-                    .filter(|w| content_lower.contains(*w))
-                    .copied()
-                    .collect();
+                let matched_words: Vec<&str> =
+                    query_words.iter().filter(|w| content_lower.contains(*w)).copied().collect();
 
                 if matched_words.is_empty() {
                     return None;
@@ -1033,10 +1025,7 @@ impl MemoryService {
                     ),
                 };
 
-                Some(ExplainedSearchResult {
-                    entry: entry.clone(),
-                    explanation,
-                })
+                Some(ExplainedSearchResult { entry: entry.clone(), explanation })
             })
             .collect();
 
@@ -1090,7 +1079,22 @@ impl MemoryService {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        results.into_iter().take(limit).collect()
+        let results: Vec<MemoryEntry> = results.into_iter().take(limit).collect();
+
+        let touched_ids: Vec<String> = results.iter().map(|e| e.id.clone()).collect();
+        drop(mem);
+
+        // SECURITY: 缩小锁范围，确保持锁期间不 .await
+        if !touched_ids.is_empty() {
+            let mut mem = self.working_memory.write().await;
+            for id in &touched_ids {
+                if let Some(entry) = mem.entries.get_mut(id) {
+                    entry.touch();
+                }
+            }
+        }
+
+        results
     }
 
     pub async fn get_memories_grouped_by_time(&self) -> TimeGroupedMemories {
@@ -1135,31 +1139,38 @@ impl MemoryService {
     }
 
     pub async fn update_importance(&self, id: &str, delta: f64) -> MemoryActionResult {
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——持锁期间不 .await
+        let updated = {
+            let mut mem = self.working_memory.write().await;
 
-        if let Some(entry) = mem.entries.get_mut(id) {
+            let entry = match mem.entries.get_mut(id) {
+                Some(e) => e,
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "未找到指定记忆".to_string(),
+                        new_usage: None,
+                    };
+                },
+            };
+
             entry.importance = (entry.importance + delta).clamp(0.0, 1.0);
             entry.updated_at = chrono::Utc::now().timestamp();
+            entry.clone()
+        }; // lock released here
 
-            if let Err(e) = self.storage.save_memory(entry).await {
-                return MemoryActionResult {
-                    success: false,
-                    message: format!("更新重要性失败: {}", e),
-                    new_usage: None,
-                };
-            }
-
-            MemoryActionResult {
-                success: true,
-                message: format!("重要性已更新为 {:.2}", entry.importance),
-                new_usage: Some(self.get_memory_usage().await),
-            }
-        } else {
-            MemoryActionResult {
+        if let Err(e) = self.storage.save_memory(&updated).await {
+            return MemoryActionResult {
                 success: false,
-                message: "未找到指定记忆".to_string(),
+                message: format!("更新重要性失败: {}", e),
                 new_usage: None,
-            }
+            };
+        }
+
+        MemoryActionResult {
+            success: true,
+            message: format!("重要性已更新为 {:.2}", updated.importance),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 
@@ -1169,11 +1180,7 @@ impl MemoryService {
         limit: usize,
     ) -> Vec<GraphEnhancedResult> {
         let base_results = self.search_memories(query, limit).await;
-        let entities = self
-            .storage
-            .search_entities(query, 10)
-            .await
-            .unwrap_or_default();
+        let entities = self.storage.search_entities(query, 10).await.unwrap_or_default();
 
         let entity_ids: Vec<String> = entities.iter().map(|e| e.id.clone()).collect();
         let mut related_entity_ids = std::collections::HashSet::new();
@@ -1225,10 +1232,7 @@ impl MemoryService {
         let entities = match self.storage.get_all_entities().await {
             Ok(e) => e,
             Err(_) => {
-                return DisambiguationResult {
-                    merged: 0,
-                    total: 0,
-                };
+                return DisambiguationResult { merged: 0, total: 0 };
             },
         };
 
@@ -1249,14 +1253,8 @@ impl MemoryService {
                 let name_b = entities[j].name.to_lowercase().trim().to_string();
 
                 let is_same = name_a == name_b
-                    || entities[i]
-                        .aliases
-                        .iter()
-                        .any(|a| a.to_lowercase() == name_b)
-                    || entities[j]
-                        .aliases
-                        .iter()
-                        .any(|a| a.to_lowercase() == name_a);
+                    || entities[i].aliases.iter().any(|a| a.to_lowercase() == name_b)
+                    || entities[j].aliases.iter().any(|a| a.to_lowercase() == name_a);
 
                 if is_same && entities[i].entity_type == entities[j].entity_type {
                     let keep_id = if entities[i].mention_count >= entities[j].mention_count {
@@ -1270,10 +1268,7 @@ impl MemoryService {
                         &entities[i]
                     };
 
-                    if let Ok(rels) = self
-                        .storage
-                        .get_relationships_by_entity(&remove_id.id)
-                        .await
+                    if let Ok(rels) = self.storage.get_relationships_by_entity(&remove_id.id).await
                     {
                         for rel in &rels {
                             let new_source = if rel.source_id == remove_id.id {
@@ -1361,10 +1356,8 @@ impl MemoryService {
             }
 
             if cluster_ids.len() > 1 {
-                let cluster_entries: Vec<MemoryEntry> = cluster_ids
-                    .iter()
-                    .filter_map(|id| mem.entries.get(id).cloned())
-                    .collect();
+                let cluster_entries: Vec<MemoryEntry> =
+                    cluster_ids.iter().filter_map(|id| mem.entries.get(id).cloned()).collect();
 
                 let combined_content: Vec<String> =
                     cluster_entries.iter().map(|e| e.content.clone()).collect();
@@ -1372,11 +1365,8 @@ impl MemoryService {
                 let avg_importance = cluster_entries.iter().map(|e| e.importance).sum::<f64>()
                     / cluster_entries.len() as f64;
 
-                let best_tier = cluster_entries
-                    .iter()
-                    .map(|e| e.tier.prompt_priority())
-                    .max()
-                    .unwrap_or(1);
+                let best_tier =
+                    cluster_entries.iter().map(|e| e.tier.prompt_priority()).max().unwrap_or(1);
 
                 clusters.push(MemoryCluster {
                     ids: cluster_ids,
@@ -1391,9 +1381,21 @@ impl MemoryService {
     }
 
     pub async fn apply_user_feedback(&self, memory_id: &str, feedback: &str) -> MemoryActionResult {
-        let mut mem = self.working_memory.write().await;
+        // P0: 缩小锁范围——持锁期间不 .await
+        let updated = {
+            let mut mem = self.working_memory.write().await;
 
-        if let Some(entry) = mem.entries.get_mut(memory_id) {
+            let entry = match mem.entries.get_mut(memory_id) {
+                Some(e) => e,
+                None => {
+                    return MemoryActionResult {
+                        success: false,
+                        message: "未找到指定记忆".to_string(),
+                        new_usage: None,
+                    };
+                },
+            };
+
             match feedback {
                 "useful" | "positive" => {
                     entry.importance = (entry.importance + 0.15).min(1.0);
@@ -1416,33 +1418,28 @@ impl MemoryService {
             }
 
             entry.updated_at = chrono::Utc::now().timestamp();
+            entry.clone()
+        }; // lock released here
 
-            if let Err(e) = self.storage.save_memory(entry).await {
-                return MemoryActionResult {
-                    success: false,
-                    message: format!("反馈保存失败: {}", e),
-                    new_usage: None,
-                };
-            }
-
-            let action_desc = match feedback {
-                "useful" | "positive" => "重要性提升",
-                "not_useful" | "negative" => "重要性降低",
-                "outdated" => "标记过期",
-                _ => "已处理",
-            };
-
-            MemoryActionResult {
-                success: true,
-                message: format!("反馈已应用: {} (重要性={:.2})", action_desc, entry.importance),
-                new_usage: Some(self.get_memory_usage().await),
-            }
-        } else {
-            MemoryActionResult {
+        if let Err(e) = self.storage.save_memory(&updated).await {
+            return MemoryActionResult {
                 success: false,
-                message: "未找到指定记忆".to_string(),
+                message: format!("反馈保存失败: {}", e),
                 new_usage: None,
-            }
+            };
+        }
+
+        let action_desc = match feedback {
+            "useful" | "positive" => "重要性提升",
+            "not_useful" | "negative" => "重要性降低",
+            "outdated" => "标记过期",
+            _ => "已处理",
+        };
+
+        MemoryActionResult {
+            success: true,
+            message: format!("反馈已应用: {} (重要性={:.2})", action_desc, updated.importance),
+            new_usage: Some(self.get_memory_usage().await),
         }
     }
 }

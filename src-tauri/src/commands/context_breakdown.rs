@@ -53,9 +53,9 @@ async fn count_messages_by_role(
     use sea_orm::QueryFilter;
     use sea_orm::entity::prelude::*;
 
-    let rows = axagent_core::entity::messages::Entity::find()
-        .filter(axagent_core::entity::messages::Column::ConversationId.eq(conversation_id))
-        .filter(axagent_core::entity::messages::Column::IsActive.eq(1))
+    let rows = axagent_entities::messages::Entity::find()
+        .filter(axagent_entities::messages::Column::ConversationId.eq(conversation_id))
+        .filter(axagent_entities::messages::Column::IsActive.eq(1))
         .all(db)
         .await
         .map_err(|e| e.to_string())?;
@@ -65,16 +65,9 @@ async fn count_messages_by_role(
     let total = rows.len() as u64;
 
     // 在 metadata 中累计 token
-    let prompt_total: u64 = rows
-        .iter()
-        .filter_map(|m| m.prompt_tokens)
-        .map(|t| t as u64)
-        .sum();
-    let completion_total: u64 = rows
-        .iter()
-        .filter_map(|m| m.completion_tokens)
-        .map(|t| t as u64)
-        .sum();
+    let prompt_total: u64 = rows.iter().filter_map(|m| m.prompt_tokens).map(|t| t as u64).sum();
+    let completion_total: u64 =
+        rows.iter().filter_map(|m| m.completion_tokens).map(|t| t as u64).sum();
 
     Ok((total, user_count, tool_count, prompt_total + completion_total))
 }
@@ -87,7 +80,7 @@ pub async fn get_context_breakdown(
     let db = state.harness.db();
 
     // ── 1) 获取对话配置 ──
-    let conv = axagent_core::repo::conversation::get_conversation(db, &conversation_id)
+    let conv = axagent_dao::repo::conversation::get_conversation(db, &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 

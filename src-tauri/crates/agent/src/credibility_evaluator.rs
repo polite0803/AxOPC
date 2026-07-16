@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::research_state::{SearchResult, SourceType};
+use crate::research_state::{ResearchStateResult, SourceType};
 use crate::source_validator::SourceValidationResult;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,13 +18,7 @@ pub struct CredibilityScore {
 impl CredibilityScore {
     pub fn new(authority: f32, consistency: f32, recency: f32, objectivity: f32) -> Self {
         let overall = Self::weighted_score(authority, consistency, recency, objectivity);
-        Self {
-            overall,
-            authority,
-            consistency,
-            recency,
-            objectivity,
-        }
+        Self { overall, authority, consistency, recency, objectivity }
     }
 
     fn weighted_score(authority: f32, consistency: f32, recency: f32, objectivity: f32) -> f32 {
@@ -32,23 +26,11 @@ impl CredibilityScore {
     }
 
     pub fn min() -> Self {
-        Self {
-            overall: 0.0,
-            authority: 0.0,
-            consistency: 0.0,
-            recency: 0.0,
-            objectivity: 0.0,
-        }
+        Self { overall: 0.0, authority: 0.0, consistency: 0.0, recency: 0.0, objectivity: 0.0 }
     }
 
     pub fn max() -> Self {
-        Self {
-            overall: 1.0,
-            authority: 1.0,
-            consistency: 1.0,
-            recency: 1.0,
-            objectivity: 1.0,
-        }
+        Self { overall: 1.0, authority: 1.0, consistency: 1.0, recency: 1.0, objectivity: 1.0 }
     }
 
     pub fn is_high(&self) -> bool {
@@ -111,12 +93,7 @@ struct AuthorityWeight {
 
 impl Default for AuthorityWeight {
     fn default() -> Self {
-        Self {
-            base: 0.5,
-            official: 0.95,
-            media: 0.75,
-            personal: 0.40,
-        }
+        Self { base: 0.5, official: 0.95, media: 0.75, personal: 0.40 }
     }
 }
 
@@ -126,88 +103,45 @@ impl CredibilityEvaluator {
 
         source_weights.insert(
             SourceType::Academic,
-            AuthorityWeight {
-                base: 0.9,
-                official: 0.95,
-                media: 0.85,
-                personal: 0.7,
-            },
+            AuthorityWeight { base: 0.9, official: 0.95, media: 0.85, personal: 0.7 },
         );
 
         source_weights.insert(
             SourceType::Documentation,
-            AuthorityWeight {
-                base: 0.85,
-                official: 0.9,
-                media: 0.8,
-                personal: 0.75,
-            },
+            AuthorityWeight { base: 0.85, official: 0.9, media: 0.8, personal: 0.75 },
         );
 
         source_weights.insert(
             SourceType::GitHub,
-            AuthorityWeight {
-                base: 0.8,
-                official: 0.85,
-                media: 0.75,
-                personal: 0.7,
-            },
+            AuthorityWeight { base: 0.8, official: 0.85, media: 0.75, personal: 0.7 },
         );
 
         source_weights.insert(
             SourceType::News,
-            AuthorityWeight {
-                base: 0.7,
-                official: 0.85,
-                media: 0.75,
-                personal: 0.5,
-            },
+            AuthorityWeight { base: 0.7, official: 0.85, media: 0.75, personal: 0.5 },
         );
 
         source_weights.insert(
             SourceType::Wikipedia,
-            AuthorityWeight {
-                base: 0.65,
-                official: 0.75,
-                media: 0.65,
-                personal: 0.55,
-            },
+            AuthorityWeight { base: 0.65, official: 0.75, media: 0.65, personal: 0.55 },
         );
 
         source_weights.insert(
             SourceType::Web,
-            AuthorityWeight {
-                base: 0.5,
-                official: 0.8,
-                media: 0.6,
-                personal: 0.35,
-            },
+            AuthorityWeight { base: 0.5, official: 0.8, media: 0.6, personal: 0.35 },
         );
 
         source_weights.insert(
             SourceType::Blog,
-            AuthorityWeight {
-                base: 0.4,
-                official: 0.7,
-                media: 0.5,
-                personal: 0.3,
-            },
+            AuthorityWeight { base: 0.4, official: 0.7, media: 0.5, personal: 0.3 },
         );
 
         source_weights.insert(
             SourceType::Forum,
-            AuthorityWeight {
-                base: 0.35,
-                official: 0.6,
-                media: 0.45,
-                personal: 0.25,
-            },
+            AuthorityWeight { base: 0.35, official: 0.6, media: 0.45, personal: 0.25 },
         );
 
-        Self {
-            source_weights,
-            recency_threshold_days: 365,
-        }
+        Self { source_weights, recency_threshold_days: 365 }
     }
 
     pub fn with_recency_threshold(mut self, days: i64) -> Self {
@@ -215,7 +149,7 @@ impl CredibilityEvaluator {
         self
     }
 
-    pub async fn evaluate(&self, result: &SearchResult) -> CredibilityAssessment {
+    pub async fn evaluate(&self, result: &ResearchStateResult) -> CredibilityAssessment {
         let authority = self.evaluate_authority(result).await;
         let consistency = self.evaluate_consistency(result).await;
         let recency = self.evaluate_recency(result);
@@ -264,7 +198,7 @@ impl CredibilityEvaluator {
 
     pub async fn evaluate_with_validation(
         &self,
-        result: &SearchResult,
+        result: &ResearchStateResult,
         validation: SourceValidationResult,
     ) -> CredibilityAssessment {
         let mut assessment = self.evaluate(result).await;
@@ -280,7 +214,7 @@ impl CredibilityEvaluator {
         assessment
     }
 
-    async fn evaluate_authority(&self, result: &SearchResult) -> FactorResult {
+    async fn evaluate_authority(&self, result: &ResearchStateResult) -> FactorResult {
         let weight = self
             .source_weights
             .get(&result.source_type)
@@ -333,7 +267,7 @@ impl CredibilityEvaluator {
         }
     }
 
-    async fn evaluate_consistency(&self, _result: &SearchResult) -> FactorResult {
+    async fn evaluate_consistency(&self, _result: &ResearchStateResult) -> FactorResult {
         FactorResult {
             dimension: FactorDimension::Consistency,
             score: 0.7,
@@ -341,7 +275,7 @@ impl CredibilityEvaluator {
         }
     }
 
-    fn evaluate_recency(&self, result: &SearchResult) -> FactorResult {
+    fn evaluate_recency(&self, result: &ResearchStateResult) -> FactorResult {
         let recency_score = match &result.published_date {
             Some(date_str) => {
                 if let Ok(date) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
@@ -388,7 +322,7 @@ impl CredibilityEvaluator {
         }
     }
 
-    async fn evaluate_objectivity(&self, result: &SearchResult) -> FactorResult {
+    async fn evaluate_objectivity(&self, result: &ResearchStateResult) -> FactorResult {
         let snippet_lower = result.snippet.to_lowercase();
 
         let subjective_indicators = [
@@ -439,7 +373,10 @@ impl CredibilityEvaluator {
         }
     }
 
-    pub async fn evaluate_batch(&self, results: &[SearchResult]) -> Vec<CredibilityAssessment> {
+    pub async fn evaluate_batch(
+        &self,
+        results: &[ResearchStateResult],
+    ) -> Vec<CredibilityAssessment> {
         let futures: Vec<_> = results.iter().map(|r| self.evaluate(r)).collect();
         futures::future::join_all(futures).await
     }
@@ -473,10 +410,8 @@ impl CredibilityRanking {
     }
 
     pub fn rank(&self, assessments: Vec<CredibilityAssessment>) -> Vec<CredibilityAssessment> {
-        let mut filtered: Vec<_> = assessments
-            .into_iter()
-            .filter(|a| a.credibility.overall >= self.min_score)
-            .collect();
+        let mut filtered: Vec<_> =
+            assessments.into_iter().filter(|a| a.credibility.overall >= self.min_score).collect();
 
         filtered.sort_by(|a, b| {
             b.credibility
@@ -503,7 +438,7 @@ mod tests {
     async fn test_evaluate_academic_source() {
         let evaluator = CredibilityEvaluator::new();
 
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Academic,
             "https://arxiv.org/abs/2103.00001".to_string(),
             "A Study on Machine Learning".to_string(),
@@ -520,7 +455,7 @@ mod tests {
     async fn test_evaluate_blog_source() {
         let evaluator = CredibilityEvaluator::new();
 
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Blog,
             "https://personal-blog.com/post".to_string(),
             "I think this is the best framework".to_string(),
@@ -615,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_github_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::GitHub,
             "https://github.com/rust-lang/rust".to_string(),
             "Rust Programming Language".to_string(),
@@ -629,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_news_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::News,
             "https://news.example.com/article".to_string(),
             "Official report on climate change".to_string(),
@@ -642,7 +577,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_forum_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Forum,
             "https://forum.example.com/thread".to_string(),
             "Personal experience".to_string(),
@@ -655,7 +590,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_with_recent_date() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Academic,
             "https://arxiv.org/abs/test".to_string(),
             "Recent Paper".to_string(),
@@ -669,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_with_old_date() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Academic,
             "https://arxiv.org/abs/old".to_string(),
             "Old Paper".to_string(),
@@ -683,7 +618,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_no_date() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Web,
             "https://example.com".to_string(),
             "No Date Article".to_string(),
@@ -696,7 +631,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_invalid_date() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Web,
             "https://example.com".to_string(),
             "Bad Date".to_string(),
@@ -710,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_subjective_content() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Blog,
             "https://blog.example.com".to_string(),
             "My Opinion".to_string(),
@@ -723,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_objective_content() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Academic,
             "https://arxiv.org/abs/test".to_string(),
             "Research Study".to_string(),
@@ -736,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_with_validation_adjusts_score() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Academic,
             "https://arxiv.org/abs/test".to_string(),
             "Validated Paper".to_string(),
@@ -750,9 +685,7 @@ mod tests {
             score: 0.9,
             warnings: vec![],
         };
-        let assessment_with_val = evaluator
-            .evaluate_with_validation(&result, validation)
-            .await;
+        let assessment_with_val = evaluator.evaluate_with_validation(&result, validation).await;
         assert!(assessment_with_val.validation_result.is_some());
         assert!(assessment_with_val.credibility.overall != assessment_no_val.credibility.overall);
     }
@@ -760,7 +693,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_assessment_has_factors() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Web,
             "https://example.com".to_string(),
             "Test".to_string(),
@@ -773,7 +706,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_assessment_factor_dimensions() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Web,
             "https://example.com".to_string(),
             "Test".to_string(),
@@ -884,7 +817,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_wikipedia_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Wikipedia,
             "https://en.wikipedia.org/wiki/Rust".to_string(),
             "Rust (programming language)".to_string(),
@@ -897,7 +830,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_documentation_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Documentation,
             "https://docs.rs/tokio".to_string(),
             "Tokio Documentation".to_string(),
@@ -910,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn test_evaluate_web_source() {
         let evaluator = CredibilityEvaluator::new();
-        let result = SearchResult::new(
+        let result = ResearchStateResult::new(
             SourceType::Web,
             "https://random-site.com".to_string(),
             "Random Article".to_string(),

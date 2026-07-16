@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Divider, Input, InputNumber, message, theme } from "antd";
+import { message } from "@/lib/toast";
+import { Divider, Input, InputNumber, theme } from "antd";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { AIAssistButton, useNodeAIAssist } from "../../Hooks";
@@ -72,7 +73,7 @@ export const DatabaseQueryPropertyPanel: React.FC<Props> = ({ node, onUpdate, on
           rows={5}
           size="small"
           placeholder={t("workflow.props.queryPlaceholder")}
-          style={{ fontFamily: "monospace", fontSize: 11 }}
+          style={{ fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)", fontSize: 11 }}
         />
       </div>
       <div>

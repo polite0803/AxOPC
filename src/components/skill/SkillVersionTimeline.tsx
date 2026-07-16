@@ -36,7 +36,7 @@ function MetricChange({ metrics }: { metrics: Record<string, { before: number; a
   );
 }
 
-export default function SkillVersionTimeline({ skillId }: SkillVersionTimelineProps) {
+export function SkillVersionTimeline({ skillId }: SkillVersionTimelineProps) {
   const { t } = useTranslation();
   const getSkillEvolutionHistory = useEvolutionStore((s) => s.getSkillEvolutionHistory);
   const versions: SkillVersion[] = getSkillEvolutionHistory(skillId);
@@ -95,14 +95,14 @@ export default function SkillVersionTimeline({ skillId }: SkillVersionTimelinePr
       <Timeline items={items} />
 
       <Modal
-        title="Prompt Diff"
+        title={t("skillTimeline.promptDiff")}
         open={diffModalOpen}
         onCancel={() => setDiffModalOpen(false)}
         footer={null}
         width={700}
       >
         {selectedDiff && (
-          <div style={{ fontFamily: "monospace", fontSize: 12 }}>
+          <div style={{ fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)", fontSize: 12 }}>
             <div
               style={{
                 background: token.colorErrorBg ?? "#fff1f0",
@@ -113,7 +113,9 @@ export default function SkillVersionTimeline({ skillId }: SkillVersionTimelinePr
             >
               <Text type="danger" strong>
                 {t("skill.evolution.oldVersion", {
-                  version: versions.findIndex((v) => v.promptDiff?.old === selectedDiff.old) + 1,
+                  version: versions.findIndex((v) =>
+                    v.promptDiff?.old === selectedDiff.old
+                  ) + 1,
                 })}
               </Text>
               <pre style={{ whiteSpace: "pre-wrap", margin: "4px 0" }}>{selectedDiff.old}</pre>

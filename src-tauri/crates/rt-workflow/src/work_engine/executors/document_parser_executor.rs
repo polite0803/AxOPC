@@ -5,7 +5,7 @@
 use crate::work_engine::execution_state::ExecutionState;
 use crate::work_engine::node_executor_trait::{NodeError, NodeExecutorTrait, NodeOutput};
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 
 pub struct DocumentParserExecutor;
 impl DocumentParserExecutor {
@@ -36,11 +36,8 @@ impl NodeExecutorTrait for DocumentParserExecutor {
             ));
         };
         // 从上下文变量中获取输入文档内容
-        let input_content = context
-            .variables
-            .get(&dp.config.input_var)
-            .cloned()
-            .unwrap_or(serde_json::json!(null));
+        let input_content =
+            context.variables.get(&dp.config.input_var).cloned().unwrap_or(serde_json::json!(null));
         let content_preview = input_content
             .as_str()
             .map(|s| s.chars().take(500).collect::<String>())
@@ -55,6 +52,7 @@ impl NodeExecutorTrait for DocumentParserExecutor {
                 "node_id": node.base_id(),
             }),
             output_var: Some(dp.config.output_var.clone()),
+            control: None,
         })
     }
 }

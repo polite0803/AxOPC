@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 
 static PERSONALITIES_DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".axagent")
-        .join("personalities")
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".axagent").join("personalities")
 });
 
 static ACTIVE_FILE: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
@@ -227,6 +224,10 @@ impl Tool for PersonalityTool {
 
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
+    }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
     }
 
     fn is_concurrency_safe(&self) -> bool {

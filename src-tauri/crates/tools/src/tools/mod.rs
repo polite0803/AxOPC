@@ -11,6 +11,7 @@ pub mod bash;
 pub mod batch_missing;
 pub mod browser;
 pub mod ci;
+#[cfg(feature = "computer-use")]
 pub mod computer_use;
 pub mod context;
 pub mod cron;
@@ -102,6 +103,7 @@ pub fn register_all(registry: &mut crate::registry::ToolRegistry) {
         // ── 人格系统 ──
         std::sync::Arc::new(personality::PersonalityTool),
         // ── 桌面控制 ──
+        #[cfg(feature = "computer-use")]
         std::sync::Arc::new(computer_use::ComputerUseTool),
         // ── 浏览器 ──
         std::sync::Arc::new(browser::BrowserNavigateTool),
@@ -135,11 +137,8 @@ pub fn register_all(registry: &mut crate::registry::ToolRegistry) {
         std::sync::Arc::new(batch_missing::ReviewArtifactTool),
         std::sync::Arc::new(batch_missing::TerminalCaptureTool),
         std::sync::Arc::new(skill::DiscoverSkillsTool),
-        // ── Skills Hub (agentskills.io) ──
-        std::sync::Arc::new(skill::SkillHubSearchTool),
-        std::sync::Arc::new(skill::SkillHubInstallTool),
+        // ── Skills Hub — 本地隔离区管理 ──
         std::sync::Arc::new(skill::SkillHubReviewTool),
-        std::sync::Arc::new(skill::SkillHubPublishTool),
         std::sync::Arc::new(skill::SkillEnvCheckTool),
         std::sync::Arc::new(skill::SkillConfigTool),
         // ── 消息和文件 ──
@@ -257,11 +256,8 @@ pub fn register_all(registry: &mut crate::registry::ToolRegistry) {
         std::sync::Arc::new(migration_tool::MigrationTool),
     ]);
 
-    let available_toolsets: HashSet<String> = registry
-        .list_all()
-        .iter()
-        .map(|t| format!("{:?}", t.category).to_lowercase())
-        .collect();
+    let available_toolsets: HashSet<String> =
+        registry.list_all().iter().map(|t| format!("{:?}", t.category).to_lowercase()).collect();
     skill::set_available_toolsets(available_toolsets);
 
     rpc::set_tool_executor(std::sync::Arc::new(registry.clone()));

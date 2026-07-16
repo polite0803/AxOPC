@@ -4,9 +4,10 @@ import { SettingsSidebar } from "@/components/settings";
 import { ErrorBoundary } from "@/components/shared/ErrorBoundary";
 import { SkillPageRenderer } from "@/components/skill/SkillPageRenderer";
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import { useSkillExtensionStore, useUIStore } from "@/stores";
 import type { SettingsSection } from "@/types";
-import { Button, message, Result, Spin, theme } from "antd";
+import { Button, Result, Spin, theme } from "antd";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -41,6 +42,9 @@ const LazyShortcutSettings = lazy(() =>
 );
 const LazyDataManager = lazy(() =>
   import("@/components/settings/DataManager").then((m) => ({ default: m.DataManager }))
+);
+const LazyDatabaseSettings = lazy(() =>
+  import("@/components/settings/DatabaseSettings").then((m) => ({ default: m.DatabaseSettings }))
 );
 const LazyStorageSpaceManager = lazy(() =>
   import("@/components/settings/StorageSpaceManager").then((m) => ({ default: m.StorageSpaceManager }))
@@ -156,6 +160,11 @@ const SECTION_COMPONENTS: Record<SettingsSection, () => React.ReactNode> = {
   data: () => (
     <Suspense fallback={<SectionFallback />}>
       <LazyDataManager />
+    </Suspense>
+  ),
+  database: () => (
+    <Suspense fallback={<SectionFallback />}>
+      <LazyDatabaseSettings />
     </Suspense>
   ),
   storage: () => (
@@ -325,8 +334,7 @@ function CronManagerWrapper() {
   }, [t]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadJobs();
+    setTimeout(() => loadJobs(), 0);
   }, [loadJobs]);
 
   const handleAdd = useCallback(
@@ -355,7 +363,7 @@ function CronManagerWrapper() {
   const handleDelete = useCallback(
     async (id: string) => {
       try {
-        await invoke("delete_scheduled_task", { id });
+        await invoke("delete_scheduled_task", { taskId: id });
         message.success(t("common.success"));
         loadJobs();
       } catch {
@@ -369,9 +377,9 @@ function CronManagerWrapper() {
     async (id: string, enabled: boolean) => {
       try {
         if (enabled) {
-          await invoke("resume_scheduled_task", { id });
+          await invoke("resume_scheduled_task", { taskId: id });
         } else {
-          await invoke("pause_scheduled_task", { id });
+          await invoke("pause_scheduled_task", { taskId: id });
         }
         loadJobs();
       } catch {
@@ -472,7 +480,50 @@ export function SettingsPage() {
     };
   }, []);
 
-  // 检查是否是技能设置段
+  // === Phase 2 项级搜索高亮定位 ===
+  // 当 settingsHighlight 非空时，等待 lazy 组件挂载后滚动定位 + 闪烁。
+  const settingsHighlight = useUIStore((s) => s.settingsHighlight);
+  const setSettingsHighlight = useUIStore((s) => s.setSettingsHighlight);
+
+  useEffect(() => {
+    if (!settingsHighlight) {
+      return;
+    }
+
+    let cancelled = false;
+    let retriesLeft = 20; // ~2s 超时
+
+    const tryHighlight = () => {
+      if (cancelled || retriesLeft <= 0) {
+        setSettingsHighlight(null);
+        return;
+      }
+      const el = document.querySelector(`[data-search-key="${settingsHighlight}"]`);
+      if (!el) {
+        retriesLeft--;
+        setTimeout(tryHighlight, 100);
+        return;
+      }
+
+      // 滚动到目标位置，留出顶部间距
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("st-highlight-flash");
+
+      // 2s 后清除高亮
+      setTimeout(() => {
+        if (!cancelled) {
+          el.classList.remove("st-highlight-flash");
+          setSettingsHighlight(null);
+        }
+      }, 2000);
+    };
+
+    setTimeout(tryHighlight, 50);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsSection, settingsHighlight, setSettingsHighlight]);
   const isSkillSection = typeof settingsSection === "string" && settingsSection.startsWith("skill:");
   const skillSectionData = isSkillSection
     ? skillSections.find(

@@ -459,6 +459,9 @@ export function useFlowNodes(params: UseFlowNodesParams) {
     }
     const seenEdgeKeys = new Set<string>();
 
+    // 构建有效节点 ID 集合，用于过滤引用不存在节点的边
+    const validNodeIds = new Set(flowNodes.map((fn) => fn.id));
+
     const childPortMap = new Map<string, string>();
     for (const node of nodes) {
       if (node.type !== "parallel") { continue; }
@@ -487,6 +490,8 @@ export function useFlowNodes(params: UseFlowNodesParams) {
     // - 子节点为孤儿 hidden（无 parent）：保留 hidden，避免误显示。
     const flowEdges: Edge[] = [];
     for (const edge of edges as WorkflowEdge[]) {
+      // 过滤引用不存在节点的边（脏数据场景）
+      if (!validNodeIds.has(edge.source) || !validNodeIds.has(edge.target)) { continue; }
       const sourceParent = childToParent.get(edge.source);
       const targetParent = childToParent.get(edge.target);
 
@@ -580,14 +585,10 @@ export function useFlowNodes(params: UseFlowNodesParams) {
     for (const fn of flowNodes) {
       const pid = (fn as { parentId?: string }).parentId;
       if (pid && !flowNodeIdSet.has(pid)) {
-        // 孤儿：父节点不在本批次 flowNodes 中，移除 parentId
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        delete (fn as any).parentId;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        delete (fn as any).extent;
+        delete (fn as Record<string, unknown>).parentId;
+        delete (fn as Record<string, unknown>).extent;
         if (fn.data) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          delete (fn.data as any).parentId;
+          delete (fn.data as Record<string, unknown>).parentId;
         }
       }
     }

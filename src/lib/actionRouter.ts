@@ -13,6 +13,13 @@ export interface ActionContext {
   triggerEvent?: Event;
   permissions?: SkillPermissions;
   _chainDepth?: number;
+  /**
+   * 路由导航函数（由 React 调用方注入）。
+   * 在 BrowserRouter 下必须通过此函数导航；直接设置 window.location.hash 无效。
+   * 若未提供，回退到模块级 setDefaultNavigate 注册的导航器；
+   * 两者皆无则降级为 window.location.hash（不触发 SPA 路由，仅作兼容兜底）。
+   */
+  navigate?: (path: string) => void;
 }
 
 export interface ActionResult {
@@ -35,6 +42,48 @@ export type DeclarativeExecutor = (
 ) => Promise<ActionResult>;
 
 const MAX_CHAIN_DEPTH = 20;
+
+/** Reserved DOM events that emit must not trigger (prevents clickjacking / form hijacking). */
+const RESERVED_DOM_EVENTS = new Set([
+  "click",
+  "dblclick",
+  "mousedown",
+  "mouseup",
+  "mousemove",
+  "keydown",
+  "keyup",
+  "keypress",
+  "focus",
+  "blur",
+  "change",
+  "input",
+  "submit",
+  "reset",
+  "scroll",
+  "resize",
+  "load",
+  "unload",
+  "beforeunload",
+  "touchstart",
+  "touchend",
+  "touchmove",
+  "pointerdown",
+  "pointerup",
+  "pointermove",
+  "drag",
+  "dragstart",
+  "dragend",
+  "drop",
+  "wheel",
+  "contextmenu",
+  "select",
+  "copy",
+  "cut",
+  "paste",
+]);
+
+/** Characters that indicate path traversal or directory crossing. */
+const PATH_TRAVERSAL_PATTERNS = ["..", "//", "\\\\"];
 
 const VALID_ACTION_TYPES = new Set<string>([
   "invoke",
@@ -292,6 +341,15 @@ export class ActionRouter {
       if (action.type !== "navigate") {
         return { success: false, error: i18n.t("actionRouter.typeMismatch") };
       }
+      // Reject paths containing traversal patterns (1.3 — path traversal prevention)
+      for (const pattern of PATH_TRAVERSAL_PATTERNS) {
+        if (action.path.includes(pattern)) {
+          return {
+            success: false,
+            error: i18n.t("actionRouter.navigatePathTraversal", { path: action.path }),
+          };
+        }
+      }
       if (ctx.permissions) {
         const allowed = isWildcardMatch(
           action.path,
@@ -306,13 +364,32 @@ export class ActionRouter {
           };
         }
       }
-      window.location.hash = action.path;
+      const nav = ctx.navigate ?? getDefaultNavigate();
+      if (nav) {
+        nav(action.path);
+      } else {
+        // 兼容兜底：非 React 上下文（如纯 JS 环境）下降级为 hash 导航
+        window.location.hash = action.path;
+      }
       return { success: true };
     });
 
     this.declarativeExecutors.set("emit", async (action, ctx) => {
       if (action.type !== "emit") {
         return { success: false, error: i18n.t("actionRouter.typeMismatch") };
+      }
+      // Require namespace prefix (1.4 — reserved DOM event protection)
+      if (!action.event.includes(":")) {
+        return {
+          success: false,
+          error: i18n.t("actionRouter.emitMissingNamespace", { event: action.event }),
+        };
+      }
+      if (RESERVED_DOM_EVENTS.has(action.event)) {
+        return {
+          success: false,
+          error: i18n.t("actionRouter.emitReservedEvent", { event: action.event }),
+        };
       }
       if (ctx.permissions) {
         const allowed = isWildcardMatch(
@@ -348,6 +425,24 @@ export class ActionRouter {
           success: false,
           error: i18n.t("actionRouter.unknownStoreOp", { operation }),
         };
+      }
+      // Payload structure validation (1.5)
+      if (operation === "set") {
+        if (!action.payload || typeof action.payload !== "object" || Array.isArray(action.payload)) {
+          return {
+            success: false,
+            error: i18n.t("actionRouter.storeSetPayloadInvalid"),
+          };
+        }
+      }
+      if (operation === "get") {
+        const payload = action.payload as Record<string, unknown> | undefined;
+        if (payload && "selector" in payload && typeof payload.selector !== "string") {
+          return {
+            success: false,
+            error: i18n.t("actionRouter.storeGetSelectorInvalid"),
+          };
+        }
       }
       if (ctx.permissions) {
         const isRead = operation === "get";
@@ -515,4 +610,18 @@ export function getActionRouter(): ActionRouter {
     _instance = new ActionRouter();
   }
   return _instance;
+}
+
+let _defaultNavigate: ((path: string) => void) | null = null;
+
+/**
+ * 注册全局默认导航函数（由 App 根组件在 Router 上下文内调用一次）。
+ * 用于没有 React 调用方显式注入 navigate 的场景（如技能生命周期钩子）。
+ */
+export function setDefaultNavigate(fn: (path: string) => void): void {
+  _defaultNavigate = fn;
+}
+
+export function getDefaultNavigate(): ((path: string) => void) | null {
+  return _defaultNavigate;
 }

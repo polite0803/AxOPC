@@ -58,14 +58,14 @@ fn spawn_stream_task(
                 self.flags.remove(&self.key);
             }
         }
-        let _cancel_guard = CancelGuard {
-            flags: cancel_flags.clone(),
-            key: conversation_id.clone(),
-        };
+        let _cancel_guard =
+            CancelGuard { flags: cancel_flags.clone(), key: conversation_id.clone() };
 
         let future = std::panic::AssertUnwindSafe(async {
             // --- 原始 stream task 主体 ---
-            let registry_key = provider.provider_type.registry_key();
+            let registry_key = axagent_harness::types::provider_model::provider_registry_key(
+                &provider.provider_type,
+            );
             let adapter = match harness.provider_registry().get(registry_key) {
                 Some(a) => a,
                 None => {
@@ -97,37 +97,34 @@ fn spawn_stream_task(
             // Early create: persist a placeholder message so it survives crash/refresh
             // Skip if the caller already created the placeholder before spawning.
             if !skip_placeholder_create {
-                if let Err(e) =
-                    (axagent_core::entity::messages::ActiveModel {
-                        id: Set(assistant_message_id.clone()),
-                        conversation_id: Set(conversation_id.clone()),
-                        role: Set("assistant".to_string()),
-                        content: Set(String::new()),
-                        provider_id: Set(Some(provider.id.clone())),
-                        model_id: Set(Some(model_id.clone())),
-                        token_count: Set(None),
-                        prompt_tokens: Set(None),
-                        completion_tokens: Set(None),
-                        attachments: Set("[]".to_string()),
-                        thinking: Set(None),
-                        created_at: Set(
-                            override_created_at.unwrap_or_else(axagent_core::utils::now_ts)
-                        ),
-                        branch_id: Set(None),
-                        parent_message_id: Set(Some(parent_message_id.clone())),
-                        version_index: Set(version_index),
-                        is_active: Set(if create_inactive { 0 } else { 1 }),
-                        tool_calls_json: Set(None),
-                        tool_call_id: Set(None),
-                        status: Set("partial".to_string()),
-                        tokens_per_second: Set(None),
-                        first_token_latency_ms: Set(None),
-                        parts: Set(None),
-                        cache_creation_tokens: Set(None),
-                        cache_read_tokens: Set(None),
-                    })
-                    .insert(&db)
-                    .await
+                if let Err(e) = (axagent_entities::messages::ActiveModel {
+                    id: Set(assistant_message_id.clone()),
+                    conversation_id: Set(conversation_id.clone()),
+                    role: Set("assistant".to_string()),
+                    content: Set(String::new()),
+                    provider_id: Set(Some(provider.id.clone())),
+                    model_id: Set(Some(model_id.clone())),
+                    token_count: Set(None),
+                    prompt_tokens: Set(None),
+                    completion_tokens: Set(None),
+                    attachments: Set("[]".to_string()),
+                    thinking: Set(None),
+                    created_at: Set(override_created_at.unwrap_or_else(axagent_kit::utils::now_ts)),
+                    branch_id: Set(None),
+                    parent_message_id: Set(Some(parent_message_id.clone())),
+                    version_index: Set(version_index),
+                    is_active: Set(if create_inactive { 0 } else { 1 }),
+                    tool_calls_json: Set(None),
+                    tool_call_id: Set(None),
+                    status: Set("partial".to_string()),
+                    tokens_per_second: Set(None),
+                    first_token_latency_ms: Set(None),
+                    parts: Set(None),
+                    cache_creation_tokens: Set(None),
+                    cache_read_tokens: Set(None),
+                })
+                .insert(&db)
+                .await
                 {
                     tracing::error!("Failed to create placeholder assistant message: {}", e);
                 }
@@ -179,9 +176,35 @@ fn spawn_stream_task(
                     conversation: None,
                     previous_response_id: None,
                     store: None,
+                    response_format: None,
                 };
 
-                let mut stream = adapter.chat_stream(&ctx, request, None);
+                let llm_config = axagent_runtime_core::LlmCallConfig {
+                    session_id: Some(conversation_id.clone()),
+                    ..Default::default()
+                };
+                let mut stream = match axagent_runtime_core::execute_llm_stream(
+                    &*adapter,
+                    &ctx,
+                    request,
+                    &llm_config,
+                    None,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = app.emit(
+                            "chat-stream-error",
+                            ChatStreamErrorEvent {
+                                conversation_id: conversation_id.clone(),
+                                message_id: assistant_message_id.clone(),
+                                error: e,
+                            },
+                        );
+                        break;
+                    },
+                };
                 let suppress_thinking = thinking_budget == Some(0);
                 let (content, usage, tool_calls, stream_error, iter_tps, iter_ttft) =
                     consume_stream(
@@ -249,7 +272,7 @@ fn spawn_stream_task(
                 // Persist the intermediate assistant message with tool_calls
                 // Returns the generated ID so tool results can reference it as parent
                 let intermediate_msg_id =
-                    axagent_core::repo::message::create_assistant_tool_call_message(
+                    axagent_dao::repo::message::create_assistant_tool_call_message(
                         &db,
                         &conversation_id,
                         &content,
@@ -259,7 +282,7 @@ fn spawn_stream_task(
                         &parent_message_id,
                     )
                     .await
-                    .unwrap_or_else(|_| axagent_core::utils::gen_id());
+                    .unwrap_or_else(|_| axagent_kit::utils::gen_id());
 
                 // Execute each tool call
                 for tc in &tool_calls {
@@ -267,7 +290,7 @@ fn spawn_stream_task(
                     let server_name = if tc.function.name == "web_search" {
                         "Web Search".to_string()
                     } else {
-                        match axagent_core::repo::mcp_server::find_server_for_tool(
+                        match axagent_dao::repo::mcp_server::find_server_for_tool(
                             &db,
                             &tc.function.name,
                             &mcp_server_ids,
@@ -308,7 +331,7 @@ fn spawn_stream_task(
 
                     // Create execution record
                     let server_id_for_exec =
-                        match axagent_core::repo::mcp_server::find_server_for_tool(
+                        match axagent_dao::repo::mcp_server::find_server_for_tool(
                             &db,
                             &tc.function.name,
                             &mcp_server_ids,
@@ -318,7 +341,7 @@ fn spawn_stream_task(
                             Ok(Some((srv, _))) => srv.id.clone(),
                             _ => String::new(),
                         };
-                    let exec = axagent_core::repo::tool_execution::create_tool_execution(
+                    let exec = axagent_dao::repo::tool_execution::create_tool_execution(
                         &db,
                         &conversation_id,
                         Some(&assistant_message_id),
@@ -350,7 +373,7 @@ fn spawn_stream_task(
 
                     // Update execution record
                     if let Ok(ref exec) = exec {
-                        let _ = axagent_core::repo::tool_execution::update_tool_execution_status(
+                        let _ = axagent_dao::repo::tool_execution::update_tool_execution_status(
                             &db,
                             &exec.id,
                             if is_error { "failed" } else { "success" },
@@ -386,7 +409,7 @@ fn spawn_stream_task(
                     );
 
                     // Persist tool result message to DB (parent is the intermediate assistant message)
-                    let _ = axagent_core::repo::message::create_tool_result_message(
+                    let _ = axagent_dao::repo::message::create_tool_result_message(
                         &db,
                         &conversation_id,
                         &tc.id,
@@ -444,9 +467,9 @@ fn spawn_stream_task(
                     total_content.push_str(&error_diag);
                 }
             }
-            let token_count = total_usage.as_ref().map(|u| u.completion_tokens);
-            let prompt_tokens = total_usage.as_ref().map(|u| u.prompt_tokens);
-            let completion_tokens = total_usage.as_ref().map(|u| u.completion_tokens);
+            let token_count = total_usage.as_ref().map(|u| u.output_tokens);
+            let prompt_tokens = total_usage.as_ref().map(|u| u.input_tokens);
+            let completion_tokens = total_usage.as_ref().map(|u| u.output_tokens);
             // Prepend memory retrieval tag (if any) so it persists in DB
             let cleaned_total = clean_output(&total_content);
             let saved_content = if content_prefix.is_empty() {
@@ -454,8 +477,8 @@ fn spawn_stream_task(
             } else {
                 format!("{}{}", content_prefix, cleaned_total)
             };
-            if let Err(e) = axagent_core::entity::messages::Entity::update(
-                axagent_core::entity::messages::ActiveModel {
+            if let Err(e) = axagent_entities::messages::Entity::update(
+                axagent_entities::messages::ActiveModel {
                     id: Set(assistant_message_id.clone()),
                     content: Set(saved_content),
                     token_count: Set(token_count.map(|v| v as i64)),
@@ -477,7 +500,7 @@ fn spawn_stream_task(
 
             // Increment message count for the assistant message
             if let Err(e) =
-                axagent_core::repo::conversation::increment_message_count(&db, &conversation_id)
+                axagent_dao::repo::conversation::increment_message_count(&db, &conversation_id)
                     .await
             {
                 tracing::error!("Failed to increment message count: {}", e);
@@ -492,7 +515,7 @@ fn spawn_stream_task(
                     user_content.clone()
                 };
 
-                if let Err(e) = axagent_core::repo::conversation::update_conversation_title(
+                if let Err(e) = axagent_dao::repo::conversation::update_conversation_title(
                     &db,
                     &conversation_id,
                     &fallback_title,
@@ -529,18 +552,14 @@ fn spawn_stream_task(
                 let ai_title = generate_ai_title(
                     &harness,
                     &auto_messages,
-                    TitleFallbackModel {
-                        provider: &provider,
-                        ctx: &ctx,
-                        model_id: &model_id,
-                    },
+                    TitleFallbackModel { provider: &provider, ctx: &ctx, model_id: &model_id },
                     &settings,
                 )
                 .await;
 
                 match ai_title {
                     Ok(title) => {
-                        if let Err(e) = axagent_core::repo::conversation::update_conversation_title(
+                        if let Err(e) = axagent_dao::repo::conversation::update_conversation_title(
                             &db,
                             &conversation_id,
                             &title,
@@ -633,12 +652,7 @@ pub async fn send_message(
     state: State<'_, AppState>,
     params: SendMessageParams,
 ) -> Result<Message, String> {
-    let SendMessageParams {
-        conversation_id,
-        content,
-        attachments,
-        options,
-    } = params;
+    let SendMessageParams { conversation_id, content, attachments, options } = params;
     let SendMessageOptions {
         enabled_mcp_server_ids,
         thinking_budget,
@@ -651,7 +665,7 @@ pub async fn send_message(
         .map_err(|e| e.to_string())?;
 
     // 1. Save user message to DB
-    let user_message = axagent_core::repo::message::create_message(
+    let user_message = axagent_dao::repo::message::create_message(
         state.harness.db(),
         &conversation_id,
         MessageRole::User,
@@ -664,13 +678,13 @@ pub async fn send_message(
     .map_err(|e| e.to_string())?;
 
     // Increment the persisted message count
-    axagent_core::repo::conversation::increment_message_count(state.harness.db(), &conversation_id)
+    axagent_dao::repo::conversation::increment_message_count(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
     // 2. Get conversation details (provider_id, model_id)
     let conversation =
-        axagent_core::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
+        axagent_dao::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -679,58 +693,48 @@ pub async fn send_message(
 
     // 3. Get provider config + decrypt key
     let provider =
-        axagent_core::repo::provider::get_provider(state.harness.db(), &conversation.provider_id)
+        axagent_dao::repo::provider::get_provider(state.harness.db(), &conversation.provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let key_row =
-        axagent_core::repo::provider::get_active_key(state.harness.db(), &conversation.provider_id)
+        axagent_dao::repo::provider::get_active_key(state.harness.db(), &conversation.provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let decrypted_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
             .map_err(|e| e.to_string())?;
 
     // Get model info for param overrides and token budget
-    let resolved_model = axagent_core::repo::provider::get_model(
+    let resolved_model = axagent_dao::repo::provider::get_model(
         state.harness.db(),
         &conversation.provider_id,
         &conversation.model_id,
     )
     .await
     .ok();
-    let model_param_overrides = resolved_model
-        .as_ref()
-        .and_then(|m| m.param_overrides.clone());
-    let no_system_role = model_param_overrides
-        .as_ref()
-        .and_then(|p| p.no_system_role)
-        .unwrap_or(false);
-    let use_max_completion_tokens = model_param_overrides
-        .as_ref()
-        .and_then(|p| p.use_max_completion_tokens);
-    let force_max_tokens = model_param_overrides
-        .as_ref()
-        .and_then(|p| p.force_max_tokens);
-    let thinking_param_style = model_param_overrides
-        .as_ref()
-        .and_then(|p| p.thinking_param_style.clone());
-    let request_delay_ms = model_param_overrides
-        .as_ref()
-        .and_then(|p| p.request_delay_ms);
+    let model_param_overrides = resolved_model.as_ref().and_then(|m| m.param_overrides.clone());
+    let no_system_role =
+        model_param_overrides.as_ref().and_then(|p| p.no_system_role).unwrap_or(false);
+    let use_max_completion_tokens =
+        model_param_overrides.as_ref().and_then(|p| p.use_max_completion_tokens);
+    let force_max_tokens = model_param_overrides.as_ref().and_then(|p| p.force_max_tokens);
+    let thinking_param_style =
+        model_param_overrides.as_ref().and_then(|p| p.thinking_param_style.clone());
+    let request_delay_ms = model_param_overrides.as_ref().and_then(|p| p.request_delay_ms);
 
     // 4. Build ChatRequest from conversation messages
     let db_messages =
-        axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+        axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
 
     let mut chat_messages: Vec<ChatMessage> = Vec::new();
 
     // Load agent profile and inject role description if set
     if let Some(ref pid) = conversation.agent_profile_id {
         if let Ok(Some(profile)) =
-            axagent_core::entity::agent_profiles::Entity::find_by_id(pid.as_str())
+            axagent_entities::agent_profiles::Entity::find_by_id(pid.as_str())
                 .one(state.harness.db())
                 .await
         {
@@ -805,15 +809,15 @@ pub async fn send_message(
     }
 
     // Inject output language directive from app settings
-    if let Ok(settings) = axagent_core::repo::settings::get_settings(state.harness.db()).await {
+    if let Ok(settings) = axagent_dao::repo::settings::get_settings(state.harness.db()).await {
         if !settings.language.is_empty() {
             let already_present = chat_messages.iter().any(|m| match &m.content {
-                ChatContent::Text(t) => axagent_core::utils::has_output_language_directive(t),
+                ChatContent::Text(t) => axagent_kit::utils::has_output_language_directive(t),
                 _ => false,
             });
             if !already_present {
                 let directive =
-                    axagent_core::utils::build_output_language_directive(&settings.language);
+                    axagent_kit::utils::build_output_language_directive(&settings.language);
                 chat_messages.push(ChatMessage {
                     role: if no_system_role {
                         "user".to_string()
@@ -880,7 +884,7 @@ pub async fn send_message(
             })
             .collect();
         if !hits.is_empty() {
-            let _ = axagent_core::repo::retrieval_hit::record_hits(
+            let _ = axagent_dao::repo::retrieval_hit::record_hits(
                 state.harness.db(),
                 &conversation_id,
                 &user_message.id,
@@ -943,10 +947,12 @@ pub async fn send_message(
     }
 
     // Resolve proxy config early (needed for both summary generation and main request)
-    let global_settings = axagent_core::repo::settings::get_settings(state.harness.db())
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let global_settings =
+        axagent_dao::repo::settings::get_settings(state.harness.db()).await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
 
     // Get model info for token budget and param overrides
     // Get model context window for token budget (resolved_model fetched earlier)
@@ -954,7 +960,7 @@ pub async fn send_message(
 
     // Load existing summary for this conversation
     let existing_summary =
-        axagent_core::repo::conversation::get_summary(state.harness.db(), &conversation_id)
+        axagent_dao::repo::conversation::get_summary(state.harness.db(), &conversation_id)
             .await
             .ok()
             .flatten();
@@ -991,7 +997,7 @@ pub async fn send_message(
         .await
         {
             // Insert compression marker
-            let _ = axagent_core::repo::message::create_message(
+            let _ = axagent_dao::repo::message::create_message(
                 state.harness.db(),
                 &conversation_id,
                 MessageRole::System,
@@ -1034,7 +1040,7 @@ pub async fn send_message(
     }
 
     // 5. Generate assistant message ID upfront
-    let assistant_message_id = axagent_core::utils::gen_id();
+    let assistant_message_id = axagent_kit::utils::gen_id();
 
     let ctx = ProviderRequestContext {
         api_key: decrypted_key,
@@ -1043,10 +1049,7 @@ pub async fn send_message(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path.clone(),
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -1062,7 +1065,7 @@ pub async fn send_message(
         .collect();
     // Check if any search provider is configured — auto-include web_search if so
     let has_search_provider =
-        axagent_core::repo::search_provider::list_search_providers(state.harness.db())
+        axagent_dao::repo::search_provider::list_search_providers(state.harness.db())
             .await
             .map(|providers| {
                 let enabled = providers.iter().any(|p| p.enabled);
@@ -1074,6 +1077,18 @@ pub async fn send_message(
                 enabled
             })
             .unwrap_or(false);
+    // 从数据库加载全局禁用工具列表（与 agent 模式 load_enabled_state 一致）
+    // TODO: group_enabled 过滤需要 tool_registry.load_enabled_state(db)，
+    // streaming 流程中未创建 tool_registry，暂不实现组级别过滤。
+    let disabled_tools_set: std::collections::HashSet<String> =
+        axagent_harness::repositories::settings_repository()
+            .get_setting("disabled_tools")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
     let tools: Option<Vec<ChatTool>> = if mcp_ids.is_empty() && !has_search_provider {
         None
     } else {
@@ -1108,10 +1123,7 @@ pub async fn send_message(
             ("DiscoverSkills", "搜索已安装的 Skill。query: 名称/描述关键词。"),
             ("FileRead", "读取文件。file_path: 路径, offset: 起始行, limit: 行数。"),
             ("FileWrite", "创建/覆盖文件。file_path: 路径, content: 内容。"),
-            (
-                "FileEdit",
-                "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。",
-            ),
+            ("FileEdit", "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。"),
             ("Glob", "glob 搜索文件。pattern: glob模式。"),
             ("Grep", "正则搜索文件内容。pattern: 正则表达式。"),
             ("Bash", "执行 shell 命令。command: 命令, description: 说明。"),
@@ -1127,6 +1139,10 @@ pub async fn send_message(
             ("DeleteFile", "删除文件。file_path: 路径。"),
         ];
         for (name, desc) in builtin_local_tools {
+            // 过滤被禁用的内置工具
+            if disabled_tools_set.contains(*name) {
+                continue;
+            }
             all_tools.push(ChatTool {
                 r#type: "function".to_string(),
                 function: ChatToolFunction {
@@ -1141,14 +1157,16 @@ pub async fn send_message(
         }
         for server_id in &mcp_ids {
             if let Ok(descriptors) =
-                axagent_core::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
+                axagent_dao::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
                     .await
             {
                 for td in descriptors {
-                    let parameters: Option<serde_json::Value> = td
-                        .input_schema_json
-                        .as_ref()
-                        .and_then(|s| serde_json::from_str(s).ok());
+                    // 过滤被禁用的 MCP 工具
+                    if disabled_tools_set.contains(&td.name) {
+                        continue;
+                    }
+                    let parameters: Option<serde_json::Value> =
+                        td.input_schema_json.as_ref().and_then(|s| serde_json::from_str(s).ok());
                     all_tools.push(ChatTool {
                         r#type: "function".to_string(),
                         function: ChatToolFunction {
@@ -1184,9 +1202,7 @@ pub async fn send_message(
     if state.stream_cancel_flags.contains_key(&conversation_id) {
         return Err("已有正在进行的请求，请等待完成后再发送".to_string());
     }
-    state
-        .stream_cancel_flags
-        .insert(conversation_id.clone(), cancel_flag.clone());
+    state.stream_cancel_flags.insert(conversation_id.clone(), cancel_flag.clone());
     spawn_stream_task(
         app,
         state.harness.db().clone(),
@@ -1228,11 +1244,7 @@ pub async fn regenerate_message(
     state: State<'_, AppState>,
     params: RegenerateMessageParams,
 ) -> Result<(), String> {
-    let RegenerateMessageParams {
-        conversation_id,
-        user_message_id,
-        options,
-    } = params;
+    let RegenerateMessageParams { conversation_id, user_message_id, options } = params;
     let SendMessageOptions {
         enabled_mcp_server_ids,
         thinking_budget,
@@ -1241,7 +1253,7 @@ pub async fn regenerate_message(
         enabled_wiki_ids,
     } = options;
     // 1. Get all active messages for the conversation
-    let messages = axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1262,7 +1274,7 @@ pub async fn regenerate_message(
     };
 
     // 2. Count existing AI reply versions for this user message
-    let existing_versions = axagent_core::repo::message::list_message_versions(
+    let existing_versions = axagent_dao::repo::message::list_message_versions(
         state.harness.db(),
         &conversation_id,
         &last_user_msg.id,
@@ -1280,7 +1292,7 @@ pub async fn regenerate_message(
     let active_provider_id = active_version.and_then(|v| v.provider_id.clone());
 
     // 3. Deactivate all existing AI reply versions for this user message
-    use axagent_core::entity::messages as msg_entity;
+    use axagent_entities::messages as msg_entity;
     use sea_orm::sea_query::Expr;
     msg_entity::Entity::update_many()
         .filter(msg_entity::Column::ConversationId.eq(&conversation_id))
@@ -1292,7 +1304,7 @@ pub async fn regenerate_message(
 
     // 4. Get conversation details
     let mut conversation =
-        axagent_core::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
+        axagent_dao::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1306,23 +1318,23 @@ pub async fn regenerate_message(
 
     // 5. Get provider config + decrypt key
     let provider =
-        axagent_core::repo::provider::get_provider(state.harness.db(), &conversation.provider_id)
+        axagent_dao::repo::provider::get_provider(state.harness.db(), &conversation.provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let key_row =
-        axagent_core::repo::provider::get_active_key(state.harness.db(), &conversation.provider_id)
+        axagent_dao::repo::provider::get_active_key(state.harness.db(), &conversation.provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let decrypted_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
             .map_err(|e| e.to_string())?;
 
     // 6. Rebuild chat messages (active messages only — old inactive versions excluded)
     let remaining_messages =
-        axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+        axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
 
     let mut chat_messages: Vec<ChatMessage> = Vec::new();
 
@@ -1393,9 +1405,7 @@ pub async fn regenerate_message(
     };
 
     // Find the target user message position, then search for context-clear/compressed BEFORE it
-    let target_pos = remaining_messages
-        .iter()
-        .position(|m| m.id == last_user_msg.id);
+    let target_pos = remaining_messages.iter().position(|m| m.id == last_user_msg.id);
     let search_range = match target_pos {
         Some(pos) => &remaining_messages[..pos],
         None => &remaining_messages[..],
@@ -1430,12 +1440,14 @@ pub async fn regenerate_message(
     }
 
     // 7. Spawn streaming with new version
-    let assistant_message_id = axagent_core::utils::gen_id();
+    let assistant_message_id = axagent_kit::utils::gen_id();
 
-    let global_settings = axagent_core::repo::settings::get_settings(state.harness.db())
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let global_settings =
+        axagent_dao::repo::settings::get_settings(state.harness.db()).await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
 
     let ctx = ProviderRequestContext {
         api_key: decrypted_key,
@@ -1444,10 +1456,7 @@ pub async fn regenerate_message(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path.clone(),
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -1463,10 +1472,22 @@ pub async fn regenerate_message(
         .collect();
     // Check if any search provider is configured — auto-include web_search
     let has_search_provider =
-        axagent_core::repo::search_provider::list_search_providers(state.harness.db())
+        axagent_dao::repo::search_provider::list_search_providers(state.harness.db())
             .await
             .map(|providers| providers.iter().any(|p| p.enabled))
             .unwrap_or(false);
+    // 从数据库加载全局禁用工具列表（与 agent 模式 load_enabled_state 一致）
+    // TODO: group_enabled 过滤需要 tool_registry.load_enabled_state(db)，
+    // streaming 流程中未创建 tool_registry，暂不实现组级别过滤。
+    let disabled_tools_set: std::collections::HashSet<String> =
+        axagent_harness::repositories::settings_repository()
+            .get_setting("disabled_tools")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
     let tools: Option<Vec<ChatTool>> = if mcp_ids.is_empty() && !has_search_provider {
         None
     } else {
@@ -1494,10 +1515,7 @@ pub async fn regenerate_message(
             ("DiscoverSkills", "搜索已安装的 Skill。query: 名称/描述关键词。"),
             ("FileRead", "读取文件。file_path: 路径, offset: 起始行, limit: 行数。"),
             ("FileWrite", "创建/覆盖文件。file_path: 路径, content: 内容。"),
-            (
-                "FileEdit",
-                "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。",
-            ),
+            ("FileEdit", "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。"),
             ("Glob", "glob 搜索文件。pattern: glob模式。"),
             ("Grep", "正则搜索文件内容。pattern: 正则表达式。"),
             ("Bash", "执行 shell 命令。command: 命令, description: 说明。"),
@@ -1513,6 +1531,10 @@ pub async fn regenerate_message(
             ("DeleteFile", "删除文件。file_path: 路径。"),
         ];
         for (name, desc) in builtin_local_tools {
+            // 过滤被禁用的内置工具
+            if disabled_tools_set.contains(*name) {
+                continue;
+            }
             all_tools.push(ChatTool {
                 r#type: "function".to_string(),
                 function: ChatToolFunction {
@@ -1527,14 +1549,16 @@ pub async fn regenerate_message(
         }
         for server_id in &mcp_ids {
             if let Ok(descriptors) =
-                axagent_core::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
+                axagent_dao::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
                     .await
             {
                 for td in descriptors {
-                    let parameters: Option<serde_json::Value> = td
-                        .input_schema_json
-                        .as_ref()
-                        .and_then(|s| serde_json::from_str(s).ok());
+                    // 过滤被禁用的 MCP 工具
+                    if disabled_tools_set.contains(&td.name) {
+                        continue;
+                    }
+                    let parameters: Option<serde_json::Value> =
+                        td.input_schema_json.as_ref().and_then(|s| serde_json::from_str(s).ok());
                     all_tools.push(ChatTool {
                         r#type: "function".to_string(),
                         function: ChatToolFunction {
@@ -1555,7 +1579,7 @@ pub async fn regenerate_message(
         }
     };
 
-    let regen_model_overrides = axagent_core::repo::provider::get_model(
+    let regen_model_overrides = axagent_dao::repo::provider::get_model(
         state.harness.db(),
         &conversation.provider_id,
         &conversation.model_id,
@@ -1563,22 +1587,14 @@ pub async fn regenerate_message(
     .await
     .ok()
     .and_then(|m| m.param_overrides);
-    let use_max_completion_tokens = regen_model_overrides
-        .as_ref()
-        .and_then(|p| p.use_max_completion_tokens);
-    let force_max_tokens = regen_model_overrides
-        .as_ref()
-        .and_then(|p| p.force_max_tokens);
-    let no_system_role = regen_model_overrides
-        .as_ref()
-        .and_then(|p| p.no_system_role)
-        .unwrap_or(false);
-    let thinking_param_style = regen_model_overrides
-        .as_ref()
-        .and_then(|p| p.thinking_param_style.clone());
-    let regen_request_delay_ms = regen_model_overrides
-        .as_ref()
-        .and_then(|p| p.request_delay_ms);
+    let use_max_completion_tokens =
+        regen_model_overrides.as_ref().and_then(|p| p.use_max_completion_tokens);
+    let force_max_tokens = regen_model_overrides.as_ref().and_then(|p| p.force_max_tokens);
+    let no_system_role =
+        regen_model_overrides.as_ref().and_then(|p| p.no_system_role).unwrap_or(false);
+    let thinking_param_style =
+        regen_model_overrides.as_ref().and_then(|p| p.thinking_param_style.clone());
+    let regen_request_delay_ms = regen_model_overrides.as_ref().and_then(|p| p.request_delay_ms);
 
     // Convert system messages to user messages if model doesn't support system role
     if no_system_role {
@@ -1593,9 +1609,7 @@ pub async fn regenerate_message(
     if state.stream_cancel_flags.contains_key(&conversation_id) {
         return Err("已有正在进行的请求，请等待完成后再发送".to_string());
     }
-    state
-        .stream_cancel_flags
-        .insert(conversation_id.clone(), cancel_flag.clone());
+    state.stream_cancel_flags.insert(conversation_id.clone(), cancel_flag.clone());
     spawn_stream_task(
         app,
         state.harness.db().clone(),
@@ -1651,7 +1665,7 @@ pub async fn regenerate_with_model(
         enabled_memory_namespace_ids,
         enabled_wiki_ids,
     } = options;
-    let messages = axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1662,7 +1676,7 @@ pub async fn regenerate_with_model(
         .clone();
 
     // Count existing versions and preserve original created_at
-    let existing_versions = axagent_core::repo::message::list_message_versions(
+    let existing_versions = axagent_dao::repo::message::list_message_versions(
         state.harness.db(),
         &conversation_id,
         &user_msg.id,
@@ -1675,7 +1689,7 @@ pub async fn regenerate_with_model(
     let companion = is_companion.unwrap_or(false);
 
     // Deactivate all existing versions (skip for companion models in multi-model mode)
-    use axagent_core::entity::messages as msg_entity;
+    use axagent_entities::messages as msg_entity;
     use sea_orm::sea_query::Expr;
     if !companion {
         msg_entity::Entity::update_many()
@@ -1689,7 +1703,7 @@ pub async fn regenerate_with_model(
 
     // Get conversation, but override model_id and provider_id to target values
     let mut conversation =
-        axagent_core::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
+        axagent_dao::repo::conversation::get_conversation(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
     conversation.model_id = target_model_id;
@@ -1697,23 +1711,23 @@ pub async fn regenerate_with_model(
 
     // Use target provider instead of conversation's default
     let provider =
-        axagent_core::repo::provider::get_provider(state.harness.db(), &target_provider_id)
+        axagent_dao::repo::provider::get_provider(state.harness.db(), &target_provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let key_row =
-        axagent_core::repo::provider::get_active_key(state.harness.db(), &target_provider_id)
+        axagent_dao::repo::provider::get_active_key(state.harness.db(), &target_provider_id)
             .await
             .map_err(|e| e.to_string())?;
     let decrypted_key =
-        axagent_core::crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
+        axagent_crypto::decrypt_key(&key_row.key_encrypted, state.harness.master_key())
             .map_err(|e| e.to_string())?;
 
     // Build context messages (same logic as regenerate_message)
     let remaining_messages =
-        axagent_core::repo::message::list_messages(state.harness.db(), &conversation_id)
+        axagent_dao::repo::message::list_messages(state.harness.db(), &conversation_id)
             .await
             .map_err(|e| e.to_string())?;
-    let file_store = axagent_core::file_store::FileStore::new();
+    let file_store = axagent_storage::file_store::FileStore::new();
     let mut chat_messages: Vec<ChatMessage> = Vec::new();
 
     // Resolve effective system prompt: conversation → category → global default
@@ -1826,11 +1840,13 @@ pub async fn regenerate_with_model(
         }
     }
 
-    let assistant_message_id = axagent_core::utils::gen_id();
-    let global_settings = axagent_core::repo::settings::get_settings(state.harness.db())
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let assistant_message_id = axagent_kit::utils::gen_id();
+    let global_settings =
+        axagent_dao::repo::settings::get_settings(state.harness.db()).await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
 
     let ctx = ProviderRequestContext {
         api_key: decrypted_key,
@@ -1839,10 +1855,7 @@ pub async fn regenerate_with_model(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path.clone(),
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -1856,10 +1869,22 @@ pub async fn regenerate_with_model(
         .into_iter()
         .collect();
     let has_search_provider =
-        axagent_core::repo::search_provider::list_search_providers(state.harness.db())
+        axagent_dao::repo::search_provider::list_search_providers(state.harness.db())
             .await
             .map(|providers| providers.iter().any(|p| p.enabled))
             .unwrap_or(false);
+    // 从数据库加载全局禁用工具列表（与 agent 模式 load_enabled_state 一致）
+    // TODO: group_enabled 过滤需要 tool_registry.load_enabled_state(db)，
+    // streaming 流程中未创建 tool_registry，暂不实现组级别过滤。
+    let disabled_tools_set: std::collections::HashSet<String> =
+        axagent_harness::repositories::settings_repository()
+            .get_setting("disabled_tools")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
     let tools: Option<Vec<ChatTool>> = if mcp_ids.is_empty() && !has_search_provider {
         None
     } else {
@@ -1887,10 +1912,7 @@ pub async fn regenerate_with_model(
             ("DiscoverSkills", "搜索已安装的 Skill。query: 名称/描述关键词。"),
             ("FileRead", "读取文件。file_path: 路径, offset: 起始行, limit: 行数。"),
             ("FileWrite", "创建/覆盖文件。file_path: 路径, content: 内容。"),
-            (
-                "FileEdit",
-                "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。",
-            ),
+            ("FileEdit", "精确编辑文件。file_path: 路径, old_string: 旧文本, new_string: 新文本。"),
             ("Glob", "glob 搜索文件。pattern: glob模式。"),
             ("Grep", "正则搜索文件内容。pattern: 正则表达式。"),
             ("Bash", "执行 shell 命令。command: 命令, description: 说明。"),
@@ -1906,6 +1928,10 @@ pub async fn regenerate_with_model(
             ("DeleteFile", "删除文件。file_path: 路径。"),
         ];
         for (name, desc) in builtin_local_tools {
+            // 过滤被禁用的内置工具
+            if disabled_tools_set.contains(*name) {
+                continue;
+            }
             all_tools.push(ChatTool {
                 r#type: "function".to_string(),
                 function: ChatToolFunction {
@@ -1920,14 +1946,16 @@ pub async fn regenerate_with_model(
         }
         for server_id in &mcp_ids {
             if let Ok(descriptors) =
-                axagent_core::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
+                axagent_dao::repo::mcp_server::list_tools_for_server(state.harness.db(), server_id)
                     .await
             {
                 for td in descriptors {
-                    let parameters: Option<serde_json::Value> = td
-                        .input_schema_json
-                        .as_ref()
-                        .and_then(|s| serde_json::from_str(s).ok());
+                    // 过滤被禁用的 MCP 工具
+                    if disabled_tools_set.contains(&td.name) {
+                        continue;
+                    }
+                    let parameters: Option<serde_json::Value> =
+                        td.input_schema_json.as_ref().and_then(|s| serde_json::from_str(s).ok());
                     all_tools.push(ChatTool {
                         r#type: "function".to_string(),
                         function: ChatToolFunction {
@@ -1948,7 +1976,7 @@ pub async fn regenerate_with_model(
         }
     };
 
-    let rwm_overrides = axagent_core::repo::provider::get_model(
+    let rwm_overrides = axagent_dao::repo::provider::get_model(
         state.harness.db(),
         &conversation.provider_id,
         &conversation.model_id,
@@ -1956,17 +1984,11 @@ pub async fn regenerate_with_model(
     .await
     .ok()
     .and_then(|m| m.param_overrides);
-    let use_max_completion_tokens = rwm_overrides
-        .as_ref()
-        .and_then(|p| p.use_max_completion_tokens);
+    let use_max_completion_tokens =
+        rwm_overrides.as_ref().and_then(|p| p.use_max_completion_tokens);
     let force_max_tokens = rwm_overrides.as_ref().and_then(|p| p.force_max_tokens);
-    let no_system_role = rwm_overrides
-        .as_ref()
-        .and_then(|p| p.no_system_role)
-        .unwrap_or(false);
-    let thinking_param_style = rwm_overrides
-        .as_ref()
-        .and_then(|p| p.thinking_param_style.clone());
+    let no_system_role = rwm_overrides.as_ref().and_then(|p| p.no_system_role).unwrap_or(false);
+    let thinking_param_style = rwm_overrides.as_ref().and_then(|p| p.thinking_param_style.clone());
     let rwm_request_delay_ms = rwm_overrides.as_ref().and_then(|p| p.request_delay_ms);
 
     if no_system_role {
@@ -1978,16 +2000,14 @@ pub async fn regenerate_with_model(
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    state
-        .stream_cancel_flags
-        .insert(conversation_id.clone(), cancel_flag.clone());
+    state.stream_cancel_flags.insert(conversation_id.clone(), cancel_flag.clone());
 
     // Pre-create the placeholder message BEFORE spawning the stream task so that
     // the frontend can immediately discover it via listMessageVersions and enable
     // model switching in ModelTags without waiting for the first stream chunk.
     {
         use sea_orm::ActiveValue::Set;
-        if let Err(e) = (axagent_core::entity::messages::ActiveModel {
+        if let Err(e) = (axagent_entities::messages::ActiveModel {
             id: Set(assistant_message_id.clone()),
             conversation_id: Set(conversation_id.clone()),
             role: Set("assistant".to_string()),
@@ -1999,7 +2019,7 @@ pub async fn regenerate_with_model(
             completion_tokens: Set(None),
             attachments: Set("[]".to_string()),
             thinking: Set(None),
-            created_at: Set(original_created_at.unwrap_or_else(axagent_core::utils::now_ts)),
+            created_at: Set(original_created_at.unwrap_or_else(axagent_kit::utils::now_ts)),
             branch_id: Set(None),
             parent_message_id: Set(Some(user_msg.id.clone())),
             version_index: Set(new_version_index),
@@ -2024,10 +2044,7 @@ pub async fn regenerate_with_model(
         "[regenerate_with_model] spawning stream: model={} total_messages={} has_system_prompt={}",
         &conversation.model_id,
         chat_messages.len(),
-        chat_messages
-            .first()
-            .map(|m| m.role == "system")
-            .unwrap_or(false)
+        chat_messages.first().map(|m| m.role == "system").unwrap_or(false)
     );
     spawn_stream_task(
         app,

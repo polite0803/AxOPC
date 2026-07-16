@@ -43,9 +43,7 @@ pub struct RulePattern {
 
 impl RulePattern {
     pub fn new(pattern: &str) -> Self {
-        Self {
-            pattern: pattern.to_string(),
-        }
+        Self { pattern: pattern.to_string() }
     }
 }
 
@@ -98,11 +96,7 @@ pub struct PermissionDecision {
 
 impl PermissionDecision {
     pub fn new(behavior: PermissionBehavior, reason: impl Into<String>) -> Self {
-        Self {
-            behavior,
-            matched_rule: None,
-            reason: reason.into(),
-        }
+        Self { behavior, matched_rule: None, reason: reason.into() }
     }
 
     pub fn from_rule(rule: &PermissionRule) -> Self {
@@ -130,7 +124,7 @@ impl PermissionDecision {
 ///
 /// 整合规则匹配、分类器、拒绝追踪，提供统一的权限决策接口。
 #[derive(Clone)]
-pub struct PermissionPolicy {
+pub struct ToolPermissionPolicy {
     /// 激活的权限模式
     pub active_mode: PermissionMode,
     /// 允许规则集
@@ -145,9 +139,21 @@ pub struct PermissionPolicy {
     pub denial_tracker: tracker::DenialTracker,
 }
 
-pub use axagent_runtime_core::permissions::PermissionMode;
+pub use axagent_harness::runtime_types::permissions::PermissionMode;
 
-impl PermissionPolicy {
+/// Explicit permission mode rank for reliable comparison.
+/// Lower rank = more restrictive.
+fn mode_rank(mode: &PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::ReadOnly => 0,
+        PermissionMode::WorkspaceWrite => 1,
+        PermissionMode::DangerFullAccess => 2,
+        PermissionMode::Prompt => 3,
+        PermissionMode::Allow => 4,
+    }
+}
+
+impl ToolPermissionPolicy {
     pub fn new(mode: PermissionMode) -> Self {
         Self {
             active_mode: mode,
@@ -161,22 +167,19 @@ impl PermissionPolicy {
 
     /// 添加允许规则
     pub fn allow_rule(mut self, pattern: &str, description: &str) -> Self {
-        self.allow_rules
-            .push(PermissionRule::allow(pattern, description));
+        self.allow_rules.push(PermissionRule::allow(pattern, description));
         self
     }
 
     /// 添加拒绝规则
     pub fn deny_rule(mut self, pattern: &str, description: &str) -> Self {
-        self.deny_rules
-            .push(PermissionRule::deny(pattern, description));
+        self.deny_rules.push(PermissionRule::deny(pattern, description));
         self
     }
 
     /// 添加询问规则
     pub fn ask_rule(mut self, pattern: &str, description: &str) -> Self {
-        self.ask_rules
-            .push(PermissionRule::ask(pattern, description));
+        self.ask_rules.push(PermissionRule::ask(pattern, description));
         self
     }
 
@@ -208,7 +211,7 @@ impl PermissionPolicy {
 
         // 4. 检查工具的最小模式要求
         if let Some(required_mode) = self.tool_requirements.get(tool_name)
-            && self.active_mode < *required_mode
+            && mode_rank(&self.active_mode) < mode_rank(required_mode)
         {
             return PermissionDecision::new(
                 PermissionBehavior::Ask,

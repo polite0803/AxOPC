@@ -5,8 +5,9 @@
 //! SessionSearch (FTS5 全文搜索), MemoryFlush (记忆持久化),
 //! AgentCheckpoint, AgentStatus, AgentRemember
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
+use sea_orm::ConnectionTrait;
 use serde_json::Value;
 use std::sync::Mutex;
 
@@ -41,19 +42,75 @@ impl Tool for SessionSearchTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let query = input
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let limit = input.get("limit").and_then(|v| v.as_i64()).unwrap_or(10) as i32;
+        let query = input.get("query").and_then(|v| v.as_str()).unwrap_or_default();
+        let limit = input.get("limit").and_then(|v| v.as_i64()).unwrap_or(10);
         if query.is_empty() {
             return Ok(ToolResult::error("Error: query 是必需的"));
         }
+
+        // 优先用共享的 SeaORM 连接（SQLite / PostgreSQL 通用，按后端分支查询）。
+        if let Some(db) = crate::global_state::get_sea_db() {
+            let (backend, sql, params) = if db.get_database_backend()
+                == sea_orm::DbBackend::Postgres
+            {
+                // PostgreSQL：tsvector 生成列 + ts_rank/ts_headline。
+                (
+                    sea_orm::DbBackend::Postgres,
+                    "SELECT m.conversation_id, \
+                        ts_headline('simple', m.content, plainto_tsquery('simple', $1), 'MaxWords=24, MinWords=5') as snippet, \
+                        ts_rank(m.content_tsv, plainto_tsquery('simple', $1)) as rank \
+                     FROM messages m \
+                     WHERE m.content_tsv @@ plainto_tsquery('simple', $1) \
+                     ORDER BY rank \
+                     LIMIT $2"
+                        .to_string(),
+                    vec![query.to_string().into(), limit.into()],
+                )
+            } else {
+                // SQLite：FTS5 虚拟表 + MATCH/bm25/snippet。
+                (
+                    sea_orm::DbBackend::Sqlite,
+                    "SELECT m.conversation_id, \
+                        snippet(messages_fts, 0, '>>', '<<', '...', 24) as snippet, \
+                        bm25(messages_fts) as rank \
+                     FROM messages_fts \
+                     JOIN messages m ON m.rowid = messages_fts.rowid \
+                     WHERE messages_fts MATCH ? \
+                     ORDER BY rank \
+                     LIMIT ?"
+                        .to_string(),
+                    vec![query.to_string().into(), limit.into()],
+                )
+            };
+
+            let rows = db
+                .query_all_raw(sea_orm::Statement::from_sql_and_values(backend, sql, params))
+                .await
+                .map_err(|e| ToolError::execution_failed(format!("会话搜索失败: {}", e)))?;
+
+            let formatted: Vec<String> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let conv_id: String = row.try_get("", "conversation_id").ok()?;
+                    let snippet: String = row.try_get("", "snippet").ok()?;
+                    Some(format!("[{}] {}", conv_id, snippet))
+                })
+                .collect();
+
+            return finish_search(query, formatted);
+        }
+
+        // 回退：无 SeaORM 连接时（旧路径）用 rusqlite 直连 SQLite FTS5。
         let db_path_str = match crate::global_state::get_db_path() {
             Some(p) => p,
             None => return Ok(ToolResult::error("会话搜索不可用：未配置数据库路径")),
@@ -74,16 +131,21 @@ impl Tool for SessionSearchTool {
                 .collect(),
             Err(e) => return Ok(ToolResult::error(format!("会话搜索错误 (FTS5 不可用): {}", e))),
         };
-        if rows.is_empty() {
-            Ok(ToolResult::success(format!("未找到 '{}' 的结果", query)))
-        } else {
-            Ok(ToolResult::success(format!(
-                "搜索 '{}' ({} 条):\n{}",
-                query,
-                rows.len(),
-                rows.join("\n")
-            )))
-        }
+        finish_search(query, rows)
+    }
+}
+
+/// 把搜索结果格式化为 ToolResult。
+fn finish_search(query: &str, rows: Vec<String>) -> Result<ToolResult, ToolError> {
+    if rows.is_empty() {
+        Ok(ToolResult::success(format!("未找到 '{}' 的结果", query)))
+    } else {
+        Ok(ToolResult::success(format!(
+            "搜索 '{}' ({} 条):\n{}",
+            query,
+            rows.len(),
+            rows.join("\n")
+        )))
     }
 }
 
@@ -105,28 +167,24 @@ impl Tool for MemoryFlushTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_destructive(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let content = input
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let target = input
-            .get("target")
-            .and_then(|v| v.as_str())
-            .unwrap_or("memory");
-        let category = input
-            .get("category")
-            .and_then(|v| v.as_str())
-            .unwrap_or("insight");
+        let content = input.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+        let target = input.get("target").and_then(|v| v.as_str()).unwrap_or("memory");
+        let category = input.get("category").and_then(|v| v.as_str()).unwrap_or("insight");
         if content.is_empty() {
             return Ok(ToolResult::error("Error: content 是必需的"));
         }
 
-        let db = match crate::global_state::get_sea_db() {
+        let _db = match crate::global_state::get_sea_db() {
             Some(db) => db,
             None => {
                 tracing::warn!("MemoryFlush: database not available, content not persisted");
@@ -137,7 +195,7 @@ impl Tool for MemoryFlushTool {
             },
         };
 
-        let namespaces = axagent_core::repo::memory::list_namespaces(&db).await;
+        let namespaces = axagent_harness::repositories::memory_repository().list_namespaces().await;
         let ns_id = match &namespaces {
             Ok(list) => list
                 .iter()
@@ -163,7 +221,7 @@ impl Tool for MemoryFlushTool {
             source: Some(format!("agent_flush:{}", category)),
         };
 
-        match axagent_core::repo::memory::add_item(&db, input).await {
+        match axagent_harness::repositories::memory_repository().add_item(input).await {
             Ok(item) => {
                 tracing::info!(
                     "MemoryFlush: persisted item {} to namespace {}",
@@ -203,21 +261,24 @@ impl Tool for AgentCheckpointTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_destructive(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let label = input
-            .get("label")
-            .and_then(|v| v.as_str())
-            .unwrap_or("checkpoint");
+        let label = input.get("label").and_then(|v| v.as_str()).unwrap_or("checkpoint");
         let data = input.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        CHECKPOINTS
-            .lock()
-            .map_err(|e| ToolError::execution_failed(e.to_string()))?
-            .push((label.to_string(), data.to_string(), ts.clone()));
+        CHECKPOINTS.lock().map_err(|e| ToolError::execution_failed(e.to_string()))?.push((
+            label.to_string(),
+            data.to_string(),
+            ts.clone(),
+        ));
         Ok(ToolResult::success(format!("检查点已保存: {} ({})", label, ts)))
     }
 }
@@ -240,17 +301,19 @@ impl Tool for AgentStatusTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
 
     async fn call(&self, _input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let checkpoints = CHECKPOINTS
-            .lock()
-            .map_err(|e| ToolError::execution_failed(e.to_string()))?;
-        let memory = AGENT_MEMORY
-            .lock()
-            .map_err(|e| ToolError::execution_failed(e.to_string()))?;
+        let checkpoints =
+            CHECKPOINTS.lock().map_err(|e| ToolError::execution_failed(e.to_string()))?;
+        let memory = AGENT_MEMORY.lock().map_err(|e| ToolError::execution_failed(e.to_string()))?;
         let mut lines = vec!["## Agent 会话状态\n".to_string()];
         lines.push(format!("检查点: {}", checkpoints.len()));
         lines.push(format!("记忆条目: {}", memory.len()));
@@ -285,19 +348,18 @@ impl Tool for AgentRememberTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Agent
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_destructive(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let key = input
-            .get("key")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let value = input
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let key = input.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+        let value = input.get("value").and_then(|v| v.as_str()).unwrap_or_default();
         if key.is_empty() {
             return Ok(ToolResult::error("Error: key 是必需的"));
         }

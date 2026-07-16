@@ -15,15 +15,9 @@ pub enum OrchestratorAction {
     /// 无操作。
     None,
     /// 应触发 RL 训练（负面反馈累积到阈值）。
-    TriggerRLTraining {
-        reason: String,
-        negative_count: usize,
-    },
+    TriggerRLTraining { reason: String, negative_count: usize },
     /// 应触发技能进化（正向反馈累积到阈值）。
-    TriggerSkillEvolution {
-        reason: String,
-        positive_count: usize,
-    },
+    TriggerSkillEvolution { reason: String, positive_count: usize },
     /// 经验池大小检查触发训练。
     TriggerPoolSizeCheck { pool_size: usize },
 }
@@ -98,8 +92,8 @@ impl FeedbackOrchestrator {
                     // 达到负反馈阈值，重置计数器并触发 RL 训练
                     self.negative_count.store(0, Ordering::Relaxed);
                     OrchestratorAction::TriggerRLTraining {
-                        reason: axagent_core::i18n::fmt_msg_with(
-                            axagent_core::i18n::I18nKey::AgentNegativeFeedbackThreshold,
+                        reason: axagent_harness::i18n::fmt_msg_with(
+                            axagent_harness::i18n::I18nKey::AgentNegativeFeedbackThreshold,
                             &prev.to_string(),
                             &self.negative_threshold.to_string(),
                         ),
@@ -120,8 +114,8 @@ impl FeedbackOrchestrator {
                 if prev >= self.positive_threshold {
                     self.positive_count.store(0, Ordering::Relaxed);
                     OrchestratorAction::TriggerSkillEvolution {
-                        reason: axagent_core::i18n::fmt_msg_with(
-                            axagent_core::i18n::I18nKey::AgentPositiveFeedbackThreshold,
+                        reason: axagent_harness::i18n::fmt_msg_with(
+                            axagent_harness::i18n::I18nKey::AgentPositiveFeedbackThreshold,
                             &prev.to_string(),
                             &self.positive_threshold.to_string(),
                         ),
@@ -158,7 +152,7 @@ impl FeedbackOrchestrator {
     ) -> Option<(u8, OrchestratorAction)> {
         // 去重：同 trace_id 只处理一次
         {
-            let mut seen = self.seen_traces.lock().unwrap();
+            let mut seen = self.seen_traces.lock().expect("feedback_cache lock");
             if !seen.insert(trace_id.to_string()) {
                 tracing::debug!("[FeedbackOrchestrator] skipping duplicate trace_id={}", trace_id);
                 return None;
@@ -197,7 +191,7 @@ impl FeedbackOrchestrator {
 
     /// 获取已处理 trace_id 数量（去重计数）。
     pub fn seen_count(&self) -> usize {
-        self.seen_traces.lock().unwrap().len()
+        self.seen_traces.lock().expect("feedback_cache lock").len()
     }
 
     /// 重置负反馈计数器（RL 训练完成后调用）。

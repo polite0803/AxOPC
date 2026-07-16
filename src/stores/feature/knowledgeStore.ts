@@ -7,6 +7,7 @@ import type {
   FileRow,
   FileSortKey,
   FilesPageEntry,
+  ImportDirectoryResult,
   KnowledgeBase,
   KnowledgeDocument,
   UpdateKnowledgeBaseInput,
@@ -60,7 +61,7 @@ interface KnowledgeState {
   clearError: () => void;
   openEntry: (path: string) => Promise<void>;
   revealEntry: (path: string) => Promise<void>;
-  cleanupMissingEntry: (entryId: string) => Promise<void>;
+  deleteEntry: (entryId: string) => Promise<void>;
 
   // --- Knowledge base management ---
   loadBases: () => Promise<void>;
@@ -81,6 +82,12 @@ interface KnowledgeState {
     knowledgeBaseId: string,
     documentId: string,
   ) => Promise<void>;
+  importDirectory: (
+    baseId: string,
+    directoryPath: string,
+    recursive?: boolean,
+    extensions?: string[],
+  ) => Promise<ImportDirectoryResult>;
   setSelectedBaseId: (id: string | null) => void;
   setupEventListeners: () => Promise<() => void>;
 }
@@ -147,11 +154,7 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
     }
   },
 
-  cleanupMissingEntry: async (entryId: string) => {
-    const row = get().rows.find((r) => r.id === entryId);
-    if (!row || !row.missing) {
-      return;
-    }
+  deleteEntry: async (entryId: string) => {
     try {
       await invoke("cleanup_missing_files_page_entry", { entryId });
       set((state) => ({ rows: state.rows.filter((r) => r.id !== entryId) }));
@@ -259,6 +262,22 @@ export const useKnowledgeStore = create<KnowledgeState>((set, get) => ({
         id: documentId,
       });
       await get().loadDocuments(knowledgeBaseId);
+    } catch (e) {
+      set({ error: String(e) });
+      throw e;
+    }
+  },
+
+  importDirectory: async (baseId, directoryPath, recursive = false, extensions?: string[]) => {
+    try {
+      const result = await invoke<ImportDirectoryResult>("import_knowledge_directory", {
+        baseId,
+        directoryPath,
+        recursive,
+        extensions,
+      });
+      await get().loadDocuments(baseId);
+      return result;
     } catch (e) {
       set({ error: String(e) });
       throw e;

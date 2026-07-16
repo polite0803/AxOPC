@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::platform as platform_err;
-use axagent_core::platform_config::PlatformConfig;
+use crate::commands::spawn_guard::panic_message;
+use axagent_harness::platform_config::PlatformConfig;
 use axagent_runtime::message_gateway::platform_manager::{
     PlatformAdapterStatus, PlatformReconcileReport,
 };
+use futures::FutureExt;
 use serde::Serialize;
+use tauri::Emitter;
 use tauri::State;
 
 const VALID_PLATFORMS: &[&str] = &["discord", "telegram", "slack", "webhook"];
@@ -38,7 +42,7 @@ pub struct PlatformSession {
 
 #[tauri::command]
 pub async fn get_platform_config(state: State<'_, AppState>) -> Result<PlatformConfig, String> {
-    Ok(axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await)
+    Ok(axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await)
 }
 
 #[tauri::command]
@@ -46,14 +50,10 @@ pub async fn update_platform_config(
     state: State<'_, AppState>,
     config: PlatformConfig,
 ) -> Result<PlatformReconcileReport, String> {
-    axagent_core::repo::platform_config::save_platform_config(state.harness.db(), &config)
+    axagent_dao::repo::platform_config::save_platform_config(state.harness.db(), &config)
         .await
         .map_err(|e| e.to_string())?;
-    state
-        .platform_manager
-        .reconcile(&config)
-        .await
-        .map_err(|e| e.to_string())
+    state.platform_manager.reconcile(&config).await.map_err(|e| e.to_string())
 }
 
 // ── 消息处理命令 ──
@@ -69,9 +69,7 @@ pub async fn process_telegram_message(
     username: Option<String>,
     _timestamp: i64,
 ) -> Result<Option<OutgoingMessage>, String> {
-    let user_id = from_user_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| chat_id.to_string());
+    let user_id = from_user_id.map(|id| id.to_string()).unwrap_or_else(|| chat_id.to_string());
     let reply = state
         .platform_bridge
         .route_incoming_message(
@@ -147,7 +145,7 @@ pub async fn send_platform_message(
     if !VALID_PLATFORMS.contains(&platform.as_str()) {
         return Err(format!("Unsupported platform: {}", platform));
     }
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
 
     let adapter = state
         .platform_manager
@@ -167,7 +165,7 @@ pub async fn send_telegram_message(
     chat_id: i64,
     text: String,
 ) -> Result<(), String> {
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
 
     if !config.telegram_enabled {
         return Err(ErrorResponse::err(platform_err::TELEGRAM_NOT_ENABLED));
@@ -190,7 +188,7 @@ pub async fn send_discord_message(
     state: State<'_, AppState>,
     content: String,
 ) -> Result<(), String> {
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
 
     if !config.discord_enabled {
         return Err(ErrorResponse::err(platform_err::DISCORD_NOT_ENABLED));
@@ -228,10 +226,10 @@ pub async fn create_platform_session(
 
     // 持久化会话路由
     let mut routes =
-        axagent_core::repo::platform_config::load_session_routes(state.harness.db()).await;
+        axagent_dao::repo::platform_config::load_session_routes(state.harness.db()).await;
     let key = format!("{}_{}", platform, user_id);
     routes.insert(key.clone(), session_id.clone());
-    axagent_core::repo::platform_config::save_session_routes(state.harness.db(), &routes)
+    axagent_dao::repo::platform_config::save_session_routes(state.harness.db(), &routes)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -249,7 +247,7 @@ pub async fn create_platform_session(
 pub async fn get_active_sessions(
     state: State<'_, AppState>,
 ) -> Result<Vec<PlatformSession>, String> {
-    let routes = axagent_core::repo::platform_config::load_session_routes(state.harness.db()).await;
+    let routes = axagent_dao::repo::platform_config::load_session_routes(state.harness.db()).await;
     let now = chrono::Utc::now().timestamp_millis();
 
     let sessions: Vec<PlatformSession> = routes
@@ -279,9 +277,9 @@ pub async fn deactivate_platform_session(
 ) -> Result<(), String> {
     // 从路由表中移除会话
     let mut routes =
-        axagent_core::repo::platform_config::load_session_routes(state.harness.db()).await;
+        axagent_dao::repo::platform_config::load_session_routes(state.harness.db()).await;
     routes.retain(|_, v| v != &session_id);
-    axagent_core::repo::platform_config::save_session_routes(state.harness.db(), &routes)
+    axagent_dao::repo::platform_config::save_session_routes(state.harness.db(), &routes)
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -293,7 +291,7 @@ pub async fn deactivate_platform_session(
 pub async fn get_platform_statuses(
     state: State<'_, AppState>,
 ) -> Result<Vec<PlatformAdapterStatus>, String> {
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
     Ok(state.platform_manager.get_statuses(&config).await)
 }
 
@@ -301,19 +299,18 @@ pub async fn get_platform_statuses(
 pub async fn reconcile_platforms(
     state: State<'_, AppState>,
 ) -> Result<PlatformReconcileReport, String> {
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
-    state
-        .platform_manager
-        .reconcile(&config)
-        .await
-        .map_err(|e| e.to_string())
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
+    state.platform_manager.reconcile(&config).await.map_err(|e| e.to_string())
 }
 
 // ── API Server 命令 ──
 
 #[tauri::command]
-pub async fn start_api_server(state: State<'_, AppState>) -> Result<(), String> {
-    let config = axagent_core::repo::platform_config::get_platform_config(state.harness.db()).await;
+pub async fn start_api_server(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let config = axagent_dao::repo::platform_config::get_platform_config(state.harness.db()).await;
 
     if !config.api_server_enabled {
         return Err(ErrorResponse::err(platform_err::API_SERVER_NOT_ENABLED));
@@ -333,10 +330,46 @@ pub async fn start_api_server(state: State<'_, AppState>) -> Result<(), String> 
         }
     }
 
+    let app_for_emit = app.clone();
+
     // 在后台启动 server
     let join_handle = tokio::spawn(async move {
-        if let Err(e) = server.start(port).await {
-            tracing::error!("API Server error: {}", e);
+        let result = AssertUnwindSafe(async {
+            match server.start(port).await {
+                Ok(_) => {
+                    tracing::info!("API Server started successfully on port {}", port);
+                    let _ = app_for_emit.emit(
+                        "api-server-status",
+                        serde_json::json!({
+                            "status": "running",
+                            "port": port,
+                        }),
+                    );
+                },
+                Err(e) => {
+                    tracing::error!("API Server error: {}", e);
+                    let _ = app_for_emit.emit(
+                        "api-server-status",
+                        serde_json::json!({
+                            "status": "error",
+                            "error": e.to_string(),
+                        }),
+                    );
+                },
+            }
+        })
+        .catch_unwind()
+        .await;
+
+        if let Err(p) = result {
+            tracing::error!("[api_server] PANIC during server.start: {}", panic_message(&p));
+            let _ = app_for_emit.emit(
+                "api-server-status",
+                serde_json::json!({
+                    "status": "error",
+                    "error": "Internal panic during API server startup",
+                }),
+            );
         }
     });
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { message } from "@/lib/toast";
 import { Theme, ThemeColors, useThemeStore } from "@/stores/feature/themeStore";
-import { Button, Card, Form, Input, List, message, Modal, Popconfirm, Space, Typography } from "antd";
+import { Button, Card, Form, Input, Modal, Popconfirm, Space, Typography } from "antd";
 import { Check, Copy, Delete, RefreshCw, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -144,36 +145,36 @@ colors:
   const yamlToTheme = (yaml: string): Theme | null => {
     try {
       const lines = yaml.split("\n");
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const result: Record<string, any> = { metadata: {}, colors: {} };
+      const metadata: Record<string, string> = {};
+      const colors: Record<string, string> = {};
 
       for (const line of lines) {
         const [key, ...valueParts] = line.split(":");
         const value = valueParts.join(":").trim().replace(/"/g, "");
 
         if (key === "name") {
-          result.metadata.name = value;
+          metadata.name = value;
         } else if (key === "version") {
-          result.metadata.version = value;
+          metadata.version = value;
         } else if (key === "author") {
-          result.metadata.author = value;
+          metadata.author = value;
         } else if (key === "description") {
-          result.metadata.description = value;
+          metadata.description = value;
         } else if (key && value) {
           const cleanKey = key.replace(/-/g, "");
-          if (result.colors && cleanKey in result.colors) {
-            (result.colors as Record<string, string>)[cleanKey] = value;
+          if (cleanKey in colors) {
+            colors[cleanKey] = value;
           }
         }
       }
 
-      if (!result.metadata.name || !result.colors.background) {
+      if (!metadata.name || !colors.background) {
         return null;
       }
 
       return {
-        metadata: result.metadata as Theme["metadata"],
-        colors: result.colors as ThemeColors,
+        metadata: metadata as unknown as Theme["metadata"],
+        colors: colors as unknown as ThemeColors,
       };
     } catch {
       return null;
@@ -368,13 +369,11 @@ colors:
       {customThemes.length > 0 && (
         <>
           <Title level={5}>{t("settings.theme.customThemes")}</Title>
-          <List
-            grid={{ gutter: 16, xs: 1, sm: 2, md: 3, lg: 4 }}
-            dataSource={customThemes}
-            renderItem={(theme) => {
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+            {customThemes.map((theme) => {
               const colors = theme.colors;
               return (
-                <List.Item>
+                <div key={theme.metadata.name}>
                   <Card
                     hoverable
                     onClick={() => handleThemeSelect(theme.metadata.name)}
@@ -427,10 +426,10 @@ colors:
                       </Space>
                     </div>
                   </Card>
-                </List.Item>
+                </div>
               );
-            }}
-          />
+            })}
+          </div>
         </>
       )}
 

@@ -8,10 +8,11 @@ import { WikiDetailPanel } from "@/components/wiki/WikiDetailPanel";
 import { WikiFilePanel } from "@/components/wiki/WikiFilePanel";
 import { WikiNodeContextMenu } from "@/components/wiki/WikiNodeContextMenu";
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import { useLlmWikiStore } from "@/stores/feature/llmWikiStore";
 import { useWikiStore } from "@/stores/feature/wikiStore";
 import { BookOutlined, FileAddOutlined, NodeIndexOutlined, ReloadOutlined, SearchOutlined } from "@ant-design/icons";
-import { Button, Empty, Input, message, Select, Space, Spin, Tag, theme, Typography } from "antd";
+import { Button, Empty, Input, Select, Space, Spin, Tag, theme, Typography } from "antd";
 import { Eye, PanelLeft, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -72,6 +73,10 @@ export function WikiGraphPage() {
     null,
   );
   const resizingRef = useRef<"left" | "right" | null>(null);
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  useEffect(() => {
+    resizingRef.current = resizingSide;
+  }, [resizingSide]);
 
   // 搜索
   const [globalSearch, setGlobalSearch] = useState("");
@@ -106,8 +111,7 @@ export function WikiGraphPage() {
   useEffect(() => {
     setSelectedVaultId(wikiIdFromUrl);
     loadNotes(wikiIdFromUrl);
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadGraphData();
+    setTimeout(() => loadGraphData(), 0);
   }, [wikiIdFromUrl, setSelectedVaultId, loadNotes, loadGraphData]);
 
   const handleReload = () => {
@@ -147,7 +151,7 @@ export function WikiGraphPage() {
       }
     };
     const handleMouseUp = () => {
-      resizingRef.current = null;
+      setResizingSide(null);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       setLeftAtBoundary(null);
@@ -163,8 +167,7 @@ export function WikiGraphPage() {
 
   const handleResizeStart = (side: "left" | "right") => (e: React.MouseEvent) => {
     e.preventDefault();
-    // eslint-disable-next-line react-hooks/refs
-    resizingRef.current = side;
+    setResizingSide(side);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
   };

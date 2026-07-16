@@ -16,7 +16,6 @@ import {
   Card,
   Col,
   Empty,
-  List,
   message,
   Progress,
   Row,
@@ -27,7 +26,7 @@ import {
   Tooltip,
   Typography,
 } from "antd";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 const { Text } = Typography;
@@ -50,23 +49,7 @@ export function SyncStatus({
   const [refreshing, setRefreshing] = useState(false);
   const [processing, setProcessing] = useState(false);
 
-  useEffect(() => {
-    loadSyncStatus();
-    // loadSyncStatus 未用 useCallback 包裹，每次渲染重新创建，加入 deps 会导致无效重复请求。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wikiId]);
-
-  useEffect(() => {
-    if (!autoRefresh) {
-      return;
-    }
-    const interval = setInterval(loadSyncStatus, refreshInterval);
-    return () => clearInterval(interval);
-    // loadSyncStatus 未用 useCallback 包裹，加入 deps 会导致 setInterval 反复重建。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRefresh, refreshInterval, wikiId]);
-
-  async function loadSyncStatus() {
+  const loadSyncStatus = useCallback(async () => {
     setRefreshing(true);
     try {
       const [queue, capacity] = await Promise.all([
@@ -80,7 +63,25 @@ export function SyncStatus({
     }
     setLoading(false);
     setRefreshing(false);
-  }
+  }, [wikiId]);
+
+  const loadSyncStatusRef = useRef(loadSyncStatus);
+
+  useEffect(() => {
+    loadSyncStatusRef.current = loadSyncStatus;
+  }, [loadSyncStatus]);
+
+  useEffect(() => {
+    loadSyncStatusRef.current();
+  }, [wikiId]);
+
+  useEffect(() => {
+    if (!autoRefresh) {
+      return;
+    }
+    const interval = setInterval(() => loadSyncStatusRef.current(), refreshInterval);
+    return () => clearInterval(interval);
+  }, [autoRefresh, refreshInterval]);
 
   const handleProcessQueue = async () => {
     setProcessing(true);
@@ -184,7 +185,7 @@ export function SyncStatus({
             <Statistic
               title={t("wiki.sync.failed")}
               value={failedCount}
-              valueStyle={{ color: failedCount > 0 ? "#ff4d4f" : undefined }}
+              styles={{ content: { color: failedCount > 0 ? "#ff4d4f" : undefined } }}
               prefix={failedCount > 0 ? <CloseCircleOutlined /> : <CheckCircleOutlined />}
             />
           </Col>
@@ -262,11 +263,9 @@ export function SyncStatus({
             />
           )
           : (
-            <List
-              size="small"
-              dataSource={queueItems.slice(0, 20)}
-              renderItem={(item) => (
-                <List.Item className="px-0">
+            <div className="divide-y divide-gray-100">
+              {queueItems.slice(0, 20).map((item) => (
+                <div key={item.id} className="py-3 px-0">
                   <div className="flex items-center justify-between w-full">
                     <Space>
                       <Badge status={getStatusColor(item.status)} />
@@ -287,9 +286,9 @@ export function SyncStatus({
                       </Text>
                     </Space>
                   </div>
-                </List.Item>
-              )}
-            />
+                </div>
+              ))}
+            </div>
           )}
         {queueItems.length > 20 && (
           <Text type="secondary" className="text-xs">

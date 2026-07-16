@@ -43,43 +43,44 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub fn enabled_sources(&self) -> Vec<SourceRef> {
+    // Business methods extracted to ConversationSourceResolver below.
+}
+
+/// Resolver for Conversation enabled sources (knowledge / memory / wiki).
+pub struct ConversationSourceResolver;
+
+impl ConversationSourceResolver {
+    pub fn enabled_sources(conversation: &Conversation) -> Vec<SourceRef> {
         let mut sources = Vec::new();
-        for id in &self.enabled_knowledge_base_ids {
+        for id in &conversation.enabled_knowledge_base_ids {
             sources.push(SourceRef::knowledge(id));
         }
-        for id in &self.enabled_memory_namespace_ids {
+        for id in &conversation.enabled_memory_namespace_ids {
             sources.push(SourceRef::memory(id));
         }
-        for id in &self.enabled_wiki_ids {
+        for id in &conversation.enabled_wiki_ids {
             sources.push(SourceRef::wiki(id));
         }
         sources
     }
 
-    pub fn set_enabled_sources(&mut self, sources: &[SourceRef]) {
-        self.enabled_knowledge_base_ids = sources
+    pub fn set_enabled_sources(conversation: &mut Conversation, sources: &[SourceRef]) {
+        conversation.enabled_knowledge_base_ids = sources
             .iter()
             .filter(|s| s.container_type == "knowledge")
             .map(|s| s.id.clone())
             .collect();
-        self.enabled_memory_namespace_ids = sources
-            .iter()
-            .filter(|s| s.container_type == "memory")
-            .map(|s| s.id.clone())
-            .collect();
-        self.enabled_wiki_ids = sources
-            .iter()
-            .filter(|s| s.container_type == "wiki")
-            .map(|s| s.id.clone())
-            .collect();
+        conversation.enabled_memory_namespace_ids =
+            sources.iter().filter(|s| s.container_type == "memory").map(|s| s.id.clone()).collect();
+        conversation.enabled_wiki_ids =
+            sources.iter().filter(|s| s.container_type == "wiki").map(|s| s.id.clone()).collect();
     }
 
-    pub fn source_ids_by_type(&self, container_type: &str) -> Vec<String> {
+    pub fn source_ids_by_type(conversation: &Conversation, container_type: &str) -> Vec<String> {
         match container_type {
-            "knowledge" => self.enabled_knowledge_base_ids.clone(),
-            "memory" => self.enabled_memory_namespace_ids.clone(),
-            "wiki" => self.enabled_wiki_ids.clone(),
+            "knowledge" => conversation.enabled_knowledge_base_ids.clone(),
+            "memory" => conversation.enabled_memory_namespace_ids.clone(),
+            "wiki" => conversation.enabled_wiki_ids.clone(),
             _ => Vec::new(),
         }
     }
@@ -123,18 +124,9 @@ pub enum ContentBlock {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "tool_use")]
-    ToolUse {
-        id: String,
-        name: String,
-        input: String,
-    },
+    ToolUse { id: String, name: String, input: String },
     #[serde(rename = "tool_result")]
-    ToolResult {
-        tool_use_id: String,
-        tool_name: String,
-        output: String,
-        is_error: bool,
-    },
+    ToolResult { tool_use_id: String, tool_name: String, output: String, is_error: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +141,24 @@ pub struct ConversationStats {
     pub avg_tokens_per_second: Option<f64>,
     pub avg_first_token_latency_ms: Option<f64>,
     pub avg_response_time_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyUsage {
+    pub date: String,
+    pub message_count: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostByProvider {
+    pub provider_id: String,
+    pub request_count: u64,
+    pub token_count: u64,
+    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

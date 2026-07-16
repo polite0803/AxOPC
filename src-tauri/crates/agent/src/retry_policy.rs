@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Agent 通用重试原语
+//!
+//! 本模块提供基于 `backon` crate 的通用异步重试函数 `with_retry`，
+//! 以及配套的 `AgentRetryPolicy`（agent 层重试配置）和 `RetryState`（重试状态机）。
+//!
+//! ## 与 harness `RetryError` 的关系（AGENTS.md 规则 12）
+//!
+//! `RetryError` 的权威定义在 `axagent_harness::retry_policy`，本模块通过
+//! `pub use` 引用，不重复定义。harness 的 `RetryError` 覆盖了 agent 所需的
+//! 全部场景：`Exhausted`（含 attempts/errors/elapsed）、`Cancelled`、`Timeout`、
+//! 以及 LLM 降级策略相关的 `SwitchModelRequested` / `EscalateToHuman` 等。
+
 use crate::recovery_strategies::{ErrorClassifier, ErrorType};
 use backon::BackoffBuilder;
 use backon::ExponentialBuilder;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// ── RetryError 权威来源：harness（AGENTS.md 规则 12） ──
+pub use axagent_harness::retry_policy::RetryError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RetryPolicy {
+pub struct AgentRetryPolicy {
     pub max_attempts: usize,
     pub base_delay: Duration,
     pub max_delay: Duration,
@@ -16,7 +31,7 @@ pub struct RetryPolicy {
     pub retry_on: Vec<ErrorType>,
 }
 
-impl RetryPolicy {
+impl AgentRetryPolicy {
     pub fn new(max_attempts: usize) -> Self {
         Self {
             max_attempts,
@@ -86,7 +101,7 @@ impl RetryPolicy {
     }
 }
 
-impl Default for RetryPolicy {
+impl Default for AgentRetryPolicy {
     fn default() -> Self {
         Self::new(3)
     }
@@ -100,11 +115,7 @@ pub struct RetryState {
 
 impl RetryState {
     pub fn new() -> Self {
-        Self {
-            current_attempt: 0,
-            total_delay_ms: 0,
-            errors: Vec::new(),
-        }
+        Self { current_attempt: 0, total_delay_ms: 0, errors: Vec::new() }
     }
 
     pub fn increment(&mut self, error: String, delay_ms: u64) {
@@ -130,7 +141,7 @@ impl Default for RetryState {
     }
 }
 
-pub async fn with_retry<F, Fut, T, E>(policy: &RetryPolicy, mut f: F) -> Result<T, RetryError>
+pub async fn with_retry<F, Fut, T, E>(policy: &AgentRetryPolicy, mut f: F) -> Result<T, RetryError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
@@ -138,7 +149,7 @@ where
 {
     let classifier = ErrorClassifier::new();
     let mut state = RetryState::new();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut backoff = policy.build_backoff();
 
     // 统一为 `while attempts < max_attempts` 模式:
@@ -159,9 +170,10 @@ where
                     || state.current_attempt >= policy.max_attempts
                 {
                     return Err(RetryError::Exhausted {
-                        errors: std::mem::take(&mut state.errors),
-                        attempts: state.current_attempt,
+                        max_retries: policy.max_attempts as u32,
+                        attempts: state.current_attempt as u32,
                         last_error: error_str,
+                        errors: std::mem::take(&mut state.errors),
                         elapsed: start.elapsed(),
                     });
                 }
@@ -172,28 +184,12 @@ where
     }
 
     Err(RetryError::Exhausted {
-        errors: std::mem::take(&mut state.errors),
-        attempts: state.current_attempt,
+        max_retries: policy.max_attempts as u32,
+        attempts: state.current_attempt as u32,
         last_error: String::new(),
+        errors: std::mem::take(&mut state.errors),
         elapsed: start.elapsed(),
     })
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum RetryError {
-    #[error("Retry exhausted after {attempts} attempts")]
-    Exhausted {
-        errors: Vec<String>,
-        attempts: usize,
-        last_error: String,
-        elapsed: Duration,
-    },
-
-    #[error("Retry cancelled")]
-    Cancelled,
-
-    #[error("Retry timeout after {0:?}")]
-    Timeout(Duration),
 }
 
 #[cfg(test)]
@@ -202,7 +198,7 @@ mod tests {
 
     #[test]
     fn test_exponential_backoff() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(true)
             .with_jitter(false);
@@ -215,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_max_delay() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_secs(1))
             .with_max_delay(Duration::from_secs(5))
             .with_exponential_backoff(true)
@@ -229,7 +225,7 @@ mod tests {
 
     #[test]
     fn test_retry_policy_new() {
-        let policy = RetryPolicy::new(3);
+        let policy = AgentRetryPolicy::new(3);
         assert_eq!(policy.max_attempts, 3);
         assert_eq!(policy.base_delay, Duration::from_secs(1));
         assert_eq!(policy.max_delay, Duration::from_secs(60));
@@ -240,25 +236,25 @@ mod tests {
 
     #[test]
     fn test_retry_policy_default() {
-        let policy = RetryPolicy::default();
+        let policy = AgentRetryPolicy::default();
         assert_eq!(policy.max_attempts, 3);
     }
 
     #[test]
     fn test_with_base_delay() {
-        let policy = RetryPolicy::new(3).with_base_delay(Duration::from_millis(500));
+        let policy = AgentRetryPolicy::new(3).with_base_delay(Duration::from_millis(500));
         assert_eq!(policy.base_delay, Duration::from_millis(500));
     }
 
     #[test]
     fn test_with_max_delay() {
-        let policy = RetryPolicy::new(3).with_max_delay(Duration::from_secs(120));
+        let policy = AgentRetryPolicy::new(3).with_max_delay(Duration::from_secs(120));
         assert_eq!(policy.max_delay, Duration::from_secs(120));
     }
 
     #[test]
     fn test_with_exponential_backoff_disabled() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_secs(2))
             .with_exponential_backoff(false)
             .with_jitter(false);
@@ -270,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_with_jitter_disabled() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(true)
             .with_jitter(false);
@@ -282,7 +278,7 @@ mod tests {
 
     #[test]
     fn test_should_retry_within_limit() {
-        let policy = RetryPolicy::new(3);
+        let policy = AgentRetryPolicy::new(3);
         assert!(policy.should_retry(0, ErrorType::Transient));
         assert!(policy.should_retry(1, ErrorType::Transient));
         assert!(policy.should_retry(2, ErrorType::Unknown));
@@ -290,20 +286,20 @@ mod tests {
 
     #[test]
     fn test_should_retry_at_max() {
-        let policy = RetryPolicy::new(3);
+        let policy = AgentRetryPolicy::new(3);
         assert!(!policy.should_retry(3, ErrorType::Transient));
     }
 
     #[test]
     fn test_should_retry_wrong_error_type() {
-        let policy = RetryPolicy::new(3);
+        let policy = AgentRetryPolicy::new(3);
         assert!(!policy.should_retry(0, ErrorType::Unrecoverable));
         assert!(!policy.should_retry(0, ErrorType::Recoverable));
     }
 
     #[test]
     fn test_should_retry_transient_and_unknown_only() {
-        let policy = RetryPolicy::new(3);
+        let policy = AgentRetryPolicy::new(3);
         assert!(policy.should_retry(0, ErrorType::Transient));
         assert!(policy.should_retry(0, ErrorType::Unknown));
         assert!(!policy.should_retry(0, ErrorType::Recoverable));
@@ -312,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_next_delay_with_jitter_in_range() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(false)
             .with_jitter(true);
@@ -330,7 +326,7 @@ mod tests {
 
     #[test]
     fn test_total_timeout() {
-        let policy = RetryPolicy::new(3)
+        let policy = AgentRetryPolicy::new(3)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(false)
             .with_jitter(false);
@@ -341,7 +337,7 @@ mod tests {
 
     #[test]
     fn test_total_timeout_with_exponential() {
-        let policy = RetryPolicy::new(3)
+        let policy = AgentRetryPolicy::new(3)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(true)
             .with_jitter(false);
@@ -409,14 +405,14 @@ mod tests {
 
     #[test]
     fn test_retry_policy_serialization() {
-        let policy = RetryPolicy::new(5)
+        let policy = AgentRetryPolicy::new(5)
             .with_base_delay(Duration::from_millis(500))
             .with_max_delay(Duration::from_secs(30))
             .with_exponential_backoff(true)
             .with_jitter(false);
 
         let json = serde_json::to_string(&policy).unwrap();
-        let deserialized: RetryPolicy = serde_json::from_str(&json).unwrap();
+        let deserialized: AgentRetryPolicy = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.max_attempts, 5);
         assert_eq!(deserialized.base_delay, Duration::from_millis(500));
         assert_eq!(deserialized.max_delay, Duration::from_secs(30));
@@ -426,18 +422,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_with_retry_success() {
-        let policy = RetryPolicy::new(3)
-            .with_base_delay(Duration::from_millis(1))
-            .with_jitter(false);
+        let policy =
+            AgentRetryPolicy::new(3).with_base_delay(Duration::from_millis(1)).with_jitter(false);
         let result = with_retry(&policy, || async { Ok::<i32, String>(42) }).await;
         assert_eq!(result.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn test_with_retry_eventual_success() {
-        let policy = RetryPolicy::new(3)
-            .with_base_delay(Duration::from_millis(1))
-            .with_jitter(false);
+        let policy =
+            AgentRetryPolicy::new(3).with_base_delay(Duration::from_millis(1)).with_jitter(false);
         let mut count = 0;
         let result = with_retry(&policy, || {
             count += 1;
@@ -455,9 +449,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_with_retry_exhausted() {
-        let policy = RetryPolicy::new(2)
-            .with_base_delay(Duration::from_millis(1))
-            .with_jitter(false);
+        let policy =
+            AgentRetryPolicy::new(2).with_base_delay(Duration::from_millis(1)).with_jitter(false);
         let result =
             with_retry(&policy, || async { Err::<i32, String>("always fails".to_string()) }).await;
         assert!(result.is_err());
@@ -469,9 +462,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_with_retry_unrecoverable_stops() {
-        let policy = RetryPolicy::new(5)
-            .with_base_delay(Duration::from_millis(1))
-            .with_jitter(false);
+        let policy =
+            AgentRetryPolicy::new(5).with_base_delay(Duration::from_millis(1)).with_jitter(false);
         let result =
             with_retry(&policy, || async { Err::<i32, String>("syntax error".to_string()) }).await;
         assert!(result.is_err());
@@ -480,9 +472,10 @@ mod tests {
     #[test]
     fn test_retry_error_exhausted_display() {
         let err = RetryError::Exhausted {
-            errors: vec!["e1".to_string()],
+            max_retries: 3,
             attempts: 3,
             last_error: "fail".to_string(),
+            errors: vec!["e1".to_string()],
             elapsed: Duration::from_secs(5),
         };
         assert!(err.to_string().contains("3"));
@@ -491,18 +484,21 @@ mod tests {
     #[test]
     fn test_retry_error_cancelled_display() {
         let err = RetryError::Cancelled;
-        assert!(err.to_string().contains("cancelled"));
+        // harness 版本 Display 为中文"重试被取消"
+        assert!(err.to_string().contains("取消"));
     }
 
     #[test]
     fn test_retry_error_timeout_display() {
         let err = RetryError::Timeout(Duration::from_secs(10));
+        // harness 版本 Display 为"重试超时（{0:?}）"
+        assert!(err.to_string().contains("超时"));
         assert!(err.to_string().contains("10"));
     }
 
     #[test]
     fn test_next_delay_zero_attempt() {
-        let policy = RetryPolicy::new(3)
+        let policy = AgentRetryPolicy::new(3)
             .with_base_delay(Duration::from_secs(1))
             .with_exponential_backoff(true)
             .with_jitter(false);
@@ -511,7 +507,7 @@ mod tests {
 
     #[test]
     fn test_next_delay_large_attempt_capped() {
-        let policy = RetryPolicy::new(10)
+        let policy = AgentRetryPolicy::new(10)
             .with_base_delay(Duration::from_secs(1))
             .with_max_delay(Duration::from_secs(60))
             .with_exponential_backoff(true)

@@ -126,11 +126,7 @@ impl FileIndex {
             if path.is_dir() {
                 let rel = path.strip_prefix(root).unwrap_or(&path);
                 let rel_str = rel.to_string_lossy();
-                if config
-                    .exclude_patterns
-                    .iter()
-                    .any(|p| rel_str.contains(p.as_str()))
-                {
+                if config.exclude_patterns.iter().any(|p| rel_str.contains(p.as_str())) {
                     continue;
                 }
                 self.scan_recursive(root, &path, config, depth + 1, count)?;
@@ -145,18 +141,14 @@ impl FileIndex {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_string();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
 
                 let path_str = path.to_string_lossy().to_string();
 
                 self.conn
                     .execute(
                         "INSERT OR REPLACE INTO file_index (path, extension, size_bytes, modified_at) VALUES (?1, ?2, ?3, ?4)",
-                        params![path_str, ext, size, modified],
+                        params![path_str, ext, size as i64, modified as i64],
                     )
                     .map_err(|e| format!("insert {path_str}: {e}"))?;
 
@@ -171,30 +163,22 @@ impl FileIndex {
         if extensions.is_empty() {
             return self.all_entries();
         }
-        let placeholders: Vec<String> = extensions
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
-            .collect();
+        let placeholders: Vec<String> =
+            extensions.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect();
         let sql = format!(
             "SELECT path, extension, size_bytes, modified_at FROM file_index WHERE extension IN ({}) ORDER BY modified_at DESC",
             placeholders.join(", ")
         );
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("prepare: {e}"))?;
-        let params: Vec<&dyn rusqlite::types::ToSql> = extensions
-            .iter()
-            .map(|e| e as &dyn rusqlite::types::ToSql)
-            .collect();
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("prepare: {e}"))?;
+        let params: Vec<&dyn rusqlite::types::ToSql> =
+            extensions.iter().map(|e| e as &dyn rusqlite::types::ToSql).collect();
         let rows = stmt
             .query_map(params.as_slice(), |row| {
                 Ok(FileEntry {
                     path: row.get(0)?,
                     extension: row.get(1)?,
-                    size_bytes: row.get(2)?,
-                    modified_at: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(2)? as u64,
+                    modified_at: row.get::<_, i64>(3)? as u64,
                 })
             })
             .map_err(|e| format!("query: {e}"))?;
@@ -213,12 +197,12 @@ impl FileIndex {
             .prepare("SELECT path, extension, size_bytes, modified_at FROM file_index WHERE modified_at > ?1 ORDER BY modified_at DESC")
             .map_err(|e| format!("prepare: {e}"))?;
         let rows = stmt
-            .query_map(params![timestamp], |row| {
+            .query_map(params![timestamp as i64], |row| {
                 Ok(FileEntry {
                     path: row.get(0)?,
                     extension: row.get(1)?,
-                    size_bytes: row.get(2)?,
-                    modified_at: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(2)? as u64,
+                    modified_at: row.get::<_, i64>(3)? as u64,
                 })
             })
             .map_err(|e| format!("query: {e}"))?;
@@ -241,12 +225,12 @@ impl FileIndex {
             .prepare("SELECT path, extension, size_bytes, modified_at FROM file_index WHERE size_bytes BETWEEN ?1 AND ?2 ORDER BY modified_at DESC")
             .map_err(|e| format!("prepare: {e}"))?;
         let rows = stmt
-            .query_map(params![min_bytes, max_bytes], |row| {
+            .query_map(params![min_bytes as i64, max_bytes as i64], |row| {
                 Ok(FileEntry {
                     path: row.get(0)?,
                     extension: row.get(1)?,
-                    size_bytes: row.get(2)?,
-                    modified_at: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(2)? as u64,
+                    modified_at: row.get::<_, i64>(3)? as u64,
                 })
             })
             .map_err(|e| format!("query: {e}"))?;
@@ -269,8 +253,8 @@ impl FileIndex {
                 Ok(FileEntry {
                     path: row.get(0)?,
                     extension: row.get(1)?,
-                    size_bytes: row.get(2)?,
-                    modified_at: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(2)? as u64,
+                    modified_at: row.get::<_, i64>(3)? as u64,
                 })
             })
             .map_err(|e| format!("query: {e}"))?;
@@ -293,7 +277,7 @@ impl FileIndex {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO file_index (path, extension, size_bytes, modified_at) VALUES (?1, ?2, ?3, ?4)",
-                params![path, extension, size_bytes, modified_at],
+                params![path, extension, size_bytes as i64, modified_at as i64],
             )
             .map_err(|e| format!("upsert {path}: {e}"))?;
         Ok(())
@@ -319,7 +303,9 @@ impl FileIndex {
     /// Get the last modification timestamp in the index.
     pub fn latest_modified(&self) -> Result<Option<u64>, String> {
         self.conn
-            .query_row("SELECT MAX(modified_at) FROM file_index", [], |row| row.get(0))
+            .query_row("SELECT MAX(modified_at) FROM file_index", [], |row| {
+                row.get::<_, Option<i64>>(0).map(|opt| opt.map(|v| v as u64))
+            })
             .map_err(|e| format!("latest_modified: {e}"))
     }
 
@@ -342,8 +328,8 @@ impl FileIndex {
                 Ok(FileEntry {
                     path: row.get(0)?,
                     extension: row.get(1)?,
-                    size_bytes: row.get(2)?,
-                    modified_at: row.get(3)?,
+                    size_bytes: row.get::<_, i64>(2)? as u64,
+                    modified_at: row.get::<_, i64>(3)? as u64,
                 })
             })
             .map_err(|e| format!("query: {e}"))?;

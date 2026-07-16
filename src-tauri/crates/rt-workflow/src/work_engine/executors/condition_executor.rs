@@ -7,27 +7,22 @@
 //!   2. LLM 动态路由：调用 LLM 根据上下文判断走 true/false 分支
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::{CompareOperator, LogicalOperator, WorkflowNode};
-use sea_orm::DatabaseConnection;
+use axagent_harness::workflow_types::{CompareOperator, LogicalOperator, WorkflowNode};
 use std::sync::Arc;
 
 use crate::work_engine::execution_state::ExecutionState;
 use crate::work_engine::node_executor_trait::{NodeError, NodeExecutorTrait, NodeOutput};
 
+#[derive(Default)]
 pub struct ConditionExecutor {
-    db: Arc<DatabaseConnection>,
     master_key: [u8; 32],
     /// 由 Harness 注入的 ProviderRegistry（运行时按 provider 类型查找 adapter）
     provider_registry: Option<Arc<dyn axagent_harness::registry::ProviderRegistry>>,
 }
 
 impl ConditionExecutor {
-    pub fn new(db: Arc<DatabaseConnection>, master_key: [u8; 32]) -> Self {
-        Self {
-            db,
-            master_key,
-            provider_registry: None,
-        }
+    pub fn new(master_key: [u8; 32]) -> Self {
+        Self { master_key, provider_registry: None }
     }
 }
 
@@ -37,16 +32,6 @@ impl axagent_harness::HasProviderRegistry for ConditionExecutor {
         registry: Arc<dyn axagent_harness::registry::ProviderRegistry>,
     ) {
         self.provider_registry = Some(registry);
-    }
-}
-
-impl Default for ConditionExecutor {
-    fn default() -> Self {
-        Self {
-            db: Arc::new(DatabaseConnection::default()),
-            master_key: [0u8; 32],
-            provider_registry: None,
-        }
     }
 }
 
@@ -70,9 +55,7 @@ impl NodeExecutorTrait for ConditionExecutor {
 
         // LLM 动态路由模式：真正调用 LLM 判断分支
         if condition_node.config.judge_by_llm.unwrap_or(false) {
-            return self
-                .execute_llm_route(&condition_node.config, context, node.base_id())
-                .await;
+            return self.execute_llm_route(&condition_node.config, context, node.base_id()).await;
         }
 
         let mut results = Vec::new();
@@ -97,6 +80,7 @@ impl NodeExecutorTrait for ConditionExecutor {
                 "node_id": node.base_id(),
             }),
             output_var: None,
+            control: None,
         })
     }
 }
@@ -122,35 +106,30 @@ fn evaluate_single(
         CompareOperator::Lte => {
             !matches!(compare_values(actual, expected), std::cmp::Ordering::Greater)
         },
-        CompareOperator::Contains => actual
-            .as_str()
-            .zip(expected.as_str())
-            .is_some_and(|(a, e)| a.contains(e)),
-        CompareOperator::NotContains => actual
-            .as_str()
-            .zip(expected.as_str())
-            .is_none_or(|(a, e)| !a.contains(e)),
-        CompareOperator::StartsWith => actual
-            .as_str()
-            .zip(expected.as_str())
-            .is_some_and(|(a, e)| a.starts_with(e)),
-        CompareOperator::EndsWith => actual
-            .as_str()
-            .zip(expected.as_str())
-            .is_some_and(|(a, e)| a.ends_with(e)),
+        CompareOperator::Contains => {
+            actual.as_str().zip(expected.as_str()).is_some_and(|(a, e)| a.contains(e))
+        },
+        CompareOperator::NotContains => {
+            actual.as_str().zip(expected.as_str()).is_none_or(|(a, e)| !a.contains(e))
+        },
+        CompareOperator::StartsWith => {
+            actual.as_str().zip(expected.as_str()).is_some_and(|(a, e)| a.starts_with(e))
+        },
+        CompareOperator::EndsWith => {
+            actual.as_str().zip(expected.as_str()).is_some_and(|(a, e)| a.ends_with(e))
+        },
         CompareOperator::RegexMatch => {
             // 修复：原本降级为 contains。regex crate 已在 Cargo.toml 中可用，
             // 这里使用真正的正则匹配。编译失败时返回 false（不 panic 阻断流程）。
-            actual
-                .as_str()
-                .zip(expected.as_str())
-                .is_some_and(|(a, pat)| match regex::Regex::new(pat) {
+            actual.as_str().zip(expected.as_str()).is_some_and(|(a, pat)| {
+                match regex::Regex::new(pat) {
                     Ok(re) => re.is_match(a),
                     Err(e) => {
                         tracing::warn!("[condition] RegexMatch 模式 '{pat}' 编译失败: {e}");
                         false
                     },
-                })
+                }
+            })
         },
         CompareOperator::IsEmpty => {
             actual.is_null() || actual.as_str().is_some_and(|s| s.is_empty())
@@ -164,9 +143,9 @@ fn evaluate_single(
 /// 比较两个 JSON 值（数值按 f64，其他按字符串）。
 fn compare_values(a: &serde_json::Value, b: &serde_json::Value) -> std::cmp::Ordering {
     match (a.as_f64(), b.as_f64()) {
-        (Some(a_num), Some(b_num)) => a_num
-            .partial_cmp(&b_num)
-            .unwrap_or(std::cmp::Ordering::Equal),
+        (Some(a_num), Some(b_num)) => {
+            a_num.partial_cmp(&b_num).unwrap_or(std::cmp::Ordering::Equal)
+        },
         _ => a.to_string().cmp(&b.to_string()),
     }
 }
@@ -177,7 +156,7 @@ impl ConditionExecutor {
     /// 调用 LLM 判断走 true 还是 false 分支。
     async fn execute_llm_route(
         &self,
-        config: &axagent_core::workflow_types::ConditionNodeConfig,
+        config: &axagent_harness::workflow_types::ConditionNodeConfig,
         context: &ExecutionState,
         node_id: &str,
     ) -> Result<NodeOutput, NodeError> {
@@ -205,14 +184,10 @@ impl ConditionExecutor {
         // 2. 解析 provider + model
         // 优先级：节点 routing_model > 会话 __workflow_model__/__workflow_provider_id__ > 项目默认
         let node_model = config.routing_model.as_deref().filter(|m| !m.is_empty());
-        let session_model = context
-            .variables
-            .get(super::WORKFLOW_MODEL_VAR)
-            .and_then(|v| v.as_str());
-        let session_provider_id = context
-            .variables
-            .get(super::WORKFLOW_PROVIDER_ID_VAR)
-            .and_then(|v| v.as_str());
+        let session_model =
+            context.variables.get(super::WORKFLOW_MODEL_VAR).and_then(|v| v.as_str());
+        let session_provider_id =
+            context.variables.get(super::WORKFLOW_PROVIDER_ID_VAR).and_then(|v| v.as_str());
 
         let result = self
             .route_with_resolved_model(
@@ -234,6 +209,7 @@ impl ConditionExecutor {
                     "node_id": node_id,
                 }),
                 output_var: None,
+                control: None,
             }),
             Err(e) => {
                 // LLM 调用失败时降级为启发式
@@ -248,6 +224,7 @@ impl ConditionExecutor {
                         "node_id": node_id,
                     }),
                     output_var: None,
+                    control: None,
                 })
             },
         }
@@ -263,7 +240,6 @@ impl ConditionExecutor {
         confidence_threshold: Option<f64>,
     ) -> Result<bool, String> {
         let (prov, _key, model, adapter, api_key) = super::resolve_provider_and_adapter(
-            &self.db,
             &self.master_key,
             self.provider_registry.as_ref(),
             node_model,
@@ -290,7 +266,7 @@ impl ConditionExecutor {
         confidence_threshold: Option<f64>,
     ) -> Result<bool, String> {
         use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
-        use axagent_harness::url_utils::resolve_base_url_for_type;
+        use axagent_providers::url_utils::resolve_base_url_for_type;
 
         let base_url = resolve_base_url_for_type(&prov.api_host, &prov.provider_type);
         let req_ctx = axagent_harness::ProviderRequestContext {
@@ -340,14 +316,15 @@ impl ConditionExecutor {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        let response = adapter
-            .chat(&req_ctx, request)
+        let llm_config = axagent_harness::LlmCallConfig::default();
+        let response = axagent_harness::execute_llm(&**adapter, &req_ctx, request, &llm_config)
             .await
             .map_err(|e| format!("LLM 调用失败: {e}"))?;
 
-        let text = response.content.trim().to_lowercase();
+        let text = response.response.content.trim().to_lowercase();
 
         // ── 置信度检查 ──
         if let Some(threshold) = confidence_threshold {
@@ -383,24 +360,17 @@ impl ConditionExecutor {
         } else if is_false {
             Ok(false)
         } else {
-            Err(format!(
-                "LLM response did not contain a clear true/false decision. Got: {}",
-                text
-            ))
+            Err(format!("LLM response did not contain a clear true/false decision. Got: {}", text))
         }
     }
 }
 
 /// 启发式降级判断：有上下文数据走 true，否则走 false。
 fn evaluate_llm_heuristic(
-    config: &axagent_core::workflow_types::ConditionNodeConfig,
+    config: &axagent_harness::workflow_types::ConditionNodeConfig,
     context: &ExecutionState,
 ) -> bool {
-    let meaningful_vars = context
-        .variables
-        .iter()
-        .filter(|(k, _)| !k.starts_with("__"))
-        .count();
+    let meaningful_vars = context.variables.iter().filter(|(k, _)| !k.starts_with("__")).count();
     if meaningful_vars > 0 {
         // 有变量但不足以判断，保守降级为 false（安全分支）
         return false;

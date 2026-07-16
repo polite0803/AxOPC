@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import type { SkillManifest } from "@/types";
-import { Button, Input, message, Modal, Space, Tabs, Typography } from "antd";
+import { Button, Input, Modal, Space, Tabs, Typography } from "antd";
 import { Lightbulb } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -42,23 +43,22 @@ export function FrontendEditorModal({
 
   useEffect(() => {
     if (!open) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAnalyzing(false);
+      setTimeout(() => setAnalyzing(false), 0);
     }
-  }, [open]);
+  }, [open, setAnalyzing]);
 
-  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (open) {
       const d = currentManifest
         ? structuredClone(currentManifest)
         : structuredClone(DEFAULT_MANIFEST);
-      setJsonText(formatJson(d));
-      setJsonError(null);
-      setEditorTab("json");
+      setTimeout(() => {
+        setJsonText(formatJson(d));
+        setJsonError(null);
+        setEditorTab("json");
+      }, 0);
     }
-  }, [open, currentManifest]);
-  /* eslint-enable react-hooks/set-state-in-effect */
+  }, [open, currentManifest, setJsonError]);
 
   const handleAnalyze = useCallback(async () => {
     setAnalyzing(true);
@@ -147,7 +147,7 @@ export function FrontendEditorModal({
                   value={jsonText}
                   onChange={(e) => handleJsonChange(e.target.value)}
                   rows={18}
-                  style={{ fontFamily: "monospace", fontSize: 13 }}
+                  style={{ fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)", fontSize: 13 }}
                 />
                 {jsonError && (
                   <Text type="danger" style={{ fontSize: 12 }}>
@@ -166,7 +166,7 @@ export function FrontendEditorModal({
                   maxHeight: 400,
                   overflow: "auto",
                   fontSize: 12,
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, monospace)",
                   background: "var(--color-fill-secondary)",
                   padding: 12,
                   borderRadius: 6,

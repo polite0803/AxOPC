@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Button, Card, Empty, message, Spin, Switch, Table, Tag, Typography } from "antd";
+import { Button, Card, Empty, Spin, Switch, Table, Tag, Typography } from "antd";
 import { FolderOpen, PanelRight, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 const { Text, Paragraph, Title } = Typography;
@@ -42,23 +43,34 @@ export function DashboardPluginsSettings() {
   const [installing, setInstalling] = useState(false);
   const [unloadingId, setUnloadingId] = useState<string | null>(null);
 
-  const loadPlugins = async () => {
+  const loadPlugins = useCallback(async () => {
     try {
       const result = await invoke<DashboardPluginInfo[]>(
         "dashboard_list_plugins",
       );
       setPlugins(Array.isArray(result) ? result : []);
     } catch (error) {
-      message.error(`Failed to load plugins: ${error}`);
+      message.error(t("settings.plugins.loadFailed", { error }));
     } finally {
       setLoading(false);
     }
-  };
+  }, [t]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadPlugins();
-  }, []);
+    const load = async () => {
+      try {
+        const result = await invoke<DashboardPluginInfo[]>(
+          "dashboard_list_plugins",
+        );
+        setPlugins(Array.isArray(result) ? result : []);
+      } catch (error) {
+        message.error(t("settings.plugins.loadFailed", { error }));
+      } finally {
+        setLoading(false);
+      }
+    };
+    load();
+  }, [t]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -67,7 +79,7 @@ export function DashboardPluginsSettings() {
       await loadPlugins();
       message.success(t("settings.dashboardPlugins.refreshSuccess"));
     } catch (error) {
-      message.error(`Refresh failed: ${error}`);
+      message.error(t("settings.plugins.refreshFailed", { error }));
     } finally {
       setRefreshing(false);
     }
@@ -89,7 +101,7 @@ export function DashboardPluginsSettings() {
       await loadPlugins();
       message.success(t("settings.dashboardPlugins.enabled"));
     } catch (error) {
-      message.error(`Install failed: ${error}`);
+      message.error(t("settings.plugins.installFailed", { error }));
     } finally {
       setInstalling(false);
     }
@@ -99,7 +111,7 @@ export function DashboardPluginsSettings() {
     try {
       await invoke("dashboard_open_plugins_folder");
     } catch (error) {
-      message.error(`Failed to open folder: ${error}`);
+      message.error(t("settings.plugins.openFolderFailed", { error }));
     }
   };
 
@@ -117,7 +129,7 @@ export function DashboardPluginsSettings() {
           : t("settings.dashboardPlugins.disabled"),
       );
     } catch (error) {
-      message.error(`Toggle failed: ${error}`);
+      message.error(t("settings.plugins.toggleFailed", { error }));
     }
   };
 
@@ -128,7 +140,7 @@ export function DashboardPluginsSettings() {
       setPlugins((prev) => prev.filter((p) => p.id !== pluginId));
       message.success(t("settings.dashboardPlugins.unloaded"));
     } catch (error) {
-      message.error(`Unload failed: ${error}`);
+      message.error(t("settings.plugins.unloadFailed", { error }));
     } finally {
       setUnloadingId(null);
     }

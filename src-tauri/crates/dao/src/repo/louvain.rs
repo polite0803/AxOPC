@@ -2,63 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
-
 use super::note_graph::LinkGraph;
 
-const LOW_COHESION_THRESHOLD: f64 = 0.15;
+pub use axagent_harness::louvain_dtos::LouvainResult;
+
 const MAX_ITERATIONS: usize = 100;
 const MIN_GAIN: f64 = 1e-6;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LouvainResult {
-    pub communities: HashMap<String, i32>,
-    pub cohesion_scores: HashMap<i32, f64>,
-    pub community_sizes: HashMap<i32, usize>,
-    pub top_nodes: HashMap<i32, String>,
-    pub modularity: f64,
-    pub num_communities: usize,
-    pub color_palette: Vec<String>,
-}
-
-impl LouvainResult {
-    pub fn default_palette() -> Vec<String> {
-        vec![
-            "#4C72B0".to_string(),
-            "#DD8452".to_string(),
-            "#55A868".to_string(),
-            "#C44E52".to_string(),
-            "#8172B3".to_string(),
-            "#937860".to_string(),
-            "#DA8BC3".to_string(),
-            "#8C8C8C".to_string(),
-            "#CCB974".to_string(),
-            "#64B5CD".to_string(),
-            "#E18B6C".to_string(),
-            "#7AA153".to_string(),
-        ]
-    }
-
-    pub fn get_color(&self, community_id: i32) -> String {
-        let idx = community_id.rem_euclid(self.color_palette.len() as i32) as usize;
-        self.color_palette[idx].clone()
-    }
-
-    pub fn is_low_cohesion(&self, community_id: i32) -> bool {
-        self.cohesion_scores
-            .get(&community_id)
-            .map(|s| *s < LOW_COHESION_THRESHOLD)
-            .unwrap_or(false)
-    }
-
-    pub fn get_community_nodes(&self, community_id: i32) -> Vec<String> {
-        self.communities
-            .iter()
-            .filter(|(_, c)| **c == community_id)
-            .map(|(n, _)| n.clone())
-            .collect()
-    }
-}
 
 pub struct LouvainDetector {
     graph: LinkGraph,
@@ -70,12 +19,8 @@ pub struct LouvainDetector {
 impl LouvainDetector {
     pub fn new(graph: LinkGraph) -> Self {
         let total_edges = graph.edge_count() as f64;
-        let node_to_community: HashMap<String, i32> = graph
-            .get_node_ids()
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i as i32))
-            .collect();
+        let node_to_community: HashMap<String, i32> =
+            graph.get_node_ids().iter().enumerate().map(|(i, id)| (id.clone(), i as i32)).collect();
 
         let community_to_nodes: HashMap<i32, Vec<String>> = graph
             .get_node_ids()
@@ -84,12 +29,7 @@ impl LouvainDetector {
             .map(|(i, id)| (i as i32, vec![id.clone()]))
             .collect();
 
-        Self {
-            graph,
-            node_to_community,
-            community_to_nodes,
-            total_edges,
-        }
+        Self { graph, node_to_community, community_to_nodes, total_edges }
     }
 
     pub fn detect(mut self) -> LouvainResult {
@@ -162,12 +102,8 @@ impl LouvainDetector {
     }
 
     fn add_to_community(&mut self, node_id: &str, community: i32) {
-        self.node_to_community
-            .insert(node_id.to_string(), community);
-        self.community_to_nodes
-            .entry(community)
-            .or_default()
-            .push(node_id.to_string());
+        self.node_to_community.insert(node_id.to_string(), community);
+        self.community_to_nodes.entry(community).or_default().push(node_id.to_string());
     }
 
     fn get_neighbor_communities(&self, node_id: &str) -> Vec<i32> {
@@ -217,17 +153,10 @@ impl LouvainDetector {
 
             community_sizes.insert(community, nodes.len());
 
-            let top_node = nodes
-                .iter()
-                .max_by_key(|n| self.graph.get_degree(n))
-                .cloned()
-                .unwrap_or_default();
+            let top_node =
+                nodes.iter().max_by_key(|n| self.graph.get_degree(n)).cloned().unwrap_or_default();
 
-            let top_title = self
-                .graph
-                .get_node_title(&top_node)
-                .unwrap_or(&top_node)
-                .to_string();
+            let top_title = self.graph.get_node_title(&top_node).unwrap_or(&top_node).to_string();
             top_nodes.insert(community, top_title);
 
             let cohesion = self.compute_cohesion(nodes);
@@ -435,7 +364,7 @@ mod tests {
 
         for (&cid, &score) in &result.cohesion_scores {
             assert!(
-                score >= 0.0 && score <= 1.0,
+                (0.0..=1.0).contains(&score),
                 "Community {} cohesion out of range: {}",
                 cid,
                 score

@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use zip::write::SimpleFileOptions;
 
 use axagent_harness::core_error::{AxAgentError, Result};
+use axagent_harness::platform_adapter::CryptoService;
 use axagent_harness::util_fns::current_rfc3339;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,11 +64,7 @@ impl WebDavClient {
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| AxAgentError::Gateway(format!("Failed to create HTTP client: {}", e)))?;
-        Ok(Self {
-            client,
-            config,
-            mkdir_cache: Mutex::new(HashSet::new()),
-        })
+        Ok(Self { client, config, mkdir_cache: Mutex::new(HashSet::new()) })
     }
 
     pub fn config(&self) -> &WebDavConfig {
@@ -168,10 +165,7 @@ impl WebDavClient {
                 },
             }
 
-            self.mkdir_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(current.clone());
+            self.mkdir_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(current.clone());
         }
         Ok(())
     }
@@ -234,10 +228,7 @@ impl WebDavClient {
                     },
                 }
 
-                self.mkdir_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(current.clone());
+                self.mkdir_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(current.clone());
             }
         }
         Ok(())
@@ -302,11 +293,8 @@ impl WebDavClient {
             )));
         }
 
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string());
+        let etag =
+            response.headers().get("etag").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
 
         let last_modified = response
             .headers()
@@ -364,21 +352,16 @@ impl WebDavClient {
             },
         }
 
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string());
+        let etag =
+            response.headers().get("etag").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
 
         Ok(etag)
     }
 
     pub async fn delete_raw(&self, key: &str, if_match: Option<&str>) -> Result<()> {
         let url = self.file_url(key);
-        let mut req = self
-            .client
-            .delete(&url)
-            .basic_auth(&self.config.username, Some(&self.config.password));
+        let mut req =
+            self.client.delete(&url).basic_auth(&self.config.username, Some(&self.config.password));
 
         if let Some(etag) = if_match {
             req = req.header("If-Match", etag);
@@ -415,11 +398,8 @@ impl WebDavClient {
             return Err(AxAgentError::NotFound(format!("WebDAV object not found: {}", key)));
         }
 
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|h| h.to_str().ok())
-            .map(|s| s.to_string());
+        let etag =
+            response.headers().get("etag").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
 
         let last_modified = response
             .headers()
@@ -526,6 +506,7 @@ pub fn create_backup_zip(
     dest_zip: &Path,
     app_version: &str,
     object_counts_json: &str,
+    crypto: &dyn CryptoService,
 ) -> Result<()> {
     let file = std::fs::File::create(dest_zip)
         .map_err(|e| AxAgentError::Gateway(format!("Failed to create ZIP file: {}", e)))?;
@@ -534,7 +515,7 @@ pub fn create_backup_zip(
 
     let db_data = std::fs::read(db_path)
         .map_err(|e| AxAgentError::Gateway(format!("Failed to read database: {}", e)))?;
-    let db_checksum = format!("{:x}", Sha256::digest(&db_data));
+    let db_checksum = hex::encode(Sha256::digest(&db_data));
 
     zip.start_file("axagent.db", options)
         .map_err(|e| AxAgentError::Gateway(format!("ZIP error: {}", e)))?;
@@ -566,7 +547,8 @@ pub fn create_backup_zip(
     {
         let key_data = std::fs::read(key_path)
             .map_err(|e| AxAgentError::Gateway(format!("Failed to read master.key: {}", e)))?;
-        let encrypted_key = axagent_crypto::crypto::encrypt_backup_key(&key_data)
+        let encrypted_key = crypto
+            .encrypt_backup_key(&key_data)
             .map_err(|e| AxAgentError::Gateway(format!("Failed to encrypt backup key: {}", e)))?;
         zip.start_file("master.key.enc", options)
             .map_err(|e| AxAgentError::Gateway(format!("ZIP error: {}", e)))?;
@@ -586,12 +568,15 @@ pub fn create_backup_zip(
         add_directory_to_zip(&mut zip, ws_dir, "workspace", options)?;
     }
 
-    zip.finish()
-        .map_err(|e| AxAgentError::Gateway(format!("ZIP finalize error: {}", e)))?;
+    zip.finish().map_err(|e| AxAgentError::Gateway(format!("ZIP finalize error: {}", e)))?;
     Ok(())
 }
 
-pub fn extract_backup_zip(zip_path: &Path, dest_dir: &Path) -> Result<BackupZipContents> {
+pub fn extract_backup_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+    crypto: &dyn CryptoService,
+) -> Result<BackupZipContents> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| AxAgentError::Gateway(format!("Failed to open ZIP: {}", e)))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -683,7 +668,7 @@ pub fn extract_backup_zip(zip_path: &Path, dest_dir: &Path) -> Result<BackupZipC
             entry.read_to_end(&mut enc_data).map_err(|e| {
                 AxAgentError::Gateway(format!("Failed to read master.key.enc: {}", e))
             })?;
-            let key_data = axagent_crypto::crypto::decrypt_backup_key(&enc_data).map_err(|e| {
+            let key_data = crypto.decrypt_backup_key(&enc_data).map_err(|e| {
                 AxAgentError::Gateway(format!("Failed to decrypt master.key: {}", e))
             })?;
             let path = dest_dir.join("master.key");
@@ -740,7 +725,7 @@ pub fn extract_backup_zip(zip_path: &Path, dest_dir: &Path) -> Result<BackupZipC
 pub fn verify_db_checksum(db_path: &Path, expected_checksum: &str) -> Result<bool> {
     let data = std::fs::read(db_path)
         .map_err(|e| AxAgentError::Gateway(format!("Failed to read db for checksum: {}", e)))?;
-    let actual = format!("{:x}", Sha256::digest(&data));
+    let actual = hex::encode(Sha256::digest(&data));
     Ok(actual == expected_checksum)
 }
 
@@ -783,8 +768,13 @@ where
 }
 
 fn get_hostname() -> String {
-    std::process::Command::new("hostname")
-        .output()
+    let mut scmd = std::process::Command::new("hostname");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        scmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    scmd.output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
@@ -859,19 +849,13 @@ fn parse_propfind_response(xml: &str) -> Result<Vec<WebDavFileInfo>> {
             continue;
         }
 
-        let size: i64 = extract_xml_value(&block, "getcontentlength")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let size: i64 =
+            extract_xml_value(&block, "getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let last_modified = extract_xml_value(&block, "getlastmodified").unwrap_or_default();
         let hostname = parse_hostname_from_filename(&file_name);
 
-        files.push(WebDavFileInfo {
-            file_name,
-            size,
-            last_modified,
-            hostname,
-        });
+        files.push(WebDavFileInfo { file_name, size, last_modified, hostname });
     }
 
     files.sort_by(|a, b| b.file_name.cmp(&a.file_name));
@@ -901,10 +885,7 @@ fn parse_propfind_responses_for_sync(
         }
 
         let decoded_href = url_decode(&href);
-        let file_name = decoded_href
-            .split('/')
-            .rfind(|s| !s.is_empty())
-            .unwrap_or("");
+        let file_name = decoded_href.split('/').rfind(|s| !s.is_empty()).unwrap_or("");
         if file_name.is_empty() {
             continue;
         }
@@ -915,18 +896,12 @@ fn parse_propfind_responses_for_sync(
             continue;
         }
 
-        let size: i64 = extract_xml_value(&block, "getcontentlength")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let size: i64 =
+            extract_xml_value(&block, "getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0);
         let last_modified = extract_xml_value(&block, "getlastmodified");
         let etag = extract_xml_value(&block, "getetag").map(|s| s.trim_matches('"').to_string());
 
-        files.push(axagent_harness::StorageObjectMeta {
-            key,
-            etag,
-            last_modified,
-            size,
-        });
+        files.push(axagent_harness::StorageObjectMeta { key, etag, last_modified, size });
     }
     Ok(files)
 }
@@ -970,10 +945,7 @@ fn parse_propfind_responses_with_dirs(
             continue;
         }
 
-        let file_name = decoded_href
-            .split('/')
-            .rfind(|s| !s.is_empty())
-            .unwrap_or("");
+        let file_name = decoded_href.split('/').rfind(|s| !s.is_empty()).unwrap_or("");
         if file_name.is_empty() {
             continue;
         }
@@ -983,18 +955,12 @@ fn parse_propfind_responses_with_dirs(
             continue;
         }
 
-        let size: i64 = extract_xml_value(&block, "getcontentlength")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let size: i64 =
+            extract_xml_value(&block, "getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0);
         let last_modified = extract_xml_value(&block, "getlastmodified");
         let etag = extract_xml_value(&block, "getetag").map(|s| s.trim_matches('"').to_string());
 
-        files.push(axagent_harness::StorageObjectMeta {
-            key,
-            etag,
-            last_modified,
-            size,
-        });
+        files.push(axagent_harness::StorageObjectMeta { key, etag, last_modified, size });
     }
     Ok((files, subdirs))
 }
@@ -1023,9 +989,7 @@ fn split_xml_responses(xml: &str) -> Vec<String> {
 
         let mut pos = 0;
         while pos < lower.len() {
-            let start = lower[pos..]
-                .find(&open1)
-                .or_else(|| lower[pos..].find(&open2));
+            let start = lower[pos..].find(&open1).or_else(|| lower[pos..].find(&open2));
             if let Some(s) = start {
                 let abs_start = pos + s;
                 if let Some(end) = lower[abs_start..].find(&close) {
@@ -1099,18 +1063,18 @@ mod tests {
 
         let result = run_after_directory_ready(
             move || async move {
-                check_events.lock().unwrap().push("check");
+                check_events.lock().expect("webdav lock").push("check");
                 Ok(true)
             },
             move || async move {
-                action_events.lock().unwrap().push("action");
+                action_events.lock().expect("webdav lock").push("action");
                 Ok::<_, AxAgentError>("done")
             },
         )
         .await;
 
         assert!(matches!(result, Ok("done")));
-        assert_eq!(*events.lock().unwrap(), vec!["check", "action"]);
+        assert_eq!(*events.lock().expect("webdav lock"), vec!["check", "action"]);
     }
 
     #[tokio::test]
@@ -1121,18 +1085,18 @@ mod tests {
 
         let result: Result<&'static str> = run_after_directory_ready(
             move || async move {
-                check_events.lock().unwrap().push("check");
+                check_events.lock().expect("webdav lock").push("check");
                 Err(AxAgentError::Gateway("probe failed".into()))
             },
             move || async move {
-                action_events.lock().unwrap().push("action");
+                action_events.lock().expect("webdav lock").push("action");
                 Ok("done")
             },
         )
         .await;
 
         assert!(result.is_err(), "check failures must stop the action");
-        assert_eq!(*events.lock().unwrap(), vec!["check"]);
+        assert_eq!(*events.lock().expect("webdav lock"), vec!["check"]);
     }
 
     #[test]

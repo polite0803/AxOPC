@@ -29,10 +29,7 @@ impl Default for TaskManager {
 
 impl TaskManager {
     pub fn new() -> Self {
-        Self {
-            handles: Mutex::new(HashMap::new()),
-            shutdown_token: CancellationToken::new(),
-        }
+        Self { handles: Mutex::new(HashMap::new()), shutdown_token: CancellationToken::new() }
     }
 
     /// 暴露 shutdown token，供任务在 loop 中检查 `token.cancelled()`。
@@ -58,7 +55,10 @@ impl TaskManager {
                 // setup 阶段 runtime 未就绪时通过独立线程承载
                 tracing::debug!("[TaskManager] runtime 未就绪，'{}' 使用独立线程启动", name);
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().expect("TaskManager fallback runtime");
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("TaskManager fallback runtime");
                     rt.block_on(future);
                 });
             },
@@ -86,12 +86,6 @@ impl TaskManager {
                 },
             }
         }
-    }
-
-    /// 返回当前注册的任务数。
-    #[allow(dead_code)]
-    pub fn task_count(&self) -> usize {
-        self.handles.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

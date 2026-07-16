@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{ProviderAdapter, ProviderRequestContext};
-use axagent_core::error::{AxAgentError, Result};
-use axagent_core::screen_vision::{ScreenAnalysis, SuggestedAction, UIElementInfo};
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
+use axagent_kit::screen_vision::{ScreenAnalysis, SuggestedAction, UIElementInfo};
 
 /// Analyze a screen using the given provider adapter, context, and model.
 pub async fn analyze_screen(
@@ -92,9 +92,10 @@ async fn send_to_vision_model(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
-    let response = adapter.chat(ctx, chat_request).await?;
+    let response = adapter.chat(ctx, chat_request.into()).await?;
     Ok(response.content)
 }
 
@@ -138,11 +139,7 @@ fn parse_analysis_response(response: &str) -> Result<ScreenAnalysis> {
     let parsed: serde_json::Value = serde_json::from_str(&json_str)
         .or_else(|_| {
             serde_json::from_str(
-                response
-                    .trim()
-                    .trim_start_matches("```json")
-                    .trim_end_matches("```")
-                    .trim(),
+                response.trim().trim_start_matches("```json").trim_end_matches("```").trim(),
             )
         })
         .map_err(|e| {
@@ -157,7 +154,7 @@ fn parse_analysis_response(response: &str) -> Result<ScreenAnalysis> {
                     element_type: e["element_type"].as_str().unwrap_or("unknown").to_string(),
                     name: e["name"].as_str().unwrap_or("").to_string(),
                     description: e["description"].as_str().unwrap_or("").to_string(),
-                    bounds: axagent_core::screen_vision::ElementBounds {
+                    bounds: axagent_kit::screen_vision::ElementBounds {
                         x: e["bounds"]["x"].as_f64().unwrap_or(0.0),
                         y: e["bounds"]["y"].as_f64().unwrap_or(0.0),
                         width: e["bounds"]["width"].as_f64().unwrap_or(0.0),
@@ -180,7 +177,7 @@ fn parse_analysis_response(response: &str) -> Result<ScreenAnalysis> {
                         .as_str()
                         .unwrap_or("none")
                         .parse()
-                        .unwrap_or(axagent_core::screen_vision::ActionType::None),
+                        .unwrap_or(axagent_kit::screen_vision::ActionType::None),
                     target_element: a["target_element"].as_str().unwrap_or("").to_string(),
                     description: a["description"].as_str().unwrap_or("").to_string(),
                     reasoning: a["reasoning"].as_str().unwrap_or("").to_string(),
@@ -207,23 +204,16 @@ fn parse_element_response(response: &str) -> Result<Option<UIElementInfo>> {
     let parsed: serde_json::Value = serde_json::from_str(&json_str)
         .or_else(|_| {
             serde_json::from_str(
-                response
-                    .trim()
-                    .trim_start_matches("```json")
-                    .trim_end_matches("```")
-                    .trim(),
+                response.trim().trim_start_matches("```json").trim_end_matches("```").trim(),
             )
         })
         .map_err(|e| AxAgentError::Provider(format!("Failed to parse element: {}", e)))?;
 
     Ok(Some(UIElementInfo {
-        element_type: parsed["element_type"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string(),
+        element_type: parsed["element_type"].as_str().unwrap_or("unknown").to_string(),
         name: parsed["name"].as_str().unwrap_or("").to_string(),
         description: parsed["description"].as_str().unwrap_or("").to_string(),
-        bounds: axagent_core::screen_vision::ElementBounds {
+        bounds: axagent_kit::screen_vision::ElementBounds {
             x: parsed["bounds"]["x"].as_f64().unwrap_or(0.0),
             y: parsed["bounds"]["y"].as_f64().unwrap_or(0.0),
             width: parsed["bounds"]["width"].as_f64().unwrap_or(0.0),
@@ -241,11 +231,7 @@ fn parse_actions_response(response: &str) -> Result<Vec<SuggestedAction>> {
     let parsed: serde_json::Value = serde_json::from_str(&json_str)
         .or_else(|_| {
             serde_json::from_str(
-                response
-                    .trim()
-                    .trim_start_matches("```json")
-                    .trim_end_matches("```")
-                    .trim(),
+                response.trim().trim_start_matches("```json").trim_end_matches("```").trim(),
             )
         })
         .map_err(|e| AxAgentError::Provider(format!("Failed to parse actions: {}", e)))?;
@@ -259,7 +245,7 @@ fn parse_actions_response(response: &str) -> Result<Vec<SuggestedAction>> {
                         .as_str()
                         .unwrap_or("none")
                         .parse()
-                        .unwrap_or(axagent_core::screen_vision::ActionType::None),
+                        .unwrap_or(axagent_kit::screen_vision::ActionType::None),
                     target_element: a["target_element"].as_str().unwrap_or("").to_string(),
                     description: a["description"].as_str().unwrap_or("").to_string(),
                     reasoning: a["reasoning"].as_str().unwrap_or("").to_string(),
@@ -274,12 +260,7 @@ fn parse_actions_response(response: &str) -> Result<Vec<SuggestedAction>> {
 fn extract_json(text: &str) -> String {
     let trimmed = text.trim();
 
-    if trimmed.starts_with('{')
-        && let Some(end) = trimmed.rfind('}')
-    {
-        return trimmed[..=end].to_string();
-    }
-
+    // 1. 优先处理 ```json ... ``` 代码围栏
     if let Some(json_start) = trimmed.find("```json") {
         let after_json = &trimmed[json_start + 7..];
         if let Some(json_end) = after_json.find("```") {
@@ -287,5 +268,49 @@ fn extract_json(text: &str) -> String {
         }
     }
 
+    // 2. 括号平衡法定位最外层 JSON 对象，正确处理字符串字面量内的 {}（修复 #19）
+    if let Some(start) = trimmed.find('{')
+        && let Some(end) = find_matching_brace(trimmed, start)
+    {
+        return trimmed[start..=end].to_string();
+    }
+
+    // 3. 兜底：原样返回
     text.to_string()
+}
+
+/// 从 `start`（必须是 '{'）开始，扫描到匹配的 '}'。
+/// 正确处理字符串字面量（含转义），避免 JSON 字符串内的 `}` 被误判为结束括号。
+fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            },
+            b'"' => in_string = true,
+            _ => {},
+        }
+    }
+    None
 }

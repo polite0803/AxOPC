@@ -2,7 +2,7 @@
 
 //! PushNotificationTool - 系统通知
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -30,6 +30,11 @@ impl Tool for PushNotificationTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Communication
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -43,10 +48,11 @@ impl Tool for PushNotificationTool {
         #[cfg(target_os = "windows")]
         {
             // Windows 通知通过 Tauri notification API
-            let _ = std::process::Command::new("powershell")
-                .arg("-Command")
-                .arg(format!("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; New-BurntToastNotification -Text '{}', '{}'", title, body))
-                .output();
+            let mut pscmd = std::process::Command::new("powershell");
+            pscmd.arg("-Command")
+                .arg(format!("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; New-BurntToastNotification -Text '{}', '{}'", title, body));
+            axagent_kit::utils::hide_window(&mut pscmd);
+            let _ = pscmd.output();
         }
 
         #[cfg(target_os = "macos")]
@@ -59,10 +65,7 @@ impl Tool for PushNotificationTool {
 
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("notify-send")
-                .arg(title)
-                .arg(body)
-                .output();
+            let _ = std::process::Command::new("notify-send").arg(title).arg(body).output();
         }
 
         Ok(ToolResult::success(format!("🔔 通知已发送: {}", title)))

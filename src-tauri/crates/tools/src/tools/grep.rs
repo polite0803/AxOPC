@@ -4,6 +4,7 @@
 
 use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::Value;
 use std::process::Command;
 
@@ -72,15 +73,10 @@ impl Tool for GrepTool {
             ));
         }
         let search_path = input["path"].as_str().unwrap_or(&ctx.working_dir);
-        let case_insensitive = input
-            .get("case_insensitive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let case_insensitive =
+            input.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false);
         let context = input.get("context").and_then(|v| v.as_i64()).unwrap_or(0) as u32;
-        let head_limit = input
-            .get("head_limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(250) as usize;
+        let head_limit = input.get("head_limit").and_then(|v| v.as_u64()).unwrap_or(250) as usize;
 
         // 优先使用 rg (ripgrep)，回退到系统 grep
         let (mut cmd, prefer_rg) = if which::which("rg").is_ok() {
@@ -128,6 +124,7 @@ impl Tool for GrepTool {
         cmd.arg(pattern);
         cmd.arg(search_path);
 
+        hide_window(&mut cmd);
         let output = match cmd.output() {
             Ok(o) => o,
             Err(e) => return Err(ToolError::execution_failed(format!("grep 执行失败: {}", e))),
@@ -178,14 +175,9 @@ fn fallback_search(
     head_limit: usize,
 ) -> Result<ToolResult, ToolError> {
     let re = if case_insensitive {
-        regex::RegexBuilder::new(pattern)
-            .case_insensitive(true)
-            .size_limit(1_000_000)
-            .build()
+        regex::RegexBuilder::new(pattern).case_insensitive(true).size_limit(1_000_000).build()
     } else {
-        regex::RegexBuilder::new(pattern)
-            .size_limit(1_000_000)
-            .build()
+        regex::RegexBuilder::new(pattern).size_limit(1_000_000).build()
     }
     .map_err(|e| ToolError::invalid_input(format!("正则表达式无效: {}", e)))?;
 

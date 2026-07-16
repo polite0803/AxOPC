@@ -2,11 +2,11 @@
 
 use sea_orm::*;
 
-use axagent_crypto::crypto;
 use axagent_entities::{gateway_keys, gateway_usage};
 use axagent_harness::core_error::{AxAgentError, Result};
+use axagent_harness::platform_adapter::CryptoService;
 use axagent_harness::types::*;
-use axagent_harness::util_fns::now_ts;
+use axagent_harness::util_fns::{now_ts, today_start_local_ts};
 
 fn key_from_entity(m: gateway_keys::Model) -> GatewayKey {
     GatewayKey {
@@ -24,10 +24,8 @@ fn key_from_entity(m: gateway_keys::Model) -> GatewayKey {
 // --- Gateway Key CRUD ---
 
 pub async fn list_gateway_keys(db: &DatabaseConnection) -> Result<Vec<GatewayKey>> {
-    let rows = gateway_keys::Entity::find()
-        .order_by_desc(gateway_keys::Column::CreatedAt)
-        .all(db)
-        .await?;
+    let rows =
+        gateway_keys::Entity::find().order_by_desc(gateway_keys::Column::CreatedAt).all(db).await?;
 
     Ok(rows.into_iter().map(key_from_entity).collect())
 }
@@ -35,9 +33,10 @@ pub async fn list_gateway_keys(db: &DatabaseConnection) -> Result<Vec<GatewayKey
 pub async fn create_gateway_key(
     db: &DatabaseConnection,
     name: &str,
+    crypto: &dyn CryptoService,
     master_key: Option<&[u8; 32]>,
 ) -> Result<CreateGatewayKeyResult> {
-    crate::repo::gateway_key::create_gateway_key(db, name, master_key).await
+    crate::repo::gateway_key::create_gateway_key(db, name, crypto, master_key).await
 }
 
 pub async fn delete_gateway_key(db: &DatabaseConnection, id: &str) -> Result<()> {
@@ -70,11 +69,12 @@ pub async fn toggle_gateway_key(db: &DatabaseConnection, id: &str, enabled: bool
 pub async fn verify_key(
     db: &DatabaseConnection,
     plain_key: &str,
+    crypto: &dyn CryptoService,
     master_key: &[u8; 32],
 ) -> Result<GatewayKey> {
     use subtle::ConstantTimeEq;
     // 1) 用 master_key 派生 HMAC；这样数据库只存"key 受 master_key 保护"的形式。
-    let key_hash = crypto::hmac_sha256(master_key, plain_key);
+    let key_hash = crypto.hmac_sha256(master_key, plain_key);
 
     let row = gateway_keys::Entity::find()
         .filter(gateway_keys::Column::KeyHash.eq(&key_hash))
@@ -133,7 +133,7 @@ pub async fn record_usage(
         model_id: Set(model_id.map(|s| s.to_string())),
         request_tokens: Set(request_tokens as i64),
         response_tokens: Set(response_tokens as i64),
-        cached_input_tokens: Set(Some(cached_input_tokens as i64)),
+        cached_input_tokens: Set(cached_input_tokens as i64),
         created_at: Set(now_ts()),
         ..Default::default()
     }
@@ -143,17 +143,8 @@ pub async fn record_usage(
 }
 
 pub async fn get_gateway_metrics(db: &DatabaseConnection) -> Result<GatewayMetrics> {
-    let today_start = chrono::Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap_or_else(|| {
-            chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                .expect("1970-01-01 is a valid NaiveDate")
-                .and_hms_opt(0, 0, 0)
-                .expect("00:00:00 is a valid NaiveTime")
-        })
-        .and_utc()
-        .timestamp();
+    // 用本地时区今日 0 点，避免 UTC 日切换偏移（中国用户凌晨 0–8 点的"今日"统计）
+    let today_start = today_start_local_ts();
 
     let extract = |row: &QueryResult| -> std::result::Result<(i64, i64, i64, i64), DbErr> {
         Ok((
@@ -303,17 +294,8 @@ pub async fn get_usage_by_day(db: &DatabaseConnection, days: u32) -> Result<Vec<
 }
 
 pub async fn get_connected_programs(db: &DatabaseConnection) -> Result<Vec<ConnectedProgram>> {
-    let today_start = chrono::Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap_or_else(|| {
-            chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                .expect("1970-01-01 is a valid NaiveDate")
-                .and_hms_opt(0, 0, 0)
-                .expect("00:00:00 is a valid NaiveTime")
-        })
-        .and_utc()
-        .timestamp();
+    // 用本地时区今日 0 点，避免 UTC 日切换偏移
+    let today_start = today_start_local_ts();
     let active_threshold = now_ts() - 300;
 
     let rows = db
@@ -352,9 +334,7 @@ pub async fn get_connected_programs(db: &DatabaseConnection) -> Result<Vec<Conne
                 today_request_tokens: r.try_get::<i64>("", "today_request_tokens")? as u64,
                 today_response_tokens: r.try_get::<i64>("", "today_response_tokens")? as u64,
                 last_active_at,
-                is_active: last_active_at
-                    .map(|t| t >= active_threshold)
-                    .unwrap_or(false),
+                is_active: last_active_at.map(|t| t >= active_threshold).unwrap_or(false),
             })
         })
         .collect()

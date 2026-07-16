@@ -99,10 +99,7 @@ impl std::fmt::Debug for ExecutionContextCallbacks {
         f.debug_struct("ExecutionContextCallbacks")
             .field(
                 "trigger_manager",
-                &self
-                    .trigger_manager
-                    .as_ref()
-                    .map(|_| "Some(TriggerManager)"),
+                &self.trigger_manager.as_ref().map(|_| "Some(TriggerManager)"),
             )
             .field("tool_handlers", &self.tool_handlers.len())
             .field("tool_fallback", &self.tool_fallback.is_some())
@@ -140,7 +137,7 @@ pub type LoopBodyDispatchFn = Arc<
 /// 注入到 `ExecutionState.callbacks.loop_checkpoint`，LoopExecutor 通过它读写
 /// `loop_checkpoints` 表。回调形式避免在 executor 静态结构里持有 db 句柄。
 type LoopCheckpointSaveFn = dyn Fn(
-        axagent_core::workflow_types::LoopCheckpoint,
+        axagent_harness::workflow_types::LoopCheckpoint,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
     + Send
     + Sync;
@@ -151,7 +148,10 @@ type LoopCheckpointLoadFn = dyn Fn(
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<axagent_core::workflow_types::LoopCheckpoint>, String>,
+                    Output = Result<
+                        Option<axagent_harness::workflow_types::LoopCheckpoint>,
+                        String,
+                    >,
                 > + Send,
         >,
     > + Send
@@ -231,11 +231,11 @@ pub struct ExecutionState {
     /// 硬约束，在执行层直接拦截违规操作（LLM 无法绕过）。
     /// 与 domain_constraints（软约束，仅作为 LLM prompt 建议）共存。
     #[serde(skip, default)]
-    pub business_rule_engine: Option<Arc<axagent_harness::business_rules::BusinessRuleEngine>>,
+    pub business_rule_engine: Option<Arc<crate::business_rules::BusinessRuleEngine>>,
     /// 凭证管理器（可选，None = 不使用凭证）。
     /// 执行器通过它按 credential_id 懒加载并解密 DatabaseConnection / Smtp / ApiKey 等凭证。
     #[serde(skip, default)]
-    pub credential_manager: Option<Arc<axagent_harness::credential::CredentialManager>>,
+    pub credential_manager: Option<axagent_harness::SharedCredentialService>,
     /// 工具注册表（可选，设置后 tool_executor 优先通过 ToolRegistry.execute_tool() 执行工具）
     #[serde(skip, default)]
     pub tool_registry: Option<Arc<dyn axagent_harness::ToolRegistry>>,

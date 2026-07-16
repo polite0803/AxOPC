@@ -10,48 +10,42 @@
 //! 现改用 registry 单源查表；本文件不再依赖具体 Adapter 类型（OpenAIAdapter / AnthropicAdapter / ...）。
 
 use axagent_agent::ProviderLlmBridge;
-use axagent_core::crypto;
-use axagent_core::repo::provider;
+use axagent_crypto::crypto;
 use axagent_harness::registry::ProviderRegistry;
-use axagent_harness::url_utils::resolve_base_url_for_type;
 use axagent_harness::{ProviderAdapter, ProviderRequestContext};
-use sea_orm::DatabaseConnection;
+use axagent_providers::url_utils::resolve_base_url_for_type;
 use std::sync::Arc;
 
 /// 从数据库构建 LLM Bridge（自动选择首个启用的 provider；使用默认 registry）
-pub async fn build_llm_bridge_from_db(
-    db: &DatabaseConnection,
-    master_key: &[u8; 32],
-) -> Option<ProviderLlmBridge> {
+pub async fn build_llm_bridge_from_db(master_key: &[u8; 32]) -> Option<ProviderLlmBridge> {
     let registry = default_registry();
-    build_llm_bridge_from_db_with(db, master_key, &registry, None, None).await
+    build_llm_bridge_from_db_with(master_key, &registry, None, None).await
 }
 
 /// 从数据库构建 LLM Bridge（指定 provider 和 model；调用方提供 registry）
 pub async fn build_llm_bridge_from_db_with(
-    db: &DatabaseConnection,
     master_key: &[u8; 32],
     provider_registry: &Arc<dyn ProviderRegistry>,
     preferred_provider_id: Option<&str>,
     preferred_model_id: Option<&str>,
 ) -> Option<ProviderLlmBridge> {
-    let providers = provider::list_providers(db).await.ok()?;
+    let providers =
+        axagent_harness::repositories::provider_repository().list_providers().await.ok()?;
 
     let prov = if let Some(pid) = preferred_provider_id {
         providers
             .into_iter()
             .find(|p| p.id == pid && p.enabled && p.keys.iter().any(|k| k.enabled))?
     } else {
-        providers
-            .into_iter()
-            .find(|p| p.enabled && p.keys.iter().any(|k| k.enabled))?
+        providers.into_iter().find(|p| p.enabled && p.keys.iter().any(|k| k.enabled))?
     };
 
     let key = prov.keys.iter().find(|k| k.enabled)?;
     let api_key = crypto::decrypt_key(&key.key_encrypted, master_key).ok()?;
 
     // 单源查表：用 ProviderRegistry 取代手写 match
-    let registry_key = prov.provider_type.registry_key();
+    let registry_key =
+        axagent_harness::types::provider_model::provider_registry_key(&prov.provider_type);
     let adapter: Arc<dyn ProviderAdapter> = provider_registry.get(registry_key)?;
 
     let ctx = ProviderRequestContext {
@@ -61,10 +55,7 @@ pub async fn build_llm_bridge_from_db_with(
         base_url: Some(resolve_base_url_for_type(&prov.api_host, &prov.provider_type)),
         api_path: prov.api_path.clone(),
         proxy_config: prov.proxy_config,
-        custom_headers: prov
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: prov.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -74,10 +65,7 @@ pub async fn build_llm_bridge_from_db_with(
     let model = if let Some(mid) = preferred_model_id {
         mid.to_string()
     } else {
-        prov.models
-            .first()
-            .map(|m| m.model_id.clone())
-            .unwrap_or_else(|| "default".to_string())
+        prov.models.first().map(|m| m.model_id.clone()).unwrap_or_else(|| "default".to_string())
     };
 
     Some(ProviderLlmBridge::new(adapter, ctx, model))

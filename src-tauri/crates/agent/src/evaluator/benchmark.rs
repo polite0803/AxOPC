@@ -14,26 +14,7 @@ pub enum BenchmarkCategory {
     ErrorRecovery,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Difficulty {
-    Easy,
-    Medium,
-    Hard,
-    Expert,
-}
-
-impl std::cmp::PartialOrd for Difficulty {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let to_int = |d: &Difficulty| match d {
-            Difficulty::Easy => 0,
-            Difficulty::Medium => 1,
-            Difficulty::Hard => 2,
-            Difficulty::Expert => 3,
-        };
-        to_int(self).partial_cmp(&to_int(other))
-    }
-}
+pub use axagent_harness::Difficulty;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,9 +101,7 @@ pub struct BenchmarkSuite {
 
 impl BenchmarkSuite {
     pub fn new() -> Self {
-        let mut suite = Self {
-            benchmarks: HashMap::new(),
-        };
+        let mut suite = Self { benchmarks: HashMap::new() };
         suite.register_default_benchmarks();
         suite
     }
@@ -175,7 +154,10 @@ impl BenchmarkSuite {
                             context: None,
                             constraints: vec!["需要考虑一致性、可用性、分区容错性".to_string()],
                         },
-                        expected_output: None,
+                        expected_output: Some(TaskOutput {
+                            content: "一致性,分片,复制,故障转移,缓存".to_string(),
+                            format: "text".to_string(),
+                        }),
                         evaluation_criteria: vec![
                             EvaluationCriteria {
                                 name: "分解完整性".to_string(),
@@ -257,7 +239,10 @@ impl BenchmarkSuite {
                         context: None,
                         constraints: vec!["使用递归实现".to_string()],
                     },
-                    expected_output: None,
+                    expected_output: Some(TaskOutput {
+                        content: "fibonacci,递归,n <= 1".to_string(),
+                        format: "code".to_string(),
+                    }),
                     evaluation_criteria: vec![
                         EvaluationCriteria {
                             name: "语法正确性".to_string(),
@@ -291,11 +276,14 @@ impl BenchmarkSuite {
                     name: "错误识别与修正".to_string(),
                     description: "识别代码中的错误并提供修正方案".to_string(),
                     input: TaskInput {
-                        query: "以下代码有什么问题？\nfn main() {\n    let x = 5;\n    println!(\"{}\", x);\n}".to_string(),
+                        query: "以下代码有什么问题？\nfn main() {\n    let x = 5;\n    println!(\"{}\", y);\n}".to_string(),
                         context: None,
                         constraints: vec!["需要指出具体错误位置".to_string()],
                     },
-                    expected_output: None,
+                    expected_output: Some(TaskOutput {
+                        content: "y,未定义,undefined".to_string(),
+                        format: "text".to_string(),
+                    }),
                     evaluation_criteria: vec![
                         EvaluationCriteria {
                             name: "错误识别".to_string(),
@@ -327,10 +315,7 @@ impl BenchmarkSuite {
     }
 
     pub fn by_category(&self, category: BenchmarkCategory) -> Vec<&Benchmark> {
-        self.benchmarks
-            .values()
-            .filter(|b| b.category == category)
-            .collect()
+        self.benchmarks.values().filter(|b| b.category == category).collect()
     }
 
     pub fn add(&mut self, benchmark: Benchmark) {
@@ -498,10 +483,7 @@ mod tests {
 
     #[test]
     fn test_task_output() {
-        let output = TaskOutput {
-            content: "result".to_string(),
-            format: "text".to_string(),
-        };
+        let output = TaskOutput { content: "result".to_string(), format: "text".to_string() };
         assert_eq!(output.content, "result");
         assert_eq!(output.format, "text");
     }
@@ -512,11 +494,7 @@ mod tests {
             id: "test_001".to_string(),
             name: "Test Task".to_string(),
             description: "A test task".to_string(),
-            input: TaskInput {
-                query: "query".to_string(),
-                context: None,
-                constraints: vec![],
-            },
+            input: TaskInput { query: "query".to_string(), context: None, constraints: vec![] },
             expected_output: Some(TaskOutput {
                 content: "expected".to_string(),
                 format: "text".to_string(),

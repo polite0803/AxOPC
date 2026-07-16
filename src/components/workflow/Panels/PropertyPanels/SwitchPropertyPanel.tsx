@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Button, Divider, Input, message, Select, Switch, theme } from "antd";
+import { message } from "@/lib/toast";
+import { Button, Divider, Input, Select, Switch, theme } from "antd";
 import { Plus, Trash2 } from "lucide-react";
 import React from "react";
 import { useTranslation } from "react-i18next";
@@ -253,8 +254,7 @@ export const SwitchPropertyPanel: React.FC<Props> = ({ node, onUpdate, onDelete 
               onClick={() => {
                 setCfg(
                   "cases",
-                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  config.cases.filter((_: any, j: number) => j !== i),
+                  config.cases.filter((_: unknown, j: number) => j !== i),
                 );
               }}
             />

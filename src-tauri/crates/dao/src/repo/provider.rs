@@ -7,6 +7,9 @@ use axagent_entities::{models, provider_keys, providers};
 use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use axagent_harness::util_fns::{gen_id, now_ts};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 fn parse_provider_type(s: &str) -> ProviderType {
     match s {
@@ -58,9 +61,7 @@ fn model_from_entity(m: models::Model) -> Model {
         max_tokens: m.max_tokens.map(|v| v as u32),
         max_output_tokens: None,
         enabled: m.enabled != 0,
-        param_overrides: m
-            .param_overrides
-            .and_then(|s| serde_json::from_str(&s).ok()),
+        param_overrides: m.param_overrides.and_then(|s| serde_json::from_str(&s).ok()),
         input_price_per_mtok: m.input_price_per_mtok,
         output_price_per_mtok: m.output_price_per_mtok,
     }
@@ -81,6 +82,8 @@ fn provider_from_entity(
         models,
         keys,
         proxy_config: row.proxy_config.and_then(|s| serde_json::from_str(&s).ok()),
+        tool_adaptation: row.tool_adaptation,
+        tool_adaptation_marker_prefix: row.tool_adaptation_marker_prefix,
         custom_headers: row.custom_headers,
         icon: row.icon,
         builtin_id: row.builtin_id,
@@ -198,19 +201,13 @@ pub async fn resolve_model_for_node(
                 .find(|m| m.enabled)
                 .map(|m| m.model_id.clone())
                 .unwrap_or_default();
-            let model = node_model
-                .or(session_model)
-                .unwrap_or(&default_model)
-                .to_string();
+            let model = node_model.or(session_model).unwrap_or(&default_model).to_string();
             return Ok((prov, key, model));
         }
     }
 
     let (prov, key, default_model) = resolve_project_default(db).await?;
-    let model = node_model
-        .or(session_model)
-        .unwrap_or(&default_model)
-        .to_string();
+    let model = node_model.or(session_model).unwrap_or(&default_model).to_string();
     Ok((prov, key, model))
 }
 
@@ -240,6 +237,8 @@ pub async fn create_provider(
         api_path: Set(input.api_path),
         enabled: Set(if input.enabled { 1 } else { 0 }),
         proxy_config: Set(None),
+        tool_adaptation: Set(None),
+        tool_adaptation_marker_prefix: Set(None),
         custom_headers: Set(None),
         icon: Set(None),
         builtin_id: Set(input.builtin_id),
@@ -267,9 +266,7 @@ pub async fn update_provider(
     let provider_type = input.provider_type.unwrap_or(existing.provider_type);
     let proxy_json = match input.proxy_config {
         Some(ref pc) => Some(serde_json::to_string(pc).unwrap_or_default()),
-        None => existing
-            .proxy_config
-            .map(|pc| serde_json::to_string(&pc).unwrap_or_default()),
+        None => existing.proxy_config.map(|pc| serde_json::to_string(&pc).unwrap_or_default()),
     };
 
     let row = providers::Entity::find_by_id(id)
@@ -283,6 +280,12 @@ pub async fn update_provider(
     am.provider_type = Set(provider_type_str(&provider_type).to_string());
     am.enabled = Set(if enabled { 1 } else { 0 });
     am.proxy_config = Set(proxy_json);
+    if let Some(tool_adaptation) = input.tool_adaptation {
+        am.tool_adaptation = Set(tool_adaptation);
+    }
+    if let Some(marker_prefix) = input.tool_adaptation_marker_prefix {
+        am.tool_adaptation_marker_prefix = Set(marker_prefix);
+    }
     if let Some(api_path) = input.api_path {
         am.api_path = Set(api_path);
     }
@@ -513,16 +516,47 @@ pub async fn get_provider_key(db: &DatabaseConnection, key_id: &str) -> Result<P
 }
 
 pub async fn get_active_key(db: &DatabaseConnection, provider_id: &str) -> Result<ProviderKey> {
-    let row = provider_keys::Entity::find()
-        .filter(provider_keys::Column::ProviderId.eq(provider_id))
-        .filter(provider_keys::Column::Enabled.eq(1))
-        .order_by_asc(provider_keys::Column::RotationIndex)
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            AxAgentError::NotFound(format!("No active key for provider {}", provider_id))
-        })?;
-    Ok(key_from_entity(row))
+    let keys = get_enabled_keys(db, provider_id).await?;
+
+    if keys.is_empty() {
+        return Err(AxAgentError::NotFound(format!("No active key for provider {}", provider_id)));
+    }
+
+    // 只有一个 key 时无需轮询
+    if keys.len() == 1 {
+        return keys.into_iter().next().ok_or_else(|| {
+            AxAgentError::Validation("expected at least one key after length check".to_string())
+        });
+    }
+
+    // 多个 key 时使用 RoundRobin 轮询
+    // SAFETY: 此处使用 std::sync::Mutex 而非 tokio::sync::Mutex 是安全的：
+    // `map` guard 在 `Ok(selected.clone())` 返回前 drop，不跨越任何 await 点，
+    // 因此不会触发 std::sync::Mutex guard 跨 await 的 UB 风险。
+    // `try_lock_or_log!` 宏已处理 poison 情况（恢复为 inner 值而非 panic）。
+    static ROUND_ROBIN: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let rr = ROUND_ROBIN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = axagent_harness::try_lock_or_log!(rr.lock(), "ROUND_ROBIN lock poisoned");
+    let idx = map.entry(provider_id.to_string()).or_insert(0);
+    let selected = &keys[*idx as usize % keys.len()];
+    *idx = idx.wrapping_add(1);
+    Ok(selected.clone())
+}
+
+/// 报告当前 key 请求失败，以便故障转移到下一个 key。
+///
+/// 在 Gateway handler 捕获 401/403/429 后调用。
+pub async fn report_key_failure(
+    db: &DatabaseConnection,
+    key_id: &str,
+    error_msg: &str,
+) -> Result<()> {
+    if let Some(row) = provider_keys::Entity::find_by_id(key_id).one(db).await? {
+        let mut am: provider_keys::ActiveModel = row.into();
+        am.last_error = Set(Some(error_msg.to_string()));
+        am.update(db).await?;
+    }
+    Ok(())
 }
 
 pub async fn update_key_validation(
@@ -710,9 +744,8 @@ pub async fn list_providers_merged(db: &DatabaseConnection) -> Result<Vec<Provid
     let mut added_ids = std::collections::HashSet::new();
 
     for bp in &builtins {
-        if let Some(db_prov) = db_providers
-            .iter()
-            .find(|p| p.builtin_id.as_deref() == Some(bp.builtin_id))
+        if let Some(db_prov) =
+            db_providers.iter().find(|p| p.builtin_id.as_deref() == Some(bp.builtin_id))
         {
             result.push(db_prov.clone());
             added_ids.insert(db_prov.id.clone());
@@ -736,7 +769,9 @@ pub async fn list_providers_merged(db: &DatabaseConnection) -> Result<Vec<Provid
                         model_id: String::from(*model_id),
                         name: String::from(*name),
                         group_name: None,
-                        model_type: ModelType::detect(model_id),
+                        model_type: axagent_harness::types::provider_model::detect_model_type(
+                            model_id,
+                        ),
                         capabilities: caps.clone(),
                         max_tokens: *max_tokens,
                         max_output_tokens: None,
@@ -757,6 +792,8 @@ pub async fn list_providers_merged(db: &DatabaseConnection) -> Result<Vec<Provid
                     models: default_models,
                     keys: vec![],
                     proxy_config: None,
+                    tool_adaptation: None,
+                    tool_adaptation_marker_prefix: None,
                     custom_headers: None,
                     icon: None,
                     builtin_id: Some(String::from(bp.builtin_id)),
@@ -776,11 +813,7 @@ pub async fn list_providers_merged(db: &DatabaseConnection) -> Result<Vec<Provid
     }
 
     // Sort: enabled first (by sort_order), then disabled (by sort_order)
-    result.sort_by(|a, b| {
-        b.enabled
-            .cmp(&a.enabled)
-            .then(a.sort_order.cmp(&b.sort_order))
-    });
+    result.sort_by(|a, b| b.enabled.cmp(&a.enabled).then(a.sort_order.cmp(&b.sort_order)));
 
     Ok(result)
 }
@@ -825,7 +858,7 @@ pub async fn ensure_builtin_provider(db: &DatabaseConnection, builtin_id: &str) 
             model_id: String::from(*model_id),
             name: String::from(*name),
             group_name: None,
-            model_type: ModelType::detect(model_id),
+            model_type: axagent_harness::types::provider_model::detect_model_type(model_id),
             capabilities: caps.clone(),
             max_tokens: *max_tokens,
             max_output_tokens: None,

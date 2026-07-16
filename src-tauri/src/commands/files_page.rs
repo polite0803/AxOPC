@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use axagent_core::repo::stored_file::StoredFile;
+use axagent_dao::repo::stored_file::StoredFile;
 use axagent_harness::types::BackupManifest;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -43,15 +43,29 @@ pub fn check_file_missing(path: &str) -> bool {
     !Path::new(path).exists()
 }
 
-fn resolve_storage_path(storage_path: &str) -> String {
+fn resolve_storage_path(storage_path: &str) -> Result<String, String> {
     let storage_path = Path::new(storage_path);
-    if storage_path.is_absolute() {
-        return storage_path.to_string_lossy().to_string();
-    }
+    let resolved = if storage_path.is_absolute() {
+        storage_path.to_path_buf()
+    } else {
+        axagent_storage::storage_paths::resolve_documents_path(&storage_path.to_string_lossy())
+    };
 
-    axagent_core::storage_paths::resolve_documents_path(&storage_path.to_string_lossy())
-        .to_string_lossy()
-        .to_string()
+    // 路径安全：canonicalize 后必须落在 documents 根目录之内。
+    // 阻止 `..`、绝对路径、符号链接等方式越界访问系统任意文件。
+    // 不存在的路径 canonicalize 会失败，直接返回原路径（只读类命令可接受，
+    // 写/打开类命令由调用方根据结果决定是否继续）。
+    let documents_root = axagent_storage::storage_paths::documents_root();
+    let canonical = resolved.canonicalize().unwrap_or(resolved);
+    let canonical_root = documents_root.canonicalize().unwrap_or_else(|_| documents_root.clone());
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "路径越界：'{}' 不在文档根目录 '{}' 内",
+            storage_path.display(),
+            documents_root.display()
+        ));
+    }
+    Ok(canonical.to_string_lossy().to_string())
 }
 
 /// Build image entries from stored files (mime_type starts with "image/").
@@ -61,7 +75,8 @@ pub fn build_image_entries(files: &[StoredFile]) -> Vec<FilesPageEntry> {
         .iter()
         .filter(|f| f.mime_type.starts_with("image/"))
         .map(|f| {
-            let resolved_path = resolve_storage_path(&f.storage_path);
+            let resolved_path =
+                resolve_storage_path(&f.storage_path).unwrap_or_else(|_| f.storage_path.clone());
             let missing = check_file_missing(&resolved_path);
             let preview_url = if missing {
                 None
@@ -91,7 +106,8 @@ pub fn build_file_entries(files: &[StoredFile]) -> Vec<FilesPageEntry> {
         .iter()
         .filter(|f| !f.mime_type.starts_with("image/"))
         .map(|f| {
-            let resolved_path = resolve_storage_path(&f.storage_path);
+            let resolved_path =
+                resolve_storage_path(&f.storage_path).unwrap_or_else(|_| f.storage_path.clone());
             FilesPageEntry {
                 id: format!("attachment::{}", f.id),
                 source_kind: "attachment".to_string(),
@@ -141,10 +157,7 @@ pub fn apply_search_filter(
         None | Some("") => entries,
         Some(q) => {
             let q = q.to_lowercase();
-            entries
-                .into_iter()
-                .filter(|e| e.display_name.to_lowercase().contains(&q))
-                .collect()
+            entries.into_iter().filter(|e| e.display_name.to_lowercase().contains(&q)).collect()
         },
     }
 }
@@ -222,7 +235,7 @@ pub async fn check_attachment_exists(file_path: String) -> Result<bool, String> 
     if file_path.is_empty() {
         return Ok(false);
     }
-    let abs = resolve_storage_path(&file_path);
+    let abs = resolve_storage_path(&file_path)?;
     Ok(Path::new(&abs).exists())
 }
 
@@ -231,7 +244,7 @@ pub async fn read_attachment_preview(file_path: String) -> Result<String, String
     if file_path.is_empty() {
         return Err("file_path is empty".to_string());
     }
-    let abs = resolve_storage_path(&file_path);
+    let abs = resolve_storage_path(&file_path)?;
     let bytes = std::fs::read(&abs).map_err(|e| format!("Failed to read file: {e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let mime = mime_from_extension(&abs);
@@ -240,7 +253,7 @@ pub async fn read_attachment_preview(file_path: String) -> Result<String, String
 
 #[tauri::command]
 pub async fn save_avatar_file(data: String, mime_type: String) -> Result<String, String> {
-    use axagent_core::file_store::FileStore;
+    use axagent_storage::file_store::FileStore;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| format!("Invalid base64: {e}"))?;
@@ -256,7 +269,7 @@ pub async fn resolve_attachment_path(file_path: String) -> Result<String, ErrorR
     if file_path.is_empty() {
         return Err(ErrorResponse::new(file_err::PATH_EMPTY));
     }
-    Ok(resolve_storage_path(&file_path))
+    Ok(resolve_storage_path(&file_path)?)
 }
 
 #[tauri::command]
@@ -267,7 +280,7 @@ pub async fn reveal_attachment_file(
     if file_path.is_empty() {
         return Err(ErrorResponse::new(file_err::PATH_EMPTY));
     }
-    let abs = resolve_storage_path(&file_path);
+    let abs = resolve_storage_path(&file_path)?;
     use tauri_plugin_opener::OpenerExt;
     let path = Path::new(&abs);
     if path.exists() {
@@ -288,7 +301,7 @@ fn open_attachment_file_validate(file_path: &str) -> Result<String, ErrorRespons
     if file_path.is_empty() {
         return Err(ErrorResponse::new(file_err::PATH_EMPTY));
     }
-    let abs = resolve_storage_path(file_path);
+    let abs = resolve_storage_path(file_path)?;
     validate_path_for_open(&abs)?;
     Ok(abs)
 }
@@ -297,9 +310,7 @@ fn open_attachment_file_validate(file_path: &str) -> Result<String, ErrorRespons
 pub async fn open_attachment_file(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
     let abs = open_attachment_file_validate(&file_path)?;
     use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(&abs, None::<&str>)
-        .map_err(|e| e.to_string())
+    app.opener().open_path(&abs, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -311,20 +322,39 @@ pub async fn list_files_page_entries(
 ) -> Result<Vec<FilesPageEntry>, String> {
     let entries = match category.as_str() {
         "images" | "files" => {
-            let all_files =
-                axagent_core::repo::stored_file::list_all_stored_files(state.harness.db())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if category == "images" {
-                build_image_entries(&all_files)
+            // images/files 分类在 SQL 层过滤，避免全表加载后在内存中筛选
+            let files = if category == "images" {
+                axagent_dao::repo::stored_file::list_stored_files_by_category(
+                    state.harness.db(),
+                    "image/%",
+                    500,
+                    0,
+                )
+                .await
+                .map_err(|e| e.to_string())?
             } else {
-                build_file_entries(&all_files)
+                axagent_dao::repo::stored_file::list_stored_files_not_like_category(
+                    state.harness.db(),
+                    "image/%",
+                    500,
+                    0,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            if category == "images" {
+                build_image_entries(&files)
+            } else {
+                build_file_entries(&files)
             }
         },
         "backups" => {
-            let manifests = axagent_core::repo::backup::list_backups(state.harness.db())
-                .await
-                .map_err(|e| e.to_string())?;
+            let manifests = axagent_dao::repo::backup::list_backups(
+                state.harness.db(),
+                &axagent_storage::DefaultPathEncoder,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             build_backup_entries(&manifests)
         },
         _ => return Err(format!("Unknown category: {}", category)),
@@ -338,19 +368,41 @@ pub async fn list_files_page_entries(
 #[tauri::command]
 pub async fn open_files_page_entry(app: tauri::AppHandle, path: String) -> Result<(), String> {
     validate_path_for_open(&path)?;
+    // 路径遍历防护：canonicalize 后必须落在 documents 根目录之内，
+    // 阻止 `..`、绝对路径、符号链接等方式越界访问系统任意文件。
+    let documents_root = axagent_storage::storage_paths::documents_root();
+    let canonical =
+        Path::new(&path).canonicalize().map_err(|e| format!("路径解析失败：'{}' ({})", path, e))?;
+    let canonical_root = documents_root.canonicalize().unwrap_or_else(|_| documents_root.clone());
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "路径越界：'{}' 不在文档根目录 '{}' 内",
+            path,
+            documents_root.display()
+        ));
+    }
     use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(&path, None::<&str>)
-        .map_err(|e| e.to_string())
+    app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn reveal_files_page_entry(app: tauri::AppHandle, path: String) -> Result<(), String> {
     validate_path_for_open(&path)?;
+    // 路径遍历防护：canonicalize 后必须落在 documents 根目录之内，
+    // 阻止 `..`、绝对路径、符号链接等方式越界访问系统任意文件。
+    let documents_root = axagent_storage::storage_paths::documents_root();
+    let canonical =
+        Path::new(&path).canonicalize().map_err(|e| format!("路径解析失败：'{}' ({})", path, e))?;
+    let canonical_root = documents_root.canonicalize().unwrap_or_else(|_| documents_root.clone());
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!(
+            "路径越界：'{}' 不在文档根目录 '{}' 内",
+            path,
+            documents_root.display()
+        ));
+    }
     use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .reveal_item_in_dir(&path)
-        .map_err(|e| e.to_string())
+    app.opener().reveal_item_in_dir(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -361,7 +413,7 @@ pub async fn cleanup_missing_files_page_entry(
     let (source_kind, record_id) = parse_entry_id(&entry_id)?;
     match source_kind {
         "attachment" => {
-            let file_store = axagent_core::file_store::FileStore::new();
+            let file_store = axagent_storage::file_store::FileStore::new();
             super::file_cleanup::delete_attachment_reference(
                 state.harness.db(),
                 &file_store,
@@ -369,11 +421,13 @@ pub async fn cleanup_missing_files_page_entry(
             )
             .await
         },
-        "backup_manifest" => {
-            axagent_core::repo::backup::delete_backup(state.harness.db(), record_id)
-                .await
-                .map_err(|e| e.to_string())
-        },
+        "backup_manifest" => axagent_dao::repo::backup::delete_backup(
+            state.harness.db(),
+            record_id,
+            &axagent_storage::DefaultPathEncoder,
+        )
+        .await
+        .map_err(|e| e.to_string()),
         _ => Err(format!("Unknown source_kind: {}", source_kind)),
     }
 }
@@ -414,10 +468,8 @@ mod tests {
     }
 
     fn make_temp_app_data_dir() -> std::path::PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let unique =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         std::env::temp_dir().join(format!(
             "axagent-files-page-tests-{}-{}",
             std::process::id(),
@@ -467,11 +519,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.category == "backups"));
         assert!(entries.iter().all(|e| e.source_kind == "backup_manifest"));
-        assert!(
-            entries
-                .iter()
-                .all(|e| e.id.starts_with("backup_manifest::"))
-        );
+        assert!(entries.iter().all(|e| e.id.starts_with("backup_manifest::")));
         assert!(entries.iter().any(|e| e.id == "backup_manifest::bk1"));
         assert!(entries.iter().any(|e| e.id == "backup_manifest::bk2"));
     }
@@ -493,16 +541,8 @@ mod tests {
     #[test]
     fn test_existing_file_rows_are_not_flagged_missing() {
         // current_exe() always exists on the test runner machine
-        let existing = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let files = vec![make_stored_file(
-            "1",
-            "app.bin",
-            "application/octet-stream",
-            &existing,
-        )];
+        let existing = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let files = vec![make_stored_file("1", "app.bin", "application/octet-stream", &existing)];
         let entries = build_file_entries(&files);
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].missing, "existing file must not be flagged missing");
@@ -521,15 +561,11 @@ mod tests {
 
     #[test]
     fn test_stored_file_paths_resolve_under_documents_root() {
-        let files = vec![make_stored_file(
-            "1",
-            "photo.jpg",
-            "image/jpeg",
-            "images/abc123_photo.jpg",
-        )];
+        let files =
+            vec![make_stored_file("1", "photo.jpg", "image/jpeg", "images/abc123_photo.jpg")];
         let entries = build_image_entries(&files);
 
-        let expected = axagent_core::storage_paths::documents_root()
+        let expected = axagent_storage::storage_paths::documents_root()
             .join("images/abc123_photo.jpg")
             .to_string_lossy()
             .to_string();
@@ -561,10 +597,7 @@ mod tests {
 
     #[test]
     fn test_open_succeeds_for_existing_path() {
-        let existing = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let existing = std::env::current_exe().unwrap().to_string_lossy().to_string();
         assert!(validate_path_for_open(&existing).is_ok());
     }
 
@@ -588,12 +621,13 @@ mod tests {
 
     #[test]
     fn test_open_attachment_accepts_existing_file() {
-        let existing = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        // Absolute paths pass through resolve_storage_path unchanged
-        assert!(open_attachment_file_validate(&existing).is_ok());
+        let dir = axagent_storage::storage_paths::documents_root();
+        let _ = std::fs::create_dir_all(&dir);
+        let test_file = dir.join("__axagent_test_open_attachment__.txt");
+        std::fs::write(&test_file, b"content").unwrap();
+        let validated = open_attachment_file_validate(test_file.to_str().unwrap());
+        let _ = std::fs::remove_file(&test_file);
+        assert!(validated.is_ok(), "expected Ok, got {:?}", validated);
     }
 
     // ── cleanup: entry-id parsing ────────────────────────────────────────────
@@ -624,18 +658,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_attachment_cleanup_removes_disk_file_and_db_record() {
-        let db = axagent_core::db::create_test_pool().await.unwrap().conn;
+        let db = axagent_dao::db::create_test_pool().await.unwrap().conn;
         let app_data_dir = make_temp_app_data_dir();
         std::fs::create_dir_all(&app_data_dir).unwrap();
 
-        let file_store = axagent_core::file_store::FileStore::with_root(app_data_dir.clone());
-        let saved = file_store
-            .save_file(b"hello world", "photo.png", "image/png")
-            .unwrap();
+        let file_store = axagent_storage::file_store::FileStore::with_root(app_data_dir.clone());
+        let saved = file_store.save_file(b"hello world", "photo.png", "image/png").unwrap();
         let physical_path = app_data_dir.join(&saved.storage_path);
         assert!(physical_path.exists(), "test fixture file must exist before cleanup");
 
-        axagent_core::repo::stored_file::create_stored_file(
+        axagent_dao::repo::stored_file::create_stored_file(
             &db,
             "file-1",
             &saved.hash,
@@ -659,9 +691,7 @@ mod tests {
             "attachment cleanup must remove the backing file from disk"
         );
         assert!(
-            axagent_core::repo::stored_file::get_stored_file(&db, "file-1")
-                .await
-                .is_err(),
+            axagent_dao::repo::stored_file::get_stored_file(&db, "file-1").await.is_err(),
             "attachment cleanup must also remove the stored-file record"
         );
 
@@ -670,19 +700,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_attachment_cleanup_preserves_shared_file_until_last_reference() {
-        let db = axagent_core::db::create_test_pool().await.unwrap().conn;
+        let db = axagent_dao::db::create_test_pool().await.unwrap().conn;
         let app_data_dir = make_temp_app_data_dir();
         std::fs::create_dir_all(&app_data_dir).unwrap();
 
-        let file_store = axagent_core::file_store::FileStore::with_root(app_data_dir.clone());
-        let saved = file_store
-            .save_file(b"same-bytes", "shared.png", "image/png")
-            .unwrap();
+        let file_store = axagent_storage::file_store::FileStore::with_root(app_data_dir.clone());
+        let saved = file_store.save_file(b"same-bytes", "shared.png", "image/png").unwrap();
         let physical_path = app_data_dir.join(&saved.storage_path);
         assert!(physical_path.exists(), "shared fixture file must exist before cleanup");
 
         for file_id in ["file-1", "file-2"] {
-            axagent_core::repo::stored_file::create_stored_file(
+            axagent_dao::repo::stored_file::create_stored_file(
                 &db,
                 file_id,
                 &saved.hash,
@@ -707,15 +735,11 @@ mod tests {
             "cleanup must keep the shared backing file while another record still references it"
         );
         assert!(
-            axagent_core::repo::stored_file::get_stored_file(&db, "file-1")
-                .await
-                .is_err(),
+            axagent_dao::repo::stored_file::get_stored_file(&db, "file-1").await.is_err(),
             "cleanup must remove the targeted record"
         );
         assert!(
-            axagent_core::repo::stored_file::get_stored_file(&db, "file-2")
-                .await
-                .is_ok(),
+            axagent_dao::repo::stored_file::get_stored_file(&db, "file-2").await.is_ok(),
             "cleanup must preserve other records that still share the same storage path"
         );
 
@@ -809,10 +833,7 @@ mod tests {
 
     #[test]
     fn test_image_entry_has_preview_url_when_file_exists() {
-        let existing = std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let existing = std::env::current_exe().unwrap().to_string_lossy().to_string();
         let files = vec![make_stored_file("1", "photo.jpg", "image/jpeg", &existing)];
         let entries = build_image_entries(&files);
         assert_eq!(entries.len(), 1);
@@ -829,12 +850,8 @@ mod tests {
 
     #[test]
     fn test_image_entry_has_no_preview_url_when_file_missing() {
-        let files = vec![make_stored_file(
-            "1",
-            "photo.jpg",
-            "image/jpeg",
-            "/nonexistent/photo.jpg",
-        )];
+        let files =
+            vec![make_stored_file("1", "photo.jpg", "image/jpeg", "/nonexistent/photo.jpg")];
         let entries = build_image_entries(&files);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].preview_url.is_none(), "missing image must not have a preview_url");
@@ -842,18 +859,10 @@ mod tests {
 
     #[test]
     fn test_non_image_entry_has_no_preview_url() {
-        let files = vec![make_stored_file(
-            "1",
-            "doc.pdf",
-            "application/pdf",
-            "/tmp/doc.pdf",
-        )];
+        let files = vec![make_stored_file("1", "doc.pdf", "application/pdf", "/tmp/doc.pdf")];
         let entries = build_file_entries(&files);
         assert_eq!(entries.len(), 1);
-        assert!(
-            entries[0].preview_url.is_none(),
-            "non-image entries must not have a preview_url"
-        );
+        assert!(entries[0].preview_url.is_none(), "non-image entries must not have a preview_url");
     }
 
     #[test]
@@ -883,10 +892,8 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         // Save via FileStore directly (mirrors command logic without the Tauri runtime)
-        let store = axagent_core::file_store::FileStore::with_root(tmp.clone());
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&b64)
-            .unwrap();
+        let store = axagent_storage::file_store::FileStore::with_root(tmp.clone());
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
         let saved = store.save_file(&decoded, "avatar", "image/png").unwrap();
 
         assert!(

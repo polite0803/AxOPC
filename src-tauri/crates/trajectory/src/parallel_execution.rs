@@ -9,10 +9,12 @@
 //! - Timeout and error handling
 
 use anyhow::Result;
+use axagent_harness::util_fns::truncate_to_char_boundary;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +23,7 @@ pub struct ParallelTask {
     pub name: String,
     pub description: String,
     pub task_prompt: String,
-    pub status: TaskStatus,
+    pub status: ParallelTaskStatus,
     pub result: Option<String>,
     pub error: Option<String>,
     pub progress: f32,
@@ -42,7 +44,7 @@ impl ParallelTask {
             name,
             description,
             task_prompt,
-            status: TaskStatus::Pending,
+            status: ParallelTaskStatus::Pending,
             result: None,
             error: None,
             progress: 0.0,
@@ -56,20 +58,20 @@ impl ParallelTask {
     }
 
     pub fn start(&mut self, agent_id: String) {
-        self.status = TaskStatus::Running;
+        self.status = ParallelTaskStatus::Running;
         self.started_at = Some(Utc::now());
         self.agent_id = Some(agent_id);
     }
 
     pub fn complete(&mut self, result: String) {
-        self.status = TaskStatus::Completed;
+        self.status = ParallelTaskStatus::Completed;
         self.result = Some(result);
         self.completed_at = Some(Utc::now());
         self.progress = 1.0;
     }
 
     pub fn fail(&mut self, error: String) {
-        self.status = TaskStatus::Failed;
+        self.status = ParallelTaskStatus::Failed;
         self.error = Some(error);
         self.completed_at = Some(Utc::now());
     }
@@ -80,14 +82,13 @@ impl ParallelTask {
 
     pub fn duration_ms(&self) -> Option<u64> {
         self.completed_at.and_then(|completed| {
-            self.started_at
-                .map(|started| (completed - started).num_milliseconds() as u64)
+            self.started_at.map(|started| (completed - started).num_milliseconds() as u64)
         })
     }
 
     /// 标记任务为超时
     pub fn mark_timeout(&mut self) {
-        self.status = TaskStatus::Timeout;
+        self.status = ParallelTaskStatus::Timeout;
         self.completed_at = Some(Utc::now());
         self.error = Some("任务执行超时".to_string());
     }
@@ -107,7 +108,7 @@ impl ParallelTask {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum TaskStatus {
+pub enum ParallelTaskStatus {
     Pending,
     Running,
     Completed,
@@ -168,39 +169,27 @@ impl ParallelExecution {
 
     pub fn is_complete(&self) -> bool {
         self.tasks.iter().all(|t| {
-            t.status == TaskStatus::Completed
-                || t.status == TaskStatus::Failed
-                || t.status == TaskStatus::Cancelled
-                || t.status == TaskStatus::Timeout
+            t.status == ParallelTaskStatus::Completed
+                || t.status == ParallelTaskStatus::Failed
+                || t.status == ParallelTaskStatus::Cancelled
+                || t.status == ParallelTaskStatus::Timeout
         })
     }
 
     pub fn completed_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Completed)
-            .count()
+        self.tasks.iter().filter(|t| t.status == ParallelTaskStatus::Completed).count()
     }
 
     pub fn failed_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Failed)
-            .count()
+        self.tasks.iter().filter(|t| t.status == ParallelTaskStatus::Failed).count()
     }
 
     pub fn running_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Running)
-            .count()
+        self.tasks.iter().filter(|t| t.status == ParallelTaskStatus::Running).count()
     }
 
     pub fn pending_count(&self) -> usize {
-        self.tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Pending)
-            .count()
+        self.tasks.iter().filter(|t| t.status == ParallelTaskStatus::Pending).count()
     }
 
     pub fn overall_progress(&self) -> f32 {
@@ -241,20 +230,19 @@ impl ParallelExecution {
 
     pub fn duration_ms(&self) -> Option<u64> {
         self.completed_at.and_then(|completed| {
-            self.started_at
-                .map(|started| (completed - started).num_milliseconds() as u64)
+            self.started_at.map(|started| (completed - started).num_milliseconds() as u64)
         })
     }
 }
 
-fn format_status(status: &TaskStatus) -> &'static str {
+fn format_status(status: &ParallelTaskStatus) -> &'static str {
     match status {
-        TaskStatus::Pending => "⏳ 等待中",
-        TaskStatus::Running => "🔄 运行中",
-        TaskStatus::Completed => "✅ 完成",
-        TaskStatus::Failed => "❌ 失败",
-        TaskStatus::Cancelled => "🚫 已取消",
-        TaskStatus::Timeout => "⏱️ 超时",
+        ParallelTaskStatus::Pending => "⏳ 等待中",
+        ParallelTaskStatus::Running => "🔄 运行中",
+        ParallelTaskStatus::Completed => "✅ 完成",
+        ParallelTaskStatus::Failed => "❌ 失败",
+        ParallelTaskStatus::Cancelled => "🚫 已取消",
+        ParallelTaskStatus::Timeout => "⏱️ 超时",
     }
 }
 
@@ -294,7 +282,7 @@ pub struct ExecutionResult {
 pub struct TaskResultSummary {
     pub task_id: String,
     pub task_name: String,
-    pub status: TaskStatus,
+    pub status: ParallelTaskStatus,
     pub result_preview: Option<String>,
     pub error_preview: Option<String>,
     pub duration_ms: Option<u64>,
@@ -308,14 +296,14 @@ impl From<&ParallelTask> for TaskResultSummary {
             status: task.status,
             result_preview: task.result.as_ref().map(|r| {
                 if r.len() > 200 {
-                    format!("{}...", &r[..200])
+                    format!("{}...", truncate_to_char_boundary(r, 200))
                 } else {
                     r.clone()
                 }
             }),
             error_preview: task.error.as_ref().map(|e| {
                 if e.len() > 200 {
-                    format!("{}...", &e[..200])
+                    format!("{}...", truncate_to_char_boundary(e, 200))
                 } else {
                     e.clone()
                 }
@@ -448,7 +436,9 @@ impl ParallelExecutionVerifier {
             .filter(|t| {
                 !matches!(
                     t.status,
-                    TaskStatus::Cancelled | TaskStatus::Pending | TaskStatus::Running
+                    ParallelTaskStatus::Cancelled
+                        | ParallelTaskStatus::Pending
+                        | ParallelTaskStatus::Running
                 )
             })
             .collect();
@@ -463,11 +453,8 @@ impl ParallelExecutionVerifier {
         }
 
         let with_results = completable.iter().filter(|t| t.result.is_some()).count();
-        let missing: Vec<&str> = completable
-            .iter()
-            .filter(|t| t.result.is_none())
-            .map(|t| t.name.as_str())
-            .collect();
+        let missing: Vec<&str> =
+            completable.iter().filter(|t| t.result.is_none()).map(|t| t.name.as_str()).collect();
 
         let passed = missing.is_empty();
         let score = with_results as f64 / completable.len() as f64;
@@ -496,7 +483,7 @@ impl ParallelExecutionVerifier {
             .iter()
             .filter(|t| {
                 t.expected_output_schema.is_some()
-                    && t.status == TaskStatus::Completed
+                    && t.status == ParallelTaskStatus::Completed
                     && t.result.is_some()
             })
             .collect();
@@ -522,7 +509,8 @@ impl ParallelExecutionVerifier {
 
             match (schema, output_value) {
                 (Ok(schema), Ok(value)) => {
-                    let (valid, errors) = axagent_core::validate_against_schema(&value, &schema);
+                    let (valid, errors) =
+                        axagent_kit::schema_validator::validate_against_schema(&value, &schema);
                     if valid {
                         passed_count += 1;
                         all_details.push(format!("{}: 通过", task.name));
@@ -561,7 +549,7 @@ impl ParallelExecutionVerifier {
         let completed_tasks: Vec<&ParallelTask> = execution
             .tasks
             .iter()
-            .filter(|t| t.status == TaskStatus::Completed && t.result.is_some())
+            .filter(|t| t.status == ParallelTaskStatus::Completed && t.result.is_some())
             .collect();
 
         if completed_tasks.len() < 2 {
@@ -643,11 +631,8 @@ impl ParallelExecutionVerifier {
 
     // ── 检查 4：超时合规 ──
     fn check_timeout_compliance(&self, execution: &ParallelExecution) -> VerificationCheck {
-        let tasks_with_timeout: Vec<&ParallelTask> = execution
-            .tasks
-            .iter()
-            .filter(|t| t.timeout_secs.is_some())
-            .collect();
+        let tasks_with_timeout: Vec<&ParallelTask> =
+            execution.tasks.iter().filter(|t| t.timeout_secs.is_some()).collect();
 
         if tasks_with_timeout.is_empty() {
             return VerificationCheck {
@@ -697,7 +682,9 @@ impl ParallelExecutionVerifier {
             .filter(|t| {
                 !matches!(
                     t.status,
-                    TaskStatus::Cancelled | TaskStatus::Pending | TaskStatus::Running
+                    ParallelTaskStatus::Cancelled
+                        | ParallelTaskStatus::Pending
+                        | ParallelTaskStatus::Running
                 )
             })
             .collect();
@@ -713,7 +700,9 @@ impl ParallelExecutionVerifier {
 
         let failed = non_cancelled
             .iter()
-            .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Timeout))
+            .filter(|t| {
+                matches!(t.status, ParallelTaskStatus::Failed | ParallelTaskStatus::Timeout)
+            })
             .count();
         let error_rate = failed as f64 / non_cancelled.len() as f64;
         let passed = error_rate <= self.config.max_error_rate;
@@ -735,11 +724,8 @@ impl ParallelExecutionVerifier {
 
     // ── 检查 6：输出大小 ──
     fn check_output_size(&self, execution: &ParallelExecution) -> VerificationCheck {
-        let tasks_with_results: Vec<&ParallelTask> = execution
-            .tasks
-            .iter()
-            .filter(|t| t.result.is_some())
-            .collect();
+        let tasks_with_results: Vec<&ParallelTask> =
+            execution.tasks.iter().filter(|t| t.result.is_some()).collect();
 
         if tasks_with_results.is_empty() {
             return VerificationCheck {
@@ -779,7 +765,7 @@ impl ParallelExecutionVerifier {
         }
     }
 
-    // ── 加权评分（遵循 training_env.rs 的 RewardComputation 多维评分模式）──
+    // ── 加权评分（多维评分模式：task_completion/tool_efficiency/reasoning_quality/error_recovery）──
     fn compute_weighted_score(checks: &[VerificationCheck]) -> f64 {
         if checks.is_empty() {
             return 1.0;
@@ -826,10 +812,7 @@ impl Default for ParallelExecutionService {
 
 impl ParallelExecutionService {
     pub fn new(max_executions: usize) -> Self {
-        Self {
-            executions: Arc::new(RwLock::new(HashMap::new())),
-            max_executions,
-        }
+        Self { executions: Arc::new(RwLock::new(HashMap::new())), max_executions }
     }
 
     pub async fn create_execution(
@@ -849,10 +832,7 @@ impl ParallelExecutionService {
 
         let exec_id = execution.id.clone();
 
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         if executions.len() >= self.max_executions
             && let Some(oldest) = executions.keys().next().cloned()
         {
@@ -864,26 +844,17 @@ impl ParallelExecutionService {
     }
 
     pub async fn get_execution(&self, id: &str) -> Option<ParallelExecution> {
-        let executions = self.executions.read().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let executions = self.executions.read().await;
         executions.get(id).cloned()
     }
 
     pub async fn list_executions(&self) -> Vec<ParallelExecution> {
-        let executions = self.executions.read().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let executions = self.executions.read().await;
         executions.values().cloned().collect()
     }
 
     pub async fn get_next_pending_task(&self, execution_id: &str) -> Option<ParallelTask> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = executions.get_mut(execution_id)?;
 
         let strategy = execution.strategy;
@@ -895,30 +866,30 @@ impl ParallelExecutionService {
         }
 
         match strategy {
-            ExecutionStrategy::Sequential => execution
-                .tasks
-                .iter_mut()
-                .find(|t| t.status == TaskStatus::Pending)
-                .map(|t| {
-                    t.start(Uuid::new_v4().to_string());
-                    t.clone()
-                }),
-            ExecutionStrategy::Parallel => execution
-                .tasks
-                .iter_mut()
-                .find(|t| t.status == TaskStatus::Pending)
-                .map(|t| {
-                    t.start(Uuid::new_v4().to_string());
-                    t.clone()
-                }),
-            ExecutionStrategy::PriorityBased => execution
-                .tasks
-                .iter_mut()
-                .find(|t| t.status == TaskStatus::Pending)
-                .map(|t| {
-                    t.start(Uuid::new_v4().to_string());
-                    t.clone()
-                }),
+            ExecutionStrategy::Sequential => {
+                execution.tasks.iter_mut().find(|t| t.status == ParallelTaskStatus::Pending).map(
+                    |t| {
+                        t.start(Uuid::new_v4().to_string());
+                        t.clone()
+                    },
+                )
+            },
+            ExecutionStrategy::Parallel => {
+                execution.tasks.iter_mut().find(|t| t.status == ParallelTaskStatus::Pending).map(
+                    |t| {
+                        t.start(Uuid::new_v4().to_string());
+                        t.clone()
+                    },
+                )
+            },
+            ExecutionStrategy::PriorityBased => {
+                execution.tasks.iter_mut().find(|t| t.status == ParallelTaskStatus::Pending).map(
+                    |t| {
+                        t.start(Uuid::new_v4().to_string());
+                        t.clone()
+                    },
+                )
+            },
         }
     }
 
@@ -928,10 +899,7 @@ impl ParallelExecutionService {
         task_id: &str,
         result: String,
     ) -> Option<()> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = executions.get_mut(execution_id)?;
 
         let task = execution.tasks.iter_mut().find(|t| t.id == task_id)?;
@@ -956,10 +924,7 @@ impl ParallelExecutionService {
         task_id: &str,
         error: String,
     ) -> Option<()> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = executions.get_mut(execution_id)?;
 
         let task = execution.tasks.iter_mut().find(|t| t.id == task_id)?;
@@ -975,15 +940,14 @@ impl ParallelExecutionService {
     }
 
     pub async fn cancel_execution(&self, execution_id: &str) -> Option<()> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = executions.get_mut(execution_id)?;
 
         for task in &mut execution.tasks {
-            if task.status == TaskStatus::Pending || task.status == TaskStatus::Running {
-                task.status = TaskStatus::Cancelled;
+            if task.status == ParallelTaskStatus::Pending
+                || task.status == ParallelTaskStatus::Running
+            {
+                task.status = ParallelTaskStatus::Cancelled;
                 task.completed_at = Some(Utc::now());
             }
         }
@@ -996,10 +960,7 @@ impl ParallelExecutionService {
     }
 
     pub async fn get_execution_result(&self, execution_id: &str) -> Option<ExecutionResult> {
-        let executions = self.executions.read().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let executions = self.executions.read().await;
         let execution = executions.get(execution_id)?;
 
         Some(ExecutionResult {
@@ -1010,29 +971,19 @@ impl ParallelExecutionService {
             failed: execution.failed_count(),
             duration_ms: execution.duration_ms().unwrap_or(0),
             aggregated_summary: execution.aggregated_result.clone().unwrap_or_default(),
-            task_results: execution
-                .tasks
-                .iter()
-                .map(TaskResultSummary::from)
-                .collect(),
+            task_results: execution.tasks.iter().map(TaskResultSummary::from).collect(),
         })
     }
 
     pub async fn delete_execution(&self, execution_id: &str) -> bool {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         executions.remove(execution_id).is_some()
     }
 
     /// 扫描指定执行中所有运行中的任务，将超时的标记为 Timeout
     /// 返回被标记为超时的任务 ID 列表
     pub async fn check_and_apply_timeouts(&self, execution_id: &str) -> Vec<String> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = match executions.get_mut(execution_id) {
             Some(e) => e,
             None => return Vec::new(),
@@ -1042,7 +993,7 @@ impl ParallelExecutionService {
         let mut timed_out = Vec::new();
 
         for task in &mut execution.tasks {
-            if task.status != TaskStatus::Running {
+            if task.status != ParallelTaskStatus::Running {
                 continue;
             }
             if let (Some(started), Some(limit_secs)) = (task.started_at, task.timeout_secs) {
@@ -1070,10 +1021,7 @@ impl ParallelExecutionService {
     }
 
     pub async fn start_execution(&self, execution_id: &str) -> Option<()> {
-        let mut executions = self.executions.write().unwrap_or_else(|e| {
-            tracing::warn!("Executions lock poisoned, recovering: {}", e);
-            e.into_inner()
-        });
+        let mut executions = self.executions.write().await;
         let execution = executions.get_mut(execution_id)?;
         execution.start();
         Some(())
@@ -1098,7 +1046,7 @@ mod tests {
             format!("desc {}", name),
             format!("prompt {}", name),
         );
-        task.status = TaskStatus::Completed;
+        task.status = ParallelTaskStatus::Completed;
         task.started_at = Some(started);
         task.completed_at = Some(now);
         task.progress = 1.0;
@@ -1118,7 +1066,7 @@ mod tests {
             format!("desc {}", name),
             format!("prompt {}", name),
         );
-        task.status = TaskStatus::Failed;
+        task.status = ParallelTaskStatus::Failed;
         task.error = Some(error.to_string());
         task.started_at = Some(started);
         task.completed_at = Some(now);
@@ -1133,7 +1081,7 @@ mod tests {
             format!("desc {}", name),
             format!("prompt {}", name),
         );
-        task.status = TaskStatus::Running;
+        task.status = ParallelTaskStatus::Running;
         task.started_at = Some(started);
         task.timeout_secs = Some(timeout_secs);
         task
@@ -1172,11 +1120,7 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "output_completeness")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "output_completeness").unwrap();
         assert!(check.passed);
         assert!((check.score - 1.0).abs() < 1e-10);
     }
@@ -1190,11 +1134,7 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "output_completeness")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "output_completeness").unwrap();
         assert!(!check.passed);
         assert!((check.score - 0.5).abs() < 1e-10);
     }
@@ -1203,18 +1143,11 @@ mod tests {
     fn test_output_completeness_ignores_cancelled() {
         let verifier = ParallelExecutionVerifier::with_defaults();
         let mut cancelled = make_completed_task("c1", None, None, None, 100);
-        cancelled.status = TaskStatus::Cancelled;
-        let tasks = vec![
-            make_completed_task("t1", Some("result"), None, None, 100),
-            cancelled,
-        ];
+        cancelled.status = ParallelTaskStatus::Cancelled;
+        let tasks = vec![make_completed_task("t1", Some("result"), None, None, 100), cancelled];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "output_completeness")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "output_completeness").unwrap();
         assert!(check.passed, "cancelled tasks should be ignored");
     }
 
@@ -1224,20 +1157,10 @@ mod tests {
         let schema =
             r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
         let output = r#"{"name":"test","value":42}"#;
-        let tasks = vec![make_completed_task(
-            "t1",
-            Some(output),
-            Some(schema),
-            None,
-            100,
-        )];
+        let tasks = vec![make_completed_task("t1", Some(output), Some(schema), None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "schema_validation")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "schema_validation").unwrap();
         assert!(check.passed);
     }
 
@@ -1247,20 +1170,10 @@ mod tests {
         let schema =
             r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
         let output = r#"{"value":42}"#;
-        let tasks = vec![make_completed_task(
-            "t1",
-            Some(output),
-            Some(schema),
-            None,
-            100,
-        )];
+        let tasks = vec![make_completed_task("t1", Some(output), Some(schema), None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "schema_validation")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "schema_validation").unwrap();
         assert!(!check.passed);
     }
 
@@ -1270,11 +1183,7 @@ mod tests {
         let tasks = vec![make_completed_task("t1", Some("data"), None, None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "schema_validation")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "schema_validation").unwrap();
         assert!(check.passed, "no schema should pass");
     }
 
@@ -1287,11 +1196,7 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "cross_task_consistency")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "cross_task_consistency").unwrap();
         assert!(check.passed);
     }
 
@@ -1304,31 +1209,17 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "cross_task_consistency")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "cross_task_consistency").unwrap();
         assert!(!check.passed);
     }
 
     #[test]
     fn test_cross_task_consistency_insufficient() {
         let verifier = ParallelExecutionVerifier::with_defaults();
-        let tasks = vec![make_completed_task(
-            "t1",
-            Some(r#"{"a":1}"#),
-            None,
-            None,
-            100,
-        )];
+        let tasks = vec![make_completed_task("t1", Some(r#"{"a":1}"#), None, None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "cross_task_consistency")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "cross_task_consistency").unwrap();
         assert!(check.passed, "< 2 tasks should pass");
     }
 
@@ -1341,11 +1232,7 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "timeout_compliance")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "timeout_compliance").unwrap();
         assert!(check.passed);
     }
 
@@ -1355,11 +1242,7 @@ mod tests {
         let tasks = vec![make_completed_task("t1", Some("r1"), None, Some(1), 5000)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "timeout_compliance")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "timeout_compliance").unwrap();
         assert!(!check.passed);
     }
 
@@ -1374,18 +1257,13 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "error_rate")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "error_rate").unwrap();
         assert!(check.passed); // 25% < 30%
     }
 
     #[test]
     fn test_error_rate_exceeds_threshold() {
-        let mut config = VerificationConfig::default();
-        config.max_error_rate = 0.2;
+        let config = VerificationConfig { max_error_rate: 0.2, ..Default::default() };
         let verifier = ParallelExecutionVerifier::new(config);
         let tasks = vec![
             make_completed_task("t1", Some("r1"), None, None, 100),
@@ -1393,11 +1271,7 @@ mod tests {
         ];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "error_rate")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "error_rate").unwrap();
         assert!(!check.passed); // 50% > 20%
     }
 
@@ -1407,27 +1281,18 @@ mod tests {
         let tasks = vec![make_completed_task("t1", Some("small"), None, None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "output_size")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "output_size").unwrap();
         assert!(check.passed);
     }
 
     #[test]
     fn test_output_size_exceeds_limit() {
-        let mut config = VerificationConfig::default();
-        config.max_result_size_bytes = 5;
+        let config = VerificationConfig { max_result_size_bytes: 5, ..Default::default() };
         let verifier = ParallelExecutionVerifier::new(config);
         let tasks = vec![make_completed_task("t1", Some("too long"), None, None, 100)];
         let exec = make_execution(tasks);
         let result = verifier.verify(&exec);
-        let check = result
-            .checks
-            .iter()
-            .find(|c| c.name == "output_size")
-            .unwrap();
+        let check = result.checks.iter().find(|c| c.name == "output_size").unwrap();
         assert!(!check.passed);
     }
 
@@ -1489,7 +1354,7 @@ mod tests {
     fn test_mark_timeout() {
         let mut task = make_running_task("t1", 60, 30);
         task.mark_timeout();
-        assert_eq!(task.status, TaskStatus::Timeout);
+        assert_eq!(task.status, ParallelTaskStatus::Timeout);
         assert!(task.error.is_some());
     }
 
@@ -1509,10 +1374,10 @@ mod tests {
             .unwrap();
 
         {
-            let mut executions = service.executions.write().unwrap();
+            let mut executions = service.executions.write().await;
             let exec = executions.get_mut(&exec_id).unwrap();
             let task = &mut exec.tasks[0];
-            task.status = TaskStatus::Running;
+            task.status = ParallelTaskStatus::Running;
             task.started_at = Some(Utc::now() - chrono::Duration::seconds(60));
             task.timeout_secs = Some(30);
         }
@@ -1521,7 +1386,7 @@ mod tests {
         assert_eq!(timed_out.len(), 1);
 
         let exec = service.get_execution(&exec_id).await.unwrap();
-        assert_eq!(exec.tasks[0].status, TaskStatus::Timeout);
+        assert_eq!(exec.tasks[0].status, ParallelTaskStatus::Timeout);
     }
 
     #[tokio::test]
@@ -1540,10 +1405,10 @@ mod tests {
             .unwrap();
 
         {
-            let mut executions = service.executions.write().unwrap();
+            let mut executions = service.executions.write().await;
             let exec = executions.get_mut(&exec_id).unwrap();
             let task = &mut exec.tasks[0];
-            task.status = TaskStatus::Running;
+            task.status = ParallelTaskStatus::Running;
             task.started_at = Some(Utc::now() - chrono::Duration::seconds(5));
             task.timeout_secs = Some(300);
         }
@@ -1567,6 +1432,6 @@ mod tests {
         let exec = make_execution(Vec::new());
         let result = verifier.verify(&exec);
         assert!(!result.execution_id.is_empty());
-        assert!(result.checks.len() >= 1);
+        assert!(!result.checks.is_empty());
     }
 }

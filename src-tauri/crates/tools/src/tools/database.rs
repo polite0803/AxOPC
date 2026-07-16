@@ -4,7 +4,7 @@
 //!
 //! DatabaseQuery / DatabaseListTables / DatabaseMigrationStatus
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::Value;
@@ -39,6 +39,11 @@ impl Tool for DatabaseQueryTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::System
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -47,9 +52,7 @@ impl Tool for DatabaseQueryTool {
     }
 
     async fn validate(&self, input: &Value, _ctx: &ToolContext) -> Result<(), ToolError> {
-        let sql = input["sql"]
-            .as_str()
-            .ok_or_else(|| ToolError::invalid_input("缺少 sql 参数"))?;
+        let sql = input["sql"].as_str().ok_or_else(|| ToolError::invalid_input("缺少 sql 参数"))?;
         let trimmed = sql.trim().to_uppercase();
         let allowed = ["SELECT", "EXPLAIN", "DESCRIBE", "SHOW", "PRAGMA", "WITH"];
         if !allowed.iter().any(|p| trimmed.starts_with(p)) {
@@ -109,6 +112,11 @@ impl Tool for DatabaseListTablesTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::System
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -153,6 +161,11 @@ impl Tool for DatabaseMigrationStatusTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::System
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }

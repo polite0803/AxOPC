@@ -22,6 +22,96 @@ import { usePlanStore } from "../feature/planStore";
 import { useTrajectoryStore } from "../feature/trajectoryStore";
 import { useTabStore } from "../shared/tabStore";
 
+// ── 惰性 PreferenceStore 访问器（打破 conversation ↔ preference 循环依赖）──
+// preferenceStore 在自身初始化后主动注入引用；conversationStore 不 import preferenceStore。
+// ConversationPreferenceState 来自 conversationPreferences.ts，无循环依赖风险。
+interface PrefStoreState extends ConversationPreferenceState {
+  setMcpMode: (mode: "auto" | "manual" | "disabled") => void;
+  setSearchEnabled: (enabled: boolean) => void;
+  setSearchProviderId: (id: string | null) => void;
+  toggleMcpServer: (id: string) => void;
+  setThinkingBudget: (budget: number | null) => void;
+  toggleKnowledgeBase: (id: string) => void;
+  setActiveMemoryNamespaceId: (id: string | null) => void;
+  toggleWiki: (id: string) => void;
+}
+interface PrefStoreHandle {
+  getState(): PrefStoreState;
+  setState(state: unknown): void;
+}
+
+// 所有状态存放在 globalThis，避免两个问题：
+// 1) HMR 重载 conversationStore 模块时模块级变量重置，但 globalThis 不会丢失
+// 2) conversationStore ↔ preferenceStore 循环依赖导致 preferenceStore 在
+//    conversationStore 模块体执行到 let/const/var 赋值前调用 _injectPreferenceStore，
+//    此时模块级变量（包括 var，因为赋值不会 hoist）均不可用。
+//    _injectPreferenceStore 直接用字符串字面量，不依赖任何模块级变量。
+const _PREF_STORE_KEY = "__axagent_prefStore__";
+const _PREF_SYNCED_KEY = "__axagent_prefSynced__";
+
+function _g(): Record<string, unknown> {
+  return globalThis as Record<string, unknown>;
+}
+
+function _getPrefStore(): PrefStoreHandle | null {
+  return (_g()[_PREF_STORE_KEY] as PrefStoreHandle | null | undefined) ?? null;
+}
+function _getPrefSynced(): boolean {
+  return (_g()[_PREF_SYNCED_KEY] as boolean | undefined) ?? false;
+}
+
+/**
+ * 注入 preferenceStore 引用。在测试中也可直接调用以注入 mock。
+ *
+ * 注意：由于存在 conversationStore ↔ preferenceStore 的循环依赖，
+ * preferenceStore 模块体可能在 conversationStore 模块体执行到
+ * let/const 声明之前就调用本函数。因此本函数不得访问任何模块级变量，
+ * 只能直接使用 globalThis 字面量和字符串字面量。
+ */
+export function _injectPreferenceStore(store: PrefStoreHandle): void {
+  const g = globalThis as Record<string, unknown>;
+  g["__axagent_prefStore__"] = store;
+  g["__axagent_prefSynced__"] = false;
+}
+
+function syncPrefState(): void {
+  if (_getPrefSynced()) { return; }
+  const store = _getPrefStore();
+  if (!store) { return; }
+  _g()[_PREF_SYNCED_KEY] = true;
+  (async () => {
+    try {
+      const prefState = store.getState();
+      useConversationStore.setState({
+        searchEnabled: prefState.searchEnabled,
+        searchProviderId: prefState.searchProviderId,
+        thinkingBudget: prefState.thinkingBudget,
+        mcpMode: prefState.mcpMode,
+        enabledMcpServerIds: prefState.enabledMcpServerIds,
+        enabledKnowledgeBaseIds: prefState.enabledKnowledgeBaseIds,
+        activeMemoryNamespaceId: prefState.activeMemoryNamespaceId,
+        enabledWikiIds: prefState.enabledWikiIds,
+      });
+    } catch {
+      /* module still initializing */
+    }
+  })();
+}
+
+function getPref(): PrefStoreHandle {
+  const store = _getPrefStore();
+  if (!store) {
+    // 循环依赖导致 preferenceStore 顶层执行时调用本模块，此时还未注入；
+    // HMR 重载场景下 globalThis 会保留之前的引用，不会走到这里。
+    // 走到这里说明是首次模块加载竞态，抛错由调用方 try/catch 处理。
+    throw new Error("preferenceStore_not_initialized");
+  }
+  if (!_getPrefSynced()) {
+    syncPrefState();
+  }
+  return store;
+}
+
 // 单调递增计数器，与 Date.now() 组合防止同毫秒 ID 重复
 let _idSeq = 0;
 export function tempId(prefix: string): string {
@@ -29,6 +119,7 @@ export function tempId(prefix: string): string {
 }
 import {
   categoryTemplateUpdateFromCategory,
+  type ConversationPreferenceState,
   conversationPreferenceStateFromConversation,
   conversationPreferenceUpdateFromState,
   getStagedPreferenceUpdate,
@@ -37,7 +128,6 @@ import {
 import { createEventMethods } from "./conversationStoreEvents";
 import { createSendMethods } from "./conversationStoreSend";
 import { useMultiModelStore } from "./multiModelStore";
-import { usePreferenceStore } from "./preferenceStore";
 import {
   _activeMessageLoadSeq,
   _isMultiModelActive,
@@ -238,24 +328,42 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     useMultiModelStore.getState().setPendingPromptText(text);
     set({ pendingPromptText: text });
   },
-  searchEnabled: usePreferenceStore.getState().searchEnabled,
-  searchProviderId: usePreferenceStore.getState().searchProviderId,
-  thinkingBudget: usePreferenceStore.getState().thinkingBudget,
-  mcpMode: usePreferenceStore.getState().mcpMode,
-  enabledMcpServerIds: usePreferenceStore.getState().enabledMcpServerIds,
-  enabledKnowledgeBaseIds: usePreferenceStore.getState().enabledKnowledgeBaseIds,
-  activeMemoryNamespaceId: usePreferenceStore.getState().activeMemoryNamespaceId,
-  enabledWikiIds: usePreferenceStore.getState().enabledWikiIds,
+  // 偏好设置在 store 初始化后从 preferenceStore 同步，此时用 null 占位避免循环依赖
+  searchEnabled: null as unknown as boolean,
+  searchProviderId: null as unknown as string,
+  thinkingBudget: null as unknown as number,
+  mcpMode: null as unknown as "manual" | "auto" | "disabled",
+  enabledMcpServerIds: [] as string[],
+  enabledKnowledgeBaseIds: [] as string[],
+  activeMemoryNamespaceId: null,
+  enabledWikiIds: [] as string[],
+  syncPreferencesFromStore: () => {
+    try {
+      const p = getPref().getState();
+      set({
+        searchEnabled: p.searchEnabled,
+        searchProviderId: p.searchProviderId,
+        thinkingBudget: p.thinkingBudget,
+        mcpMode: p.mcpMode,
+        enabledMcpServerIds: p.enabledMcpServerIds,
+        enabledKnowledgeBaseIds: p.enabledKnowledgeBaseIds,
+        activeMemoryNamespaceId: p.activeMemoryNamespaceId,
+        enabledWikiIds: p.enabledWikiIds,
+      });
+    } catch {
+      // preferenceStore 尚未就绪，稍后重试
+    }
+  },
   setMcpMode: (mode: "auto" | "manual" | "disabled") => {
-    usePreferenceStore.getState().setMcpMode(mode);
+    getPref().getState().setMcpMode(mode);
     set({ mcpMode: mode });
   },
   setSearchEnabled: (enabled) => {
-    usePreferenceStore.getState().setSearchEnabled(enabled);
+    getPref().getState().setSearchEnabled(enabled);
     set({ searchEnabled: enabled });
   },
   setSearchProviderId: (id) => {
-    usePreferenceStore.getState().setSearchProviderId(id);
+    getPref().getState().setSearchProviderId(id);
     set({ searchProviderId: id });
   },
   toggleMcpServer: async (id) => {
@@ -265,14 +373,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       : [...current, id];
     set({ enabledMcpServerIds: next });
     try {
-      await usePreferenceStore.getState().toggleMcpServer(id);
+      await getPref().getState().toggleMcpServer(id);
     } catch (e) {
       set({ enabledMcpServerIds: current });
       throw e;
     }
   },
   setThinkingBudget: (budget) => {
-    usePreferenceStore.getState().setThinkingBudget(budget);
+    getPref().getState().setThinkingBudget(budget);
     set({ thinkingBudget: budget });
   },
   toggleKnowledgeBase: async (id) => {
@@ -282,7 +390,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       : [...current, id];
     set({ enabledKnowledgeBaseIds: next });
     try {
-      await usePreferenceStore.getState().toggleKnowledgeBase(id);
+      await getPref().getState().toggleKnowledgeBase(id);
     } catch (e) {
       set({ enabledKnowledgeBaseIds: current });
       throw e;
@@ -291,7 +399,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   setActiveMemoryNamespace: (id) => {
     const current = get().activeMemoryNamespaceId;
     const nextId = current === id ? null : id;
-    usePreferenceStore.getState().setActiveMemoryNamespaceId(nextId);
+    getPref().getState().setActiveMemoryNamespaceId(nextId);
     set({ activeMemoryNamespaceId: nextId });
   },
   toggleWiki: (id) => {
@@ -299,7 +407,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     const next = current.includes(id)
       ? current.filter((s) => s !== id)
       : [...current, id];
-    usePreferenceStore.getState().toggleWiki(id);
+    getPref().getState().toggleWiki(id);
     set({ enabledWikiIds: next });
   },
   insertContextClear: async () => {
@@ -541,7 +649,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       enabledWikiIds: prefState.enabledWikiIds,
     });
     // 同步偏好状态到 preferenceStore（两个不同 store 的 setState，不能合并）
-    usePreferenceStore.setState(prefState);
+    getPref().setState(prefState);
     // 保留尚未持久化的 temp- 消息，防止被服务端返回的列表覆盖丢失
     const tempIds = get().messages.flatMap((m) => m.id.startsWith("temp-") ? [m.id] : []);
     get()
@@ -669,7 +777,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             input: {
               ...categoryTemplateUpdateFromCategory(category),
               ...conversationPreferenceUpdateFromState(
-                usePreferenceStore.getState(),
+                getPref().getState(),
               ),
               scenario: options?.scenario,
               agent_profile_id: options?.agent_profile_id,
@@ -708,7 +816,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         error: null,
       }));
       // Sync preference state from the created conversation
-      usePreferenceStore.setState(
+      getPref().setState(
         conversationPreferenceStateFromConversation(conversation),
       );
       return conversation;
@@ -734,7 +842,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       }));
       // Sync preference state if this is the active conversation
       if (get().activeConversationId === id) {
-        usePreferenceStore.setState(
+        getPref().setState(
           conversationPreferenceStateFromConversation(updated),
         );
       }

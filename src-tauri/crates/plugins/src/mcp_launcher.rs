@@ -13,6 +13,9 @@ use crate::PluginMcpServer;
 const MCP_STARTUP_POLL_INTERVAL_MS: u64 = 100;
 const MCP_STARTUP_TIMEOUT_SECS: u64 = 10;
 
+/// 允许的 MCP 启动命令白名单（仅相对路径/简单名称时校验）
+const SAFE_MCP_BINARIES: &[&str] = &["npx", "uvx", "node", "python", "python3"];
+
 struct RunningMcpProcess {
     child: Child,
     server_name: String,
@@ -30,10 +33,7 @@ impl fmt::Debug for RunningMcpProcess {
 #[derive(Debug, thiserror::Error)]
 pub enum McpLaunchError {
     #[error("MCP server `{server}` failed to start: {source}")]
-    SpawnFailed {
-        server: String,
-        source: std::io::Error,
-    },
+    SpawnFailed { server: String, source: std::io::Error },
     #[error("MCP server `{0}` exited immediately after start")]
     ImmediateExit(String),
     #[error("MCP server `{0}` did not become healthy within startup timeout")]
@@ -99,9 +99,7 @@ impl McpLauncher {
             for proc in processes {
                 let status = match proc.child.try_wait() {
                     Ok(None) => ServerHealthStatus::Running,
-                    Ok(Some(status)) => ServerHealthStatus::Exited {
-                        code: status.code(),
-                    },
+                    Ok(Some(status)) => ServerHealthStatus::Exited { code: status.code() },
                     Err(e) => ServerHealthStatus::Error(e.to_string()),
                 };
                 statuses.push(ServerHealthStatusEntry {
@@ -121,6 +119,42 @@ impl McpLauncher {
         server: &PluginMcpServer,
         plugin_root: &Path,
     ) -> Result<RunningMcpProcess, McpLaunchError> {
+        // ── M-12: 二进制白名单校验 ──
+        let cmd_path = Path::new(&server.command);
+        if cmd_path.is_absolute() {
+            if !cmd_path.starts_with(plugin_root) {
+                warn!(
+                    "mcp: blocked server `{}` — command `{}` outside plugin_root",
+                    server.name, server.command
+                );
+                return Err(McpLaunchError::SpawnFailed {
+                    server: server.name.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "MCP command '{}' is outside plugin directory — blocked for security",
+                            server.command
+                        ),
+                    ),
+                });
+            }
+        } else if !SAFE_MCP_BINARIES.contains(&server.command.as_str()) {
+            warn!(
+                "mcp: blocked server `{}` — command `{}` not in safe whitelist",
+                server.name, server.command
+            );
+            return Err(McpLaunchError::SpawnFailed {
+                server: server.name.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "MCP command '{}' not in allowed whitelist — use absolute path within plugin directory",
+                        server.command
+                    ),
+                ),
+            });
+        }
+
         info!(
             "mcp: starting server `{}` for plugin `{}`: {} {}",
             server.name,
@@ -139,10 +173,63 @@ impl McpLauncher {
         for (k, v) in &server.env {
             cmd.env(k, v);
         }
+
+        // ── 路径穿越防护：cwd 必须在 plugin_root 范围内 ──
         if let Some(cwd) = &server.cwd {
-            cmd.current_dir(cwd);
+            let cwd_path = Path::new(cwd);
+            // 拒绝包含路径穿越的 cwd
+            if cwd_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                warn!(
+                    "mcp: blocked server `{}` — cwd contains path traversal: `{}`",
+                    server.name,
+                    cwd.display()
+                );
+                return Err(McpLaunchError::SpawnFailed {
+                    server: server.name.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "MCP cwd '{}' contains path traversal — blocked for security",
+                            cwd.display()
+                        ),
+                    ),
+                });
+            }
+
+            // cwd 必须在 plugin_root 范围内（相对路径会相对于 plugin_root 解析）
+            let resolved_cwd = if cwd_path.is_absolute() {
+                cwd_path.to_path_buf()
+            } else {
+                plugin_root.join(cwd_path)
+            };
+
+            if !resolved_cwd.starts_with(plugin_root) {
+                warn!(
+                    "mcp: blocked server `{}` — cwd `{}` escapes plugin_root",
+                    server.name,
+                    cwd.display()
+                );
+                return Err(McpLaunchError::SpawnFailed {
+                    server: server.name.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "MCP cwd '{}' is outside plugin directory — blocked for security",
+                            cwd.display()
+                        ),
+                    ),
+                });
+            }
+
+            cmd.current_dir(&resolved_cwd);
         } else {
             cmd.current_dir(plugin_root);
+        }
+        // Windows: 隐藏控制台窗口
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
         }
 
         let mut child = cmd.spawn().map_err(|source| McpLaunchError::SpawnFailed {

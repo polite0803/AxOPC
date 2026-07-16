@@ -4,6 +4,7 @@ use crate::coordinator::{
     AgentConfig, AgentError, AgentImpl, AgentInput, AgentStatus, CoordinatorOutput,
 };
 use crate::event_bus::{AgentEventBus, AgentEventType, UnifiedAgentEvent};
+use axagent_harness::HarnessToolExecutor;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -12,8 +13,7 @@ pub struct AgentImplAdapter {
     config: RwLock<Option<AgentConfig>>,
     event_bus: Arc<AgentEventBus>,
     /// 可选的工具执行器 — 由 Harness 在运行时注入
-    tool_executor:
-        Option<Arc<tokio::sync::Mutex<Box<dyn axagent_runtime_core::ToolExecutor + Send>>>>,
+    tool_executor: Option<Arc<tokio::sync::Mutex<Box<dyn HarnessToolExecutor + Send>>>>,
 }
 
 impl AgentImplAdapter {
@@ -29,7 +29,7 @@ impl AgentImplAdapter {
     /// 设置工具执行器（由 Harness 在注入具体实现时调用）
     pub fn with_tool_executor(
         mut self,
-        executor: Arc<tokio::sync::Mutex<Box<dyn axagent_runtime_core::ToolExecutor + Send>>>,
+        executor: Arc<tokio::sync::Mutex<Box<dyn HarnessToolExecutor + Send>>>,
     ) -> Self {
         self.tool_executor = Some(executor);
         self
@@ -91,11 +91,8 @@ impl AgentImpl for AgentImplAdapter {
         )
         .await;
 
-        let result = if let Some(tool_name) = input
-            .context
-            .as_ref()
-            .and_then(|c| c.get("tool_name"))
-            .and_then(|v| v.as_str())
+        let result = if let Some(tool_name) =
+            input.context.as_ref().and_then(|c| c.get("tool_name")).and_then(|v| v.as_str())
         {
             let tool_input = input
                 .context
@@ -124,8 +121,8 @@ impl AgentImpl for AgentImplAdapter {
                 }
             } else {
                 Err(AgentError::ExecutionFailed(
-                    axagent_core::i18n::msg(
-                        axagent_core::i18n::I18nKey::AgentExecutorNotConfigured,
+                    axagent_harness::i18n::msg(
+                        axagent_harness::i18n::I18nKey::AgentExecutorNotConfigured,
                     )
                     .to_string(),
                 ))
@@ -199,9 +196,7 @@ impl AgentImpl for AgentImplAdapter {
 
 impl std::fmt::Debug for AgentImplAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentImplAdapter")
-            .field("event_bus", &self.event_bus.name())
-            .finish()
+        f.debug_struct("AgentImplAdapter").field("event_bus", &self.event_bus.name()).finish()
     }
 }
 
@@ -399,9 +394,7 @@ impl<M: AgentRuntimeManager + Send + Sync> AgentImpl for AgentRuntimeAdapter<M> 
 
 impl<M: AgentRuntimeManager + Send + Sync> std::fmt::Debug for AgentRuntimeAdapter<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentRuntimeAdapter")
-            .field("event_bus", &self.event_bus.name())
-            .finish()
+        f.debug_struct("AgentRuntimeAdapter").field("event_bus", &self.event_bus.name()).finish()
     }
 }
 
@@ -464,9 +457,7 @@ mod tests {
         adapter.set_status(AgentStatus::Completed).await;
         assert_eq!(adapter.get_status().await, AgentStatus::Completed);
 
-        adapter
-            .set_status(AgentStatus::Failed("error".to_string()))
-            .await;
+        adapter.set_status(AgentStatus::Failed("error".to_string())).await;
         let status = adapter.get_status().await;
         assert!(matches!(status, AgentStatus::Failed(_)));
     }
@@ -485,10 +476,7 @@ mod tests {
         let mut adapter = AgentImplAdapter::new(None);
         adapter.initialize(AgentConfig::default()).await.unwrap();
 
-        let input = AgentInput {
-            content: "hello world".to_string(),
-            context: None,
-        };
+        let input = AgentInput { content: "hello world".to_string(), context: None };
         let result = adapter.execute(input).await;
         assert!(result.is_ok());
         let output = result.unwrap();
@@ -623,10 +611,7 @@ mod tests {
 
     #[test]
     fn test_agent_input_creation() {
-        let input = AgentInput {
-            content: "hello".to_string(),
-            context: None,
-        };
+        let input = AgentInput { content: "hello".to_string(), context: None };
         assert_eq!(input.content, "hello");
         assert!(input.context.is_none());
     }

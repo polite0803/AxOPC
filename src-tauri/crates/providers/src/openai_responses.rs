@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use axagent_core::constants::default_url;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::constants::default_url;
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
+use crate::url_utils::resolve_chat_url;
 use crate::{ProviderAdapter, ProviderRequestContext, build_http_client};
-use axagent_harness::url_utils::resolve_chat_url;
 
 const DEFAULT_BASE_URL: &str = default_url::OPENAI_BASE;
 
@@ -35,9 +37,7 @@ impl OpenAIResponsesAdapter {
     }
 
     fn base_url(ctx: &ProviderRequestContext) -> String {
-        ctx.base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        ctx.base_url.clone().unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
     fn chat_url(ctx: &ProviderRequestContext) -> String {
@@ -76,6 +76,14 @@ struct ResponsesRequest {
     previous_response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<bool>,
+    /// Structured Output 强制契约（Responses API text.format）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<ResponsesTextConfig>,
+}
+
+#[derive(Serialize)]
+struct ResponsesTextConfig {
+    format: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -114,13 +122,10 @@ struct ResponsesUsage {
     #[serde(default)]
     output_tokens: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     total_tokens: u32,
     #[serde(default)]
     input_tokens_details: Option<ResponsesInputTokensDetails>,
-    // 预留: 推理/音频输出细节, P2 计费用
-    #[allow(dead_code)]
-    #[serde(default)]
-    output_tokens_details: Option<ResponsesOutputTokensDetails>,
 }
 
 #[derive(Deserialize, Default)]
@@ -129,26 +134,18 @@ struct ResponsesInputTokensDetails {
     cached_tokens: Option<u32>,
 }
 
-#[derive(Deserialize, Default)]
-struct ResponsesOutputTokensDetails {
-    // 预留: 推理 token, P2 思考/输出分离计费
-    #[allow(dead_code)]
-    #[serde(default)]
-    reasoning_tokens: Option<u32>,
-}
-
 impl ResponsesUsage {
     fn to_token_usage(&self) -> TokenUsage {
         TokenUsage {
-            prompt_tokens: self.input_tokens,
-            completion_tokens: self.output_tokens,
-            total_tokens: self.total_tokens,
-            cache_creation_tokens: None,
-            cache_read_tokens: self
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: self
                 .input_tokens_details
                 .as_ref()
-                .and_then(|d| d.cached_tokens),
-            ..Default::default()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+            cache_miss_input_tokens: None,
         }
     }
 }
@@ -477,7 +474,24 @@ fn build_request(request: &ChatRequest, stream: bool) -> ResponsesRequest {
         reasoning,
         previous_response_id: request.previous_response_id.clone(),
         store: request.store,
+        text: request.response_format.as_ref().map(convert_responses_text_format),
     }
+}
+
+/// 将 provider-中性的 ResponseFormat 转换为 Responses API 的 text.format 格式。
+fn convert_responses_text_format(fmt: &ResponseFormat) -> ResponsesTextConfig {
+    let format = match fmt {
+        ResponseFormat::JsonObject => serde_json::json!({ "type": "json_object" }),
+        ResponseFormat::JsonSchema { name, schema, strict } => {
+            let mut v =
+                serde_json::json!({ "type": "json_schema", "name": name, "schema": schema });
+            if let Some(s) = strict {
+                v["strict"] = serde_json::Value::Bool(*s);
+            }
+            v
+        },
+    };
+    ResponsesTextConfig { format }
 }
 
 /// Extract text + tool_calls from a non-streaming Responses API response.
@@ -496,10 +510,8 @@ fn parse_response_output(output: &[serde_json::Value]) -> (String, Option<Vec<To
             "message" => {
                 if let Some(content) = obj.get("content").and_then(|v| v.as_array()) {
                     for part in content {
-                        let part_type = part
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
+                        let part_type =
+                            part.get("type").and_then(|v| v.as_str()).unwrap_or_default();
                         if part_type == "output_text"
                             && let Some(text) = part.get("text").and_then(|v| v.as_str())
                         {
@@ -515,16 +527,9 @@ fn parse_response_output(output: &[serde_json::Value]) -> (String, Option<Vec<To
                     .or_else(|| obj.get("id").and_then(|v| v.as_str()))
                     .unwrap_or_default()
                     .to_string();
-                let name = obj
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let arguments = obj
-                    .get("arguments")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let arguments =
+                    obj.get("arguments").and_then(|v| v.as_str()).unwrap_or_default().to_string();
                 tool_calls.push(ToolCall {
                     id: call_id,
                     call_type: "function".to_string(),
@@ -548,7 +553,7 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         let url = Self::chat_url(ctx);
         let body = build_request(&request, false);
@@ -572,21 +577,12 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
             )));
         }
 
-        let oai: ResponsesResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let oai: ResponsesResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         let (content, tool_calls) = parse_response_output(&oai.output);
 
-        let usage = oai.usage.map(|u| u.to_token_usage()).unwrap_or(TokenUsage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            ..Default::default()
-        });
+        let usage = oai.usage.map(|u| u.to_token_usage()).unwrap_or_default();
 
         Ok(ChatResponse {
             id: oai.id.unwrap_or_default(),
@@ -966,10 +962,7 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
                         .map(|(_, (call_id, name, args))| ToolCall {
                             id: call_id,
                             call_type: "function".to_string(),
-                            function: ToolCallFunction {
-                                name,
-                                arguments: args,
-                            },
+                            function: ToolCallFunction { name, arguments: args },
                         })
                         .collect(),
                 )
@@ -1006,16 +999,14 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
             return Err(AxAgentError::Provider(format!("OpenAI API error {s}: {t}")));
         }
 
-        let models: ModelsResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let models: ModelsResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         Ok(models
             .data
             .into_iter()
             .map(|m| {
-                let model_type = ModelType::detect(&m.id);
+                let model_type = axagent_harness::types::provider_model::detect_model_type(&m.id);
                 let mut caps = match model_type {
                     ModelType::Chat => vec![ModelCapability::TextChat],
                     ModelType::Embedding => vec![],
@@ -1059,11 +1050,8 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
         request: EmbedRequest,
     ) -> Result<EmbedResponse> {
         let url = format!("{}/embeddings", Self::base_url(ctx));
-        let body = EmbedReq {
-            model: request.model,
-            input: request.input,
-            dimensions: request.dimensions,
-        };
+        let body =
+            EmbedReq { model: request.model, input: request.input, dimensions: request.dimensions };
 
         let resp = crate::apply_request_headers(
             self.get_client(ctx)?
@@ -1082,18 +1070,13 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
             return Err(AxAgentError::Provider(format!("OpenAI API error {s}: {t}")));
         }
 
-        let result: EmbedResp = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let result: EmbedResp =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         let dimensions = result.data.first().map(|d| d.embedding.len()).unwrap_or(0);
         let embeddings: Vec<Vec<f32>> = result.data.into_iter().map(|d| d.embedding).collect();
 
-        Ok(EmbedResponse {
-            embeddings,
-            dimensions,
-        })
+        Ok(EmbedResponse { embeddings, dimensions })
     }
 
     async fn get_response(
@@ -1119,9 +1102,7 @@ impl ProviderAdapter for OpenAIResponsesAdapter {
             return Err(AxAgentError::Provider(format!("Failed to get response {status}: {text}")));
         }
 
-        resp.text()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))
+        resp.text().await.map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))
     }
 
     async fn delete_response(&self, ctx: &ProviderRequestContext, response_id: &str) -> Result<()> {
@@ -1264,6 +1245,7 @@ mod tests {
             instructions: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
         let built = build_request(&request, false);
         assert_eq!(built.max_output_tokens, Some(100));
@@ -1295,6 +1277,7 @@ mod tests {
             instructions: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
         let built = build_request(&request, false);
         assert_eq!(built.max_output_tokens, Some(16));

@@ -156,11 +156,10 @@ export function useChatViewScroll({
 
   useEffect(() => {
     pendingScrollConversationIdRef.current = activeConversationId ?? null;
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setShowScrollToBottom(false);
-    setStickToBottom(true);
+    setTimeout(() => setShowScrollToBottom(false), 0);
+    setTimeout(() => setStickToBottom(true), 0);
     scrollLayoutMetricsRef.current = { scrollHeight: 0, clientHeight: 0 };
-  }, [activeConversationId]);
+  }, [activeConversationId, setShowScrollToBottom]);
 
   const syncScrollToBottomVisibility = useCallback(() => {
     const target = scrollBoxRef.current;
@@ -176,7 +175,11 @@ export function useChatViewScroll({
     setShowScrollToBottom((prev) => prev === nextShowScrollToBottom ? prev : nextShowScrollToBottom);
   }, []);
 
+  const isLoadingHistoryRef = useRef(false);
+
   const handleLoadOlderMessages = useCallback(async () => {
+    if (isLoadingHistoryRef.current) { return; }
+    isLoadingHistoryRef.current = true;
     const scrollContainer = (bubbleListRef.current as BubbleListElement)?.scrollBoxNativeElement as
       | HTMLDivElement
       | null
@@ -187,6 +190,7 @@ export function useChatViewScroll({
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         if (!scrollContainer) {
+          isLoadingHistoryRef.current = false;
           return;
         }
         scrollContainer.scrollTop = getScrollTopAfterPrepend(
@@ -195,6 +199,7 @@ export function useChatViewScroll({
           scrollContainer.scrollHeight,
           CHAT_SCROLL_IS_REVERSED,
         );
+        isLoadingHistoryRef.current = false;
       });
     });
   }, [loadOlderMessages, bubbleListRef]);

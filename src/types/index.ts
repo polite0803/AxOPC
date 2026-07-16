@@ -22,6 +22,8 @@ export interface ProviderConfig {
   models: Model[];
   keys: ProviderKey[];
   proxy_config: ProviderProxyConfig | null;
+  tool_adaptation: string | null;
+  tool_adaptation_marker_prefix: string | null;
   custom_headers: string | null;
   icon: string | null;
   builtin_id: string | null;
@@ -63,6 +65,8 @@ export interface UpdateProviderInput {
   api_path?: string | null;
   enabled?: boolean;
   proxy_config?: ProviderProxyConfig;
+  tool_adaptation?: string | null;
+  tool_adaptation_marker_prefix?: string | null;
   custom_headers?: string | null;
   icon?: string | null;
   sort_order?: number;
@@ -232,6 +236,22 @@ export interface ConversationStats {
   avg_tokens_per_second: number | null;
   avg_first_token_latency_ms: number | null;
   avg_response_time_ms: number | null;
+}
+
+export interface DailyUsage {
+  date: string;
+  message_count: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface CostByProvider {
+  provider_id: string;
+  request_count: number;
+  token_count: number;
+  cost_usd: number;
 }
 
 export interface Attachment {
@@ -611,6 +631,8 @@ export interface RealtimeConfig {
   model_id: string;
   voice: string | null;
   audio_format: AudioFormat;
+  stt_provider_id?: string | null;
+  tts_provider_id?: string | null;
 }
 
 // === Gateway Link (Client-side Gateway Connection) ===
@@ -708,6 +730,7 @@ export type SettingsSection =
   | "proxy"
   | "shortcuts"
   | "data"
+  | "database"
   | "storage"
   | "scheduler"
   | "backup"
@@ -744,7 +767,7 @@ export interface GeneratedToolInfo {
 }
 
 // === Files Module ===
-export type FileCategory = "images" | "files";
+export type FileCategory = "images" | "files" | "backups";
 
 export type FileSortKey = "createdAt" | "size" | "name";
 
@@ -852,6 +875,49 @@ export interface SkillSimilarInfo {
   scenarios: string[];
   success_rate: number;
   similarity_score: number;
+}
+
+// ── Learning Graph Types ──
+
+export type NodeKind = "skill" | "memory" | "insight" | "entity";
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  kind: NodeKind;
+  category: string;
+  timestampMs: number;
+  useCount: number;
+  state: string;
+  detail: string | null;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  weight: number;
+  relation: string;
+}
+
+export interface CategoryCount {
+  category: string;
+  count: number;
+}
+
+export interface GraphStats {
+  totalSkills: number;
+  totalMemories: number;
+  totalInsights: number;
+  totalEntities: number;
+  totalEdges: number;
+  linkedNodes: number;
+  categories: CategoryCount[];
+}
+
+export interface LearningGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: GraphStats;
 }
 
 // ── Skill Manifest ──
@@ -1073,6 +1139,7 @@ export interface SkillSettingsCapability {
 // Phase-2 type modules
 export * from "./agent";
 export * from "./agentProfile";
+export * from "./approval";
 export * from "./artifact";
 export * from "./backup";
 export * from "./citation";
@@ -1085,12 +1152,14 @@ export * from "./mcp";
 export * from "./memory";
 export * from "./nudge";
 export * from "./permission";
+export * from "./persona";
 export * from "./platform";
 export * from "./proactive";
 export * from "./search";
 export * from "./style";
 export * from "./tracer";
 export * from "./wiki";
+export * from "./workflow";
 
 // ── Workspace / Context Types (merged from workspace.ts) ───────────────
 export type ContextSourceType =
@@ -1544,13 +1613,40 @@ export type {
   DynamicAction,
   DynamicComponentType,
   DynamicUIFormDataRecord,
+  DynamicUIPinRecord,
   DynamicUIProps,
   DynamicUISchemaRecord,
+  DynamicUISchemaVersion,
   EventHandler,
+  ListVersionsResponse,
+  PinDynamicUISchemaParams,
   SaveDynamicUIFormDataParams,
   SchemaValidationError,
   SchemaValidationResult,
   UISchema,
+  UpdateDynamicUIPinParams,
   UpdateDynamicUISchemaParams,
 } from "./dynamicUI";
 export { COMPONENT_REQUIRED_PROPS, VALID_DYNAMIC_COMPONENT_TYPES } from "./dynamicUI";
+
+export interface DashboardStats {
+  total_conversations: number;
+  total_messages: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_agent_sessions: number;
+  completed_agent_sessions: number;
+  failed_agent_sessions: number;
+  total_agent_tokens: number;
+  total_cost_usd: number;
+  total_tool_calls: number;
+  /** 今日（本地时区）消息数 */
+  today_messages: number;
+  /** 今日（本地时区）输入 token 数 */
+  today_prompt_tokens: number;
+  /** 今日（本地时区）输出 token 数 */
+  today_completion_tokens: number;
+  /** 今日（本地时区）总 token 数 */
+  today_tokens: number;
+}

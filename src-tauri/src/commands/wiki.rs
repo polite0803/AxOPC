@@ -1,16 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
-use axagent_core::hybrid_search::{FusionAlgorithm, HybridSearchOptions, HybridSearcher};
-use axagent_core::rag::{RAGSource, WikiVaultRAG, collection_id};
-use axagent_core::repo::index_jobs as jobs;
-use axagent_core::repo::louvain::{self, LouvainResult};
-use axagent_core::repo::note::{CreateNoteInput, GraphData, Note, NoteLink, UpdateNoteInput};
-use axagent_core::repo::note_graph::LinkGraph;
-use axagent_core::repo::wiki::{self, CreateWikiTemplateInput, NoteVersion, WikiTemplate};
+use crate::commands::spawn_guard::catch_unwind_logged;
+use axagent_dao::repo::index_jobs as jobs;
+use axagent_dao::repo::louvain;
+use axagent_dao::repo::note::{CreateNoteInput, GraphData, Note, NoteLink, UpdateNoteInput};
+use axagent_dao::repo::wiki::{self, CreateWikiTemplateInput, NoteVersion, WikiTemplate};
+use axagent_harness::graph_dtos::LinkGraph;
+use axagent_harness::louvain_dtos::LouvainResult;
 use axagent_harness::types::NoteSearchResult;
+use axagent_search::hybrid_search::{FusionAlgorithm, HybridSearchOptions, HybridSearcher};
+use axagent_search::rag::{RAGSource, WikiVaultRAG, collection_id};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
+
+/// 同步 IO 包装：把 std::fs 调用扔到 spawn_blocking 线程池，避免阻塞 tokio runtime。
+/// 多个小文件操作适合 inline `spawn_blocking`。
+async fn write_file_blocking(path: PathBuf, content: Vec<u8>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || std::fs::write(&path, &content))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+async fn read_to_string_blocking(path: PathBuf) -> std::io::Result<String> {
+    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+async fn create_dir_all_blocking(path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
 
 fn enqueue_wiki_note_indexing(
     state: &State<'_, AppState>,
@@ -42,16 +65,14 @@ pub async fn wiki_notes_list(
     state: State<'_, AppState>,
     vault_id: String,
 ) -> Result<Vec<Note>, String> {
-    axagent_core::repo::note::list_notes(state.harness.db(), &vault_id)
+    axagent_dao::repo::note::list_notes(state.harness.db(), &vault_id)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn wiki_notes_get(state: State<'_, AppState>, id: String) -> Result<Note, String> {
-    axagent_core::repo::note::get_note(state.harness.db(), &id)
-        .await
-        .map_err(|e| e.to_string())
+    axagent_dao::repo::note::get_note(state.harness.db(), &id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -60,7 +81,7 @@ pub async fn wiki_notes_get_by_path(
     vault_id: String,
     file_path: String,
 ) -> Result<Note, String> {
-    axagent_core::repo::note::get_note_by_path(state.harness.db(), &vault_id, &file_path)
+    axagent_dao::repo::note::get_note_by_path(state.harness.db(), &vault_id, &file_path)
         .await
         .map_err(|e| e.to_string())
 }
@@ -71,7 +92,7 @@ pub async fn wiki_notes_create(
     state: State<'_, AppState>,
     input: CreateNoteInput,
 ) -> Result<Note, String> {
-    let note = axagent_core::repo::note::create_note(state.harness.db(), input)
+    let note = axagent_dao::repo::note::create_note(state.harness.db(), input)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -88,7 +109,7 @@ pub async fn wiki_notes_update(
     input: UpdateNoteInput,
 ) -> Result<Note, String> {
     if input.content.is_some() || input.title.is_some() {
-        if let Ok(existing) = axagent_core::repo::note::get_note(state.harness.db(), &id).await {
+        if let Ok(existing) = axagent_dao::repo::note::get_note(state.harness.db(), &id).await {
             let _ = wiki::create_version(
                 state.harness.db(),
                 &existing.vault_id,
@@ -101,7 +122,7 @@ pub async fn wiki_notes_update(
         }
     }
 
-    let updated = axagent_core::repo::note::update_note(state.harness.db(), &id, input)
+    let updated = axagent_dao::repo::note::update_note(state.harness.db(), &id, input)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -114,12 +135,9 @@ pub async fn wiki_notes_update(
 
 #[tauri::command]
 pub async fn wiki_notes_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    if let Ok(existing) = axagent_core::repo::note::get_note(state.harness.db(), &id).await {
+    if let Ok(existing) = axagent_dao::repo::note::get_note(state.harness.db(), &id).await {
         let collection_id = format!("wiki_{}", existing.vault_id);
-        let _ = state
-            .vector_store
-            .delete_document_embeddings(&collection_id, &id)
-            .await;
+        let _ = state.vector_store.delete_document_embeddings(&collection_id, &id).await;
 
         let _ = wiki::create_version(
             state.harness.db(),
@@ -132,9 +150,7 @@ pub async fn wiki_notes_delete(state: State<'_, AppState>, id: String) -> Result
         .await;
     }
 
-    axagent_core::repo::note::delete_note(state.harness.db(), &id)
-        .await
-        .map_err(|e| e.to_string())
+    axagent_dao::repo::note::delete_note(state.harness.db(), &id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -143,21 +159,19 @@ pub async fn rebuild_wiki_index(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<(), String> {
-    let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), &wiki_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let _embedding_provider = wiki
-        .embedding_provider
-        .as_ref()
-        .ok_or("No embedding provider configured for this wiki")?;
+    let _embedding_provider =
+        wiki.embedding_provider.as_ref().ok_or("No embedding provider configured for this wiki")?;
 
-    let container = axagent_core::rag::KnowledgeContainer::from_wiki(&wiki);
+    let container = axagent_search::rag::KnowledgeContainer::from_wiki(&wiki);
 
     let collection_id = format!("wiki_{}", wiki_id);
     let _ = state.vector_store.delete_collection(&collection_id).await;
 
-    let notes = axagent_core::repo::note::list_notes(state.harness.db(), &wiki_id)
+    let notes = axagent_dao::repo::note::list_notes(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -166,7 +180,7 @@ pub async fn rebuild_wiki_index(
     let vector_store = state.vector_store.clone();
     let wid = wiki_id.clone();
 
-    tokio::spawn(async move {
+    tokio::spawn(catch_unwind_logged("wiki.rebuild_index", async move {
         for note in &notes {
             let result = crate::indexing::index_source(
                 &db,
@@ -196,7 +210,7 @@ pub async fn rebuild_wiki_index(
         }
 
         let _ = app.emit("wiki-rebuild-complete", serde_json::json!({ "wikiId": wid }));
-    });
+    }));
 
     Ok(())
 }
@@ -206,7 +220,7 @@ pub async fn wiki_notes_get_links(
     state: State<'_, AppState>,
     note_id: String,
 ) -> Result<Vec<NoteLink>, String> {
-    axagent_core::repo::note::get_note_links(state.harness.db(), &note_id)
+    axagent_dao::repo::note::get_note_links(state.harness.db(), &note_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -216,37 +230,30 @@ pub async fn wiki_notes_get_backlinks(
     state: State<'_, AppState>,
     note_id: String,
 ) -> Result<Vec<BacklinkInfo>, String> {
-    let links = axagent_core::repo::note::get_note_backlinks(state.harness.db(), &note_id)
+    let links = axagent_dao::repo::note::get_note_backlinks(state.harness.db(), &note_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let target_note = axagent_core::repo::note::get_note(state.harness.db(), &note_id)
-        .await
-        .ok();
+    let target_note = axagent_dao::repo::note::get_note(state.harness.db(), &note_id).await.ok();
     let target_title = target_note.as_ref().map(|n| n.title.as_str()).unwrap_or("");
 
     let mut map: std::collections::HashMap<String, BacklinkInfo> = std::collections::HashMap::new();
 
     for link in &links {
-        let source_note = match axagent_core::repo::note::get_note(
-            state.harness.db(),
-            &link.source_note_id,
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
+        let source_note =
+            match axagent_dao::repo::note::get_note(state.harness.db(), &link.source_note_id).await
+            {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
 
         let snippets = extract_link_context_snippets(&source_note.content, target_title, 80);
 
-        let entry = map
-            .entry(link.source_note_id.clone())
-            .or_insert_with(|| BacklinkInfo {
-                note_id: link.source_note_id.clone(),
-                title: source_note.title.clone(),
-                snippets: Vec::new(),
-            });
+        let entry = map.entry(link.source_note_id.clone()).or_insert_with(|| BacklinkInfo {
+            note_id: link.source_note_id.clone(),
+            title: source_note.title.clone(),
+            snippets: Vec::new(),
+        });
         entry.snippets.extend(snippets);
     }
 
@@ -303,7 +310,7 @@ pub async fn wiki_notes_sync_links(
     source_note_id: String,
     links: Vec<(String, String, String)>,
 ) -> Result<(), String> {
-    axagent_core::repo::note::sync_note_links(state.harness.db(), &vault_id, &source_note_id, links)
+    axagent_dao::repo::note::sync_note_links(state.harness.db(), &vault_id, &source_note_id, links)
         .await
         .map_err(|e| e.to_string())
 }
@@ -317,11 +324,11 @@ pub async fn wiki_notes_search(
 ) -> Result<Vec<NoteSearchResult>, String> {
     let top_k = top_k.unwrap_or(10);
 
-    let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), &vault_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), &vault_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    if let Some(ref _ep) = wiki.embedding_provider {
+    if wiki.embedding_provider.is_some() {
         match wiki_notes_search_hybrid(&state, &vault_id, &query, top_k).await {
             Ok(results) => return Ok(results),
             Err(e) => {
@@ -343,18 +350,15 @@ async fn wiki_notes_search_hybrid(
     query: &str,
     top_k: usize,
 ) -> Result<Vec<NoteSearchResult>, String> {
-    let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), vault_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), vault_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let ep = wiki
-        .embedding_provider
-        .as_ref()
-        .ok_or("No embedding provider")?;
+    let ep = wiki.embedding_provider.as_ref().ok_or("No embedding provider")?;
     let dimensions = wiki.embedding_dimensions.map(|d| d as usize);
 
     let embed_fn = crate::indexing::ProviderEmbedFn;
-    let embed_response = axagent_core::rag::AsyncEmbedFn::generate(
+    let embed_response = axagent_search::rag::AsyncEmbedFn::generate(
         &embed_fn,
         state.harness.db(),
         state.harness.master_key(),
@@ -390,24 +394,18 @@ async fn wiki_notes_search_hybrid(
 
     let mut results = Vec::new();
     for hybrid_result in &hybrid_results {
-        let note = match axagent_core::repo::note::get_note(
-            state.harness.db(),
-            &hybrid_result.document_id,
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
+        let note =
+            match axagent_dao::repo::note::get_note(state.harness.db(), &hybrid_result.document_id)
+                .await
+            {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
 
         let snippet = extract_highlight_snippet(&note.content, query, 50, 150);
         let score = hybrid_result.combined_score as f64;
 
-        results.push(NoteSearchResult {
-            note: note.into(),
-            snippet,
-            score,
-        });
+        results.push(NoteSearchResult { note, snippet, score });
     }
 
     Ok(results)
@@ -419,7 +417,7 @@ async fn wiki_notes_search_keyword(
     query: &str,
     top_k: usize,
 ) -> Result<Vec<NoteSearchResult>, String> {
-    let notes = axagent_core::repo::note::list_notes(state.harness.db(), vault_id)
+    let notes = axagent_dao::repo::note::list_notes(state.harness.db(), vault_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -455,18 +453,10 @@ async fn wiki_notes_search_keyword(
 
         let snippet = extract_highlight_snippet(&note.content, query, 50, 150);
 
-        results.push(NoteSearchResult {
-            note: note.into(),
-            snippet,
-            score,
-        });
+        results.push(NoteSearchResult { note, snippet, score });
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     results.truncate(top_k);
 
     Ok(results)
@@ -534,12 +524,8 @@ fn extract_highlight_snippet(
         None
     };
 
-    let best_pos = best_pos.or_else(|| {
-        query_words
-            .iter()
-            .filter_map(|w| content_lower.find(w))
-            .min()
-    });
+    let best_pos =
+        best_pos.or_else(|| query_words.iter().filter_map(|w| content_lower.find(w)).min());
 
     let start = match best_pos {
         Some(pos) => pos.saturating_sub(context_chars),
@@ -569,7 +555,7 @@ pub async fn get_wiki_graph(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<GraphData, String> {
-    axagent_core::repo::note::get_vault_graph(state.harness.db(), &wiki_id)
+    axagent_dao::repo::note::get_vault_graph(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -579,7 +565,7 @@ pub async fn wiki_graph_communities(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<LouvainResult, String> {
-    let graph_data = axagent_core::repo::note::get_vault_graph(state.harness.db(), &wiki_id)
+    let graph_data = axagent_dao::repo::note::get_vault_graph(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -595,20 +581,22 @@ pub async fn sync_note_to_knowledge_base(
     note_id: String,
     knowledge_base_id: String,
 ) -> Result<(), String> {
-    let note = axagent_core::repo::note::get_note(state.harness.db(), &note_id)
+    let note = axagent_dao::repo::note::get_note(state.harness.db(), &note_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let file_name = format!("{}.md", note.title.replace('/', "_"));
     let data_dir = state.app_data_dir.join("wiki_sync").join(&note.vault_id);
-    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    create_dir_all_blocking(data_dir.clone()).await.map_err(|e| e.to_string())?;
 
     let full_path = data_dir.join(&file_name);
-    std::fs::write(&full_path, &note.content).map_err(|e| e.to_string())?;
+    write_file_blocking(full_path.clone(), note.content.into_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
 
     let source_path = full_path.to_string_lossy().to_string();
 
-    let doc = axagent_core::repo::knowledge::add_document(
+    let doc = axagent_dao::repo::knowledge::add_document(
         state.harness.db(),
         &knowledge_base_id,
         &note.title,
@@ -620,12 +608,12 @@ pub async fn sync_note_to_knowledge_base(
     .map_err(|e| e.to_string())?;
 
     let kb =
-        axagent_core::repo::knowledge::get_knowledge_base(state.harness.db(), &knowledge_base_id)
+        axagent_dao::repo::knowledge::get_knowledge_base(state.harness.db(), &knowledge_base_id)
             .await
             .map_err(|e| e.to_string())?;
 
     if kb.embedding_provider.is_some() {
-        let _ = axagent_core::repo::knowledge::update_document_status(
+        let _ = axagent_dao::repo::knowledge::update_document_status(
             state.harness.db(),
             &doc.id,
             "pending",
@@ -653,27 +641,21 @@ pub async fn sync_knowledge_document_to_wiki(
     document_id: String,
     vault_id: String,
 ) -> Result<(), String> {
-    let doc = axagent_core::repo::knowledge::get_document(state.harness.db(), &document_id)
+    let doc = axagent_dao::repo::knowledge::get_document(state.harness.db(), &document_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let content = {
         let path = std::path::Path::new(&doc.source_path);
         if path.exists() {
-            axagent_core::document_parser::extract_text(path, &doc.mime_type)
+            axagent_document_parser::extract_text(path, &doc.mime_type)
                 .map_err(|e| format!("Failed to extract text: {}", e))?
         } else {
-            let collection_name = format!("kb_{}", &doc.knowledge_base_id);
-            match state
-                .vector_store
-                .list_document_chunks(&collection_name, &doc.id)
-                .await
-            {
-                Ok(chunks) if !chunks.is_empty() => chunks
-                    .into_iter()
-                    .map(|c| c.content)
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
+            let collection_name = format!("kb_{}", doc.knowledge_base_id);
+            match state.vector_store.list_document_chunks(&collection_name, &doc.id).await {
+                Ok(chunks) if !chunks.is_empty() => {
+                    chunks.into_iter().map(|c| c.content).collect::<Vec<_>>().join("\n\n")
+                },
                 _ => {
                     return Err(format!(
                         "Document file not found at '{}' and no indexed chunks available. \
@@ -695,7 +677,7 @@ pub async fn sync_knowledge_document_to_wiki(
         source_refs: Some(vec![doc.id.clone()]),
     };
 
-    let note = axagent_core::repo::note::create_note(state.harness.db(), input)
+    let note = axagent_dao::repo::note::create_note(state.harness.db(), input)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -709,9 +691,7 @@ pub async fn wiki_note_versions(
     state: State<'_, AppState>,
     note_id: String,
 ) -> Result<Vec<NoteVersion>, String> {
-    wiki::list_versions(state.harness.db(), &note_id)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::list_versions(state.harness.db(), &note_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -719,9 +699,7 @@ pub async fn wiki_note_get_version(
     state: State<'_, AppState>,
     version_id: i64,
 ) -> Result<NoteVersion, String> {
-    wiki::get_version(state.harness.db(), version_id)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::get_version(state.harness.db(), version_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -731,11 +709,10 @@ pub async fn wiki_note_restore_version(
     note_id: String,
     version_id: i64,
 ) -> Result<Note, String> {
-    let version = wiki::get_version(state.harness.db(), version_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let version =
+        wiki::get_version(state.harness.db(), version_id).await.map_err(|e| e.to_string())?;
 
-    let note = axagent_core::repo::note::get_note(state.harness.db(), &note_id)
+    let note = axagent_dao::repo::note::get_note(state.harness.db(), &note_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -757,7 +734,7 @@ pub async fn wiki_note_restore_version(
         related_pages: None,
     };
 
-    let updated = axagent_core::repo::note::update_note(state.harness.db(), &note_id, input)
+    let updated = axagent_dao::repo::note::update_note(state.harness.db(), &note_id, input)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -773,9 +750,7 @@ pub async fn wiki_template_list(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<Vec<WikiTemplate>, String> {
-    wiki::list_wiki_templates(state.harness.db(), &wiki_id)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::list_wiki_templates(state.harness.db(), &wiki_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -783,16 +758,12 @@ pub async fn wiki_template_create(
     state: State<'_, AppState>,
     input: CreateWikiTemplateInput,
 ) -> Result<WikiTemplate, String> {
-    wiki::create_wiki_template(state.harness.db(), input)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::create_wiki_template(state.harness.db(), input).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn wiki_template_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    wiki::delete_wiki_template(state.harness.db(), &id)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::delete_wiki_template(state.harness.db(), &id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -807,9 +778,8 @@ pub async fn wiki_note_create_from_template(
         .await
         .map_err(|e| e.to_string())?;
 
-    let wiki_obj = wiki::get_wiki(state.harness.db(), &vault_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let wiki_obj =
+        wiki::get_wiki(state.harness.db(), &vault_id).await.map_err(|e| e.to_string())?;
 
     let content = wiki::apply_template_variables(&template.content, &wiki_obj.name);
 
@@ -828,7 +798,7 @@ pub async fn wiki_note_create_from_template(
         source_refs: None,
     };
 
-    let note = axagent_core::repo::note::create_note(state.harness.db(), input)
+    let note = axagent_dao::repo::note::create_note(state.harness.db(), input)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -846,8 +816,7 @@ pub async fn wiki_create_daily_note(
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let file_path = format!("daily/{}.md", today);
 
-    match axagent_core::repo::note::get_note_by_path(state.harness.db(), &vault_id, &file_path)
-        .await
+    match axagent_dao::repo::note::get_note_by_path(state.harness.db(), &vault_id, &file_path).await
     {
         Ok(note) => Ok(note),
         Err(_) => {
@@ -863,7 +832,7 @@ pub async fn wiki_create_daily_note(
                 source_refs: None,
             };
 
-            let note = axagent_core::repo::note::create_note(state.harness.db(), input)
+            let note = axagent_dao::repo::note::create_note(state.harness.db(), input)
                 .await
                 .map_err(|e| e.to_string())?;
 
@@ -901,7 +870,7 @@ pub async fn wiki_import_obsidian_vault(
         return Err(format!("Path is not a directory: {}", vault_path));
     }
 
-    let existing = axagent_core::repo::note::list_notes(state.harness.db(), &wiki_id)
+    let existing = axagent_dao::repo::note::list_notes(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
     let existing_titles: std::collections::HashSet<String> =
@@ -915,7 +884,7 @@ pub async fn wiki_import_obsidian_vault(
     let mut skipped = 0usize;
 
     for file_path in &md_files {
-        let raw = match std::fs::read_to_string(file_path) {
+        let raw = match read_to_string_blocking(file_path.clone()).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("Failed to read {}: {}", file_path.display(), e);
@@ -947,24 +916,18 @@ pub async fn wiki_import_obsidian_vault(
             .and_then(|v| {
                 if v.is_sequence() {
                     v.as_sequence().map(|seq| {
-                        seq.iter()
-                            .filter_map(|item| item.as_str().map(String::from))
-                            .collect()
+                        seq.iter().filter_map(|item| item.as_str().map(String::from)).collect()
                     })
                 } else if v.is_string() {
-                    v.as_str()
-                        .map(|s| s.split(',').map(|t| t.trim().to_string()).collect())
+                    v.as_str().map(|s| s.split(',').map(|t| t.trim().to_string()).collect())
                 } else {
                     None
                 }
             })
             .unwrap_or_default();
 
-        let relative = file_path
-            .strip_prefix(root)
-            .unwrap_or(file_path)
-            .to_string_lossy()
-            .to_string();
+        let relative =
+            file_path.strip_prefix(root).unwrap_or(file_path).to_string_lossy().to_string();
 
         let content_with_tags = if tags.is_empty() {
             content.clone()
@@ -983,7 +946,7 @@ pub async fn wiki_import_obsidian_vault(
             source_refs: None,
         };
 
-        match axagent_core::repo::note::create_note(state.harness.db(), input).await {
+        match axagent_dao::repo::note::create_note(state.harness.db(), input).await {
             Ok(note) => {
                 enqueue_wiki_note_indexing(&state, &app, &wiki_id, &note.id);
                 imported += 1;
@@ -995,11 +958,7 @@ pub async fn wiki_import_obsidian_vault(
         }
     }
 
-    Ok(ImportStats {
-        imported,
-        failed,
-        skipped,
-    })
+    Ok(ImportStats { imported, failed, skipped })
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1034,22 +993,21 @@ pub async fn wiki_import_knowledge_md(
         return Err(format!("KNOWLEDGE.md not found at: {}", knowledge_path.display()));
     }
 
-    let raw = std::fs::read_to_string(knowledge_path)
+    let raw = read_to_string_blocking(knowledge_path.to_path_buf())
+        .await
         .map_err(|e| format!("Failed to read KNOWLEDGE.md: {}", e))?;
+    // 归一化换行符：Windows 下 KNOWLEDGE.md 常为 CRLF，若不在分割前统一，
+    // 则 "\n## " 无法匹配（实际为 "\r## "），导致整篇无法按章节导入。
+    let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
 
     // 解析章节：按 `## ` 分割，跳过第一个（标题/引言）
     let sections: Vec<&str> = raw.split("\n## ").collect();
     if sections.is_empty() {
-        return Ok(KnowledgeMdImportStats {
-            imported: 0,
-            failed: 0,
-            skipped: 0,
-            total: 0,
-        });
+        return Ok(KnowledgeMdImportStats { imported: 0, failed: 0, skipped: 0, total: 0 });
     }
 
     // 获取已有笔记标题，跳过重复
-    let existing = axagent_core::repo::note::list_notes(state.harness.db(), &wiki_id)
+    let existing = axagent_dao::repo::note::list_notes(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
     let existing_titles: std::collections::HashSet<String> =
@@ -1096,7 +1054,7 @@ pub async fn wiki_import_knowledge_md(
             source_refs: Some(vec![knowledge_path.to_string_lossy().to_string()]),
         };
 
-        match axagent_core::repo::note::create_note(state.harness.db(), input).await {
+        match axagent_dao::repo::note::create_note(state.harness.db(), input).await {
             Ok(note) => {
                 enqueue_wiki_note_indexing(&state, &app, &wiki_id, &note.id);
                 imported += 1;
@@ -1108,12 +1066,7 @@ pub async fn wiki_import_knowledge_md(
         }
     }
 
-    Ok(KnowledgeMdImportStats {
-        imported,
-        failed,
-        skipped,
-        total: sections.len(),
-    })
+    Ok(KnowledgeMdImportStats { imported, failed, skipped, total: sections.len() })
 }
 
 fn collect_md_files(current: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
@@ -1121,10 +1074,8 @@ fn collect_md_files(current: &std::path::Path, files: &mut Vec<std::path::PathBu
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                let dir_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let dir_name =
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 if dir_name.starts_with('.') {
                     continue;
                 }
@@ -1148,9 +1099,7 @@ fn parse_frontmatter(raw: &str) -> (serde_yaml::Value, String) {
     };
 
     let yaml_str = &rest[..end];
-    let body = rest[end + 3..]
-        .trim_start_matches('\n')
-        .trim_start_matches('\r');
+    let body = rest[end + 3..].trim_start_matches('\n').trim_start_matches('\r');
 
     let frontmatter = match serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
         Ok(v) => v,
@@ -1166,12 +1115,12 @@ pub async fn wiki_export_markdown(
     wiki_id: String,
     output_path: String,
 ) -> Result<ExportStats, String> {
-    let notes = axagent_core::repo::note::list_notes(state.harness.db(), &wiki_id)
+    let notes = axagent_dao::repo::note::list_notes(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let output_dir = std::path::Path::new(&output_path);
-    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    create_dir_all_blocking(output_dir.to_path_buf()).await.map_err(|e| e.to_string())?;
 
     let mut exported = 0usize;
     let mut failed = 0usize;
@@ -1182,7 +1131,7 @@ pub async fn wiki_export_markdown(
                 output_dir.to_path_buf()
             } else {
                 let d = output_dir.join(sanitize_filename(pt));
-                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                create_dir_all_blocking(d.clone()).await.map_err(|e| e.to_string())?;
                 d
             }
         } else {
@@ -1213,7 +1162,7 @@ pub async fn wiki_export_markdown(
 
         let file_content = format!("{}{}", frontmatter, note.content);
 
-        match std::fs::write(&full_path, &file_content) {
+        match write_file_blocking(full_path.clone(), file_content.into_bytes()).await {
             Ok(_) => exported += 1,
             Err(e) => {
                 tracing::warn!("Failed to write {}: {}", full_path.display(), e);
@@ -1231,20 +1180,18 @@ pub async fn wiki_export_html(
     wiki_id: String,
     output_path: String,
 ) -> Result<ExportStats, String> {
-    let notes = axagent_core::repo::note::list_notes(state.harness.db(), &wiki_id)
+    let notes = axagent_dao::repo::note::list_notes(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let output_dir = std::path::Path::new(&output_path);
-    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    create_dir_all_blocking(output_dir.to_path_buf()).await.map_err(|e| e.to_string())?;
 
     let mut exported = 0usize;
     let mut failed = 0usize;
 
-    let note_titles: std::collections::HashMap<String, String> = notes
-        .iter()
-        .map(|n| (n.title.clone(), sanitize_filename(&n.title)))
-        .collect();
+    let note_titles: std::collections::HashMap<String, String> =
+        notes.iter().map(|n| (n.title.clone(), sanitize_filename(&n.title))).collect();
 
     for note in &notes {
         let html_file_name = format!("{}.html", sanitize_filename(&note.title));
@@ -1282,7 +1229,7 @@ ul, ol {{ padding-left: 2em; }}
             html_body,
         );
 
-        match std::fs::write(&full_path, &html) {
+        match write_file_blocking(full_path.clone(), html.into_bytes()).await {
             Ok(_) => exported += 1,
             Err(e) => {
                 tracing::warn!("Failed to write {}: {}", full_path.display(), e);
@@ -1328,24 +1275,26 @@ li {{ padding: 4px 0; }}
         index_items,
     );
 
-    std::fs::write(&index_path, &index_html).map_err(|e| e.to_string())?;
+    write_file_blocking(index_path.clone(), index_html.into_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(ExportStats { exported, failed })
 }
 
 #[tauri::command]
-pub async fn wiki_note_export_pdf(
+pub async fn wiki_note_export_html(
     state: State<'_, AppState>,
     note_id: String,
     output_path: String,
 ) -> Result<String, String> {
-    let note = axagent_core::repo::note::get_note(state.harness.db(), &note_id)
+    let note = axagent_dao::repo::note::get_note(state.harness.db(), &note_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let output = std::path::Path::new(&output_path);
     if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        create_dir_all_blocking(parent.to_path_buf()).await.map_err(|e| e.to_string())?;
     }
 
     let html_body = markdown_to_simple_html(&note.content, &std::collections::HashMap::new());
@@ -1379,13 +1328,11 @@ ul, ol {{ padding-left: 2em; }}
         html_body,
     );
 
-    let html_output = if output.extension().map(|e| e == "pdf").unwrap_or(false) {
-        output.with_extension("html")
-    } else {
-        output.to_path_buf()
-    };
+    // 内容始终为 HTML，统一输出为 .html 文件（即便调用方传入 .pdf 后缀也改写为 .html，
+    // 本命令并不真正生成 PDF，避免名实不符）。
+    let html_output = output.with_extension("html");
 
-    std::fs::write(&html_output, &html).map_err(|e| e.to_string())?;
+    write_file_blocking(html_output.clone(), html.into_bytes()).await.map_err(|e| e.to_string())?;
 
     let html_path = html_output.to_string_lossy().to_string();
     let _ = open::that(&html_output);
@@ -1437,10 +1384,7 @@ fn escape_yaml_string(s: &str) -> String {
 }
 
 fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 fn extract_tags_from_note_content(content: &str) -> Vec<String> {

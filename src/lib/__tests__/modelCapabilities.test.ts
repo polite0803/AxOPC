@@ -40,6 +40,8 @@ const mockProvider = (
   ],
   keys: [],
   proxy_config: null,
+  tool_adaptation: null,
+  tool_adaptation_marker_prefix: null,
   custom_headers: null,
   icon: null,
   builtin_id: null,
@@ -63,8 +65,8 @@ describe("getEditableCapabilities", () => {
   });
 
   it("returns CHAT_MODEL_CAPABILITIES when type is null/undefined", () => {
-    expect(getEditableCapabilities(null)).toHaveLength(3);
-    expect(getEditableCapabilities(undefined)).toHaveLength(3);
+    expect(getEditableCapabilities(null)).toHaveLength(4);
+    expect(getEditableCapabilities(undefined)).toHaveLength(4);
   });
 });
 

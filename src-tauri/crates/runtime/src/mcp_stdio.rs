@@ -2,7 +2,7 @@
 
 //! MCP stdio transport implementation.
 //!
-//! **DEPRECATED**: 请使用 `axagent_core::mcp_client` 替代。
+//! **DEPRECATED**: 请使用 `axagent_mcp::mcp_client` 替代。
 //! 此模块将在后续版本中删除。
 //!
 //! 迁移计划:
@@ -26,12 +26,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
 use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
 use crate::mcp_lifecycle_hardened::{
     McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
+use axagent_runtime_core::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 
 #[cfg(test)]
 const MCP_INITIALIZE_TIMEOUT_MS: u64 = 200;
@@ -63,12 +63,7 @@ pub struct JsonRpcRequest<T = JsonValue> {
 impl<T> JsonRpcRequest<T> {
     #[must_use]
     pub fn new(id: JsonRpcId, method: impl Into<String>, params: Option<T>) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            id,
-            method: method.into(),
-            params,
-        }
+        Self { jsonrpc: "2.0".to_string(), id, method: method.into(), params }
     }
 }
 
@@ -268,65 +263,31 @@ pub struct McpToolDiscoveryReport {
 #[derive(Debug)]
 pub enum McpServerManagerError {
     Io(io::Error),
-    Transport {
-        server_name: String,
-        method: &'static str,
-        source: io::Error,
-    },
-    JsonRpc {
-        server_name: String,
-        method: &'static str,
-        error: JsonRpcError,
-    },
-    InvalidResponse {
-        server_name: String,
-        method: &'static str,
-        details: String,
-    },
-    Timeout {
-        server_name: String,
-        method: &'static str,
-        timeout_ms: u64,
-    },
-    UnknownTool {
-        qualified_name: String,
-    },
-    UnknownServer {
-        server_name: String,
-    },
+    Transport { server_name: String, method: &'static str, source: io::Error },
+    JsonRpc { server_name: String, method: &'static str, error: JsonRpcError },
+    InvalidResponse { server_name: String, method: &'static str, details: String },
+    Timeout { server_name: String, method: &'static str, timeout_ms: u64 },
+    UnknownTool { qualified_name: String },
+    UnknownServer { server_name: String },
 }
 
 impl std::fmt::Display for McpServerManagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "{error}"),
-            Self::Transport {
-                server_name,
-                method,
-                source,
-            } => write!(f, "MCP server `{server_name}` transport failed during {method}: {source}"),
-            Self::JsonRpc {
-                server_name,
-                method,
-                error,
-            } => write!(
+            Self::Transport { server_name, method, source } => {
+                write!(f, "MCP server `{server_name}` transport failed during {method}: {source}")
+            },
+            Self::JsonRpc { server_name, method, error } => write!(
                 f,
                 "MCP server `{server_name}` returned JSON-RPC error for {method}: {} ({})",
                 error.message, error.code
             ),
-            Self::InvalidResponse {
-                server_name,
-                method,
-                details,
-            } => write!(
+            Self::InvalidResponse { server_name, method, details } => write!(
                 f,
                 "MCP server `{server_name}` returned invalid response for {method}: {details}"
             ),
-            Self::Timeout {
-                server_name,
-                method,
-                timeout_ms,
-            } => write!(
+            Self::Timeout { server_name, method, timeout_ms } => write!(
                 f,
                 "MCP server `{server_name}` timed out after {timeout_ms} ms while handling {method}"
             ),
@@ -393,38 +354,22 @@ impl McpServerManagerError {
     fn error_context(&self) -> BTreeMap<String, String> {
         match self {
             Self::Io(error) => BTreeMap::from([("kind".to_string(), error.kind().to_string())]),
-            Self::Transport {
-                server_name,
-                method,
-                source,
-            } => BTreeMap::from([
+            Self::Transport { server_name, method, source } => BTreeMap::from([
                 ("server".to_string(), server_name.clone()),
                 ("method".to_string(), (*method).to_string()),
                 ("io_kind".to_string(), source.kind().to_string()),
             ]),
-            Self::JsonRpc {
-                server_name,
-                method,
-                error,
-            } => BTreeMap::from([
+            Self::JsonRpc { server_name, method, error } => BTreeMap::from([
                 ("server".to_string(), server_name.clone()),
                 ("method".to_string(), (*method).to_string()),
                 ("jsonrpc_code".to_string(), error.code.to_string()),
             ]),
-            Self::InvalidResponse {
-                server_name,
-                method,
-                details,
-            } => BTreeMap::from([
+            Self::InvalidResponse { server_name, method, details } => BTreeMap::from([
                 ("server".to_string(), server_name.clone()),
                 ("method".to_string(), (*method).to_string()),
                 ("details".to_string(), details.clone()),
             ]),
-            Self::Timeout {
-                server_name,
-                method,
-                timeout_ms,
-            } => BTreeMap::from([
+            Self::Timeout { server_name, method, timeout_ms } => BTreeMap::from([
                 ("server".to_string(), server_name.clone()),
                 ("method".to_string(), (*method).to_string()),
                 ("timeout_ms".to_string(), timeout_ms.to_string()),
@@ -478,18 +423,14 @@ struct ManagedMcpServer {
 
 impl ManagedMcpServer {
     fn new(bootstrap: McpClientBootstrap) -> Self {
-        Self {
-            bootstrap,
-            process: None,
-            initialized: false,
-        }
+        Self { bootstrap, process: None, initialized: false }
     }
 }
 
 /// MCP stdio 服务器管理器。
 ///
 /// 管理 MCP 子进程的生命周期、工具发现和调用。
-/// 新代码应优先使用 `axagent_core::mcp_client::call_tool_unified` 等统一入口。
+/// 新代码应优先使用 `axagent_mcp::mcp_client::call_tool_unified` 等统一入口。
 #[derive(Debug)]
 pub struct McpServerManager {
     servers: BTreeMap<String, ManagedMcpServer>,
@@ -608,21 +549,14 @@ impl McpServerManager {
                     failure.recoverable,
                 ),
             })
-            .chain(
-                self.unsupported_servers
-                    .iter()
-                    .map(unsupported_server_failed_server),
-            )
+            .chain(self.unsupported_servers.iter().map(unsupported_server_failed_server))
             .collect::<Vec<_>>();
         let degraded_startup = (!working_servers.is_empty() && !degraded_failed_servers.is_empty())
             .then(|| {
                 McpDegradedReport::new(
                     working_servers,
                     degraded_failed_servers,
-                    discovered_tools
-                        .iter()
-                        .map(|tool| tool.qualified_name.clone())
-                        .collect(),
+                    discovered_tools.iter().map(|tool| tool.qualified_name.clone()).collect(),
                     Vec::new(),
                 )
             });
@@ -640,43 +574,33 @@ impl McpServerManager {
         qualified_tool_name: &str,
         arguments: Option<JsonValue>,
     ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
-        let route = self
-            .tool_index
-            .get(qualified_tool_name)
-            .cloned()
-            .ok_or_else(|| McpServerManagerError::UnknownTool {
-                qualified_name: qualified_tool_name.to_string(),
-            })?;
+        let route = self.tool_index.get(qualified_tool_name).cloned().ok_or_else(|| {
+            McpServerManagerError::UnknownTool { qualified_name: qualified_tool_name.to_string() }
+        })?;
 
         let timeout_ms = self.tool_call_timeout_ms(&route.server_name)?;
 
         self.ensure_server_ready(&route.server_name).await?;
         let request_id = self.take_request_id();
-        let response =
-            {
-                let server = self.server_mut(&route.server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: route.server_name.clone(),
-                        method: "tools/call",
-                        details: "server process missing after initialization".to_string(),
-                    }
+        let response = {
+            let server = self.server_mut(&route.server_name)?;
+            let process =
+                server.process.as_mut().ok_or_else(|| McpServerManagerError::InvalidResponse {
+                    server_name: route.server_name.clone(),
+                    method: "tools/call",
+                    details: "server process missing after initialization".to_string(),
                 })?;
-                Self::run_process_request(
-                    &route.server_name,
-                    "tools/call",
-                    timeout_ms,
-                    process.call_tool(
-                        request_id,
-                        McpToolCallParams {
-                            name: route.raw_name,
-                            arguments,
-                            meta: None,
-                        },
-                    ),
-                )
-                .await
-            };
+            Self::run_process_request(
+                &route.server_name,
+                "tools/call",
+                timeout_ms,
+                process.call_tool(
+                    request_id,
+                    McpToolCallParams { name: route.raw_name, arguments, meta: None },
+                ),
+            )
+            .await
+        };
 
         if let Err(error) = &response
             && Self::should_reset_server(error)
@@ -748,19 +672,16 @@ impl McpServerManager {
     }
 
     fn clear_routes_for_server(&mut self, server_name: &str) {
-        self.tool_index
-            .retain(|_, route| route.server_name != server_name);
+        self.tool_index.retain(|_, route| route.server_name != server_name);
     }
 
     fn server_mut(
         &mut self,
         server_name: &str,
     ) -> Result<&mut ManagedMcpServer, McpServerManagerError> {
-        self.servers
-            .get_mut(server_name)
-            .ok_or_else(|| McpServerManagerError::UnknownServer {
-                server_name: server_name.to_string(),
-            })
+        self.servers.get_mut(server_name).ok_or_else(|| McpServerManagerError::UnknownServer {
+            server_name: server_name.to_string(),
+        })
     }
 
     fn take_request_id(&mut self) -> JsonRpcId {
@@ -770,12 +691,9 @@ impl McpServerManager {
     }
 
     fn tool_call_timeout_ms(&self, server_name: &str) -> Result<u64, McpServerManagerError> {
-        let server =
-            self.servers
-                .get(server_name)
-                .ok_or_else(|| McpServerManagerError::UnknownServer {
-                    server_name: server_name.to_string(),
-                })?;
+        let server = self.servers.get(server_name).ok_or_else(|| {
+            McpServerManagerError::UnknownServer { server_name: server_name.to_string() }
+        })?;
         match &server.bootstrap.transport {
             McpClientTransport::Stdio(transport) => Ok(transport.resolved_tool_call_timeout_ms()),
             other => Err(McpServerManagerError::InvalidResponse {
@@ -842,9 +760,7 @@ impl McpServerManager {
                     MCP_LIST_TOOLS_TIMEOUT_MS,
                     process.list_tools(
                         request_id,
-                        Some(McpListToolsParams {
-                            cursor: cursor.clone(),
-                        }),
+                        Some(McpListToolsParams { cursor: cursor.clone() }),
                     ),
                 )
                 .await?
@@ -858,13 +774,11 @@ impl McpServerManager {
                 });
             }
 
-            let result = response
-                .result
-                .ok_or_else(|| McpServerManagerError::InvalidResponse {
-                    server_name: server_name.to_string(),
-                    method: "tools/list",
-                    details: "missing result payload".to_string(),
-                })?;
+            let result = response.result.ok_or_else(|| McpServerManagerError::InvalidResponse {
+                server_name: server_name.to_string(),
+                method: "tools/list",
+                details: "missing result payload".to_string(),
+            })?;
 
             for tool in result.tools {
                 let qualified_name = mcp_tool_name(server_name, &tool.name);
@@ -910,9 +824,7 @@ impl McpServerManager {
                     MCP_LIST_TOOLS_TIMEOUT_MS,
                     process.list_resources(
                         request_id,
-                        Some(McpListResourcesParams {
-                            cursor: cursor.clone(),
-                        }),
+                        Some(McpListResourcesParams { cursor: cursor.clone() }),
                     ),
                 )
                 .await?
@@ -926,13 +838,11 @@ impl McpServerManager {
                 });
             }
 
-            let result = response
-                .result
-                .ok_or_else(|| McpServerManagerError::InvalidResponse {
-                    server_name: server_name.to_string(),
-                    method: "resources/list",
-                    details: "missing result payload".to_string(),
-                })?;
+            let result = response.result.ok_or_else(|| McpServerManagerError::InvalidResponse {
+                server_name: server_name.to_string(),
+                method: "resources/list",
+                details: "missing result payload".to_string(),
+            })?;
 
             resources.extend(result.resources);
 
@@ -942,10 +852,7 @@ impl McpServerManager {
             }
         }
 
-        Ok(McpListResourcesResult {
-            resources,
-            next_cursor: None,
-        })
+        Ok(McpListResourcesResult { resources, next_cursor: None })
     }
 
     async fn read_resource_once(
@@ -956,29 +863,22 @@ impl McpServerManager {
         self.ensure_server_ready(server_name).await?;
 
         let request_id = self.take_request_id();
-        let response =
-            {
-                let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: server_name.to_string(),
-                        method: "resources/read",
-                        details: "server process missing after initialization".to_string(),
-                    }
+        let response = {
+            let server = self.server_mut(server_name)?;
+            let process =
+                server.process.as_mut().ok_or_else(|| McpServerManagerError::InvalidResponse {
+                    server_name: server_name.to_string(),
+                    method: "resources/read",
+                    details: "server process missing after initialization".to_string(),
                 })?;
-                Self::run_process_request(
-                    server_name,
-                    "resources/read",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
-                    process.read_resource(
-                        request_id,
-                        McpReadResourceParams {
-                            uri: uri.to_string(),
-                        },
-                    ),
-                )
-                .await?
-            };
+            Self::run_process_request(
+                server_name,
+                "resources/read",
+                MCP_LIST_TOOLS_TIMEOUT_MS,
+                process.read_resource(request_id, McpReadResourceParams { uri: uri.to_string() }),
+            )
+            .await?
+        };
 
         if let Some(error) = response.error {
             return Err(McpServerManagerError::JsonRpc {
@@ -988,13 +888,11 @@ impl McpServerManager {
             });
         }
 
-        response
-            .result
-            .ok_or_else(|| McpServerManagerError::InvalidResponse {
-                server_name: server_name.to_string(),
-                method: "resources/read",
-                details: "missing result payload".to_string(),
-            })
+        response.result.ok_or_else(|| McpServerManagerError::InvalidResponse {
+            server_name: server_name.to_string(),
+            method: "resources/read",
+            details: "missing result payload".to_string(),
+        })
     }
 
     async fn reset_server(&mut self, server_name: &str) -> Result<(), McpServerManagerError> {
@@ -1068,13 +966,12 @@ impl McpServerManager {
 
         let mut attempts = 0;
         loop {
-            let needs_spawn = self
-                .servers
-                .get(server_name)
-                .map(|server| server.process.is_none())
-                .ok_or_else(|| McpServerManagerError::UnknownServer {
-                    server_name: server_name.to_string(),
-                })?;
+            let needs_spawn =
+                self.servers.get(server_name).map(|server| server.process.is_none()).ok_or_else(
+                    || McpServerManagerError::UnknownServer {
+                        server_name: server_name.to_string(),
+                    },
+                )?;
 
             if needs_spawn {
                 let server = self.server_mut(server_name)?;
@@ -1082,13 +979,12 @@ impl McpServerManager {
                 server.initialized = false;
             }
 
-            let needs_initialize = self
-                .servers
-                .get(server_name)
-                .map(|server| !server.initialized)
-                .ok_or_else(|| McpServerManagerError::UnknownServer {
-                    server_name: server_name.to_string(),
-                })?;
+            let needs_initialize =
+                self.servers.get(server_name).map(|server| !server.initialized).ok_or_else(
+                    || McpServerManagerError::UnknownServer {
+                        server_name: server_name.to_string(),
+                    },
+                )?;
 
             if !needs_initialize {
                 return Ok(());
@@ -1170,6 +1066,9 @@ impl McpStdioProcess {
             .stderr(Stdio::inherit());
         apply_env(&mut command, &transport.env);
 
+        // Windows: 隐藏控制台窗口
+        axagent_kit::utils::hide_window(command.as_std_mut());
+
         let mut child = command.spawn()?;
         let stdin = child
             .stdin
@@ -1180,11 +1079,7 @@ impl McpStdioProcess {
             .take()
             .ok_or_else(|| io::Error::other("stdio MCP process missing stdout pipe"))?;
 
-        Ok(Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        })
+        Ok(Self { child, stdin, stdout: BufReader::new(stdout) })
     }
 
     pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -1390,7 +1285,7 @@ impl Drop for McpStdioProcess {
     }
 }
 
-// DEPRECATED: 使用 axagent_core::mcp_client 替代
+// DEPRECATED: 使用 axagent_mcp::mcp_client 替代
 pub fn spawn_mcp_stdio_process(bootstrap: &McpClientBootstrap) -> io::Result<McpStdioProcess> {
     match &bootstrap.transport {
         McpClientTransport::Stdio(transport) => McpStdioProcess::spawn(transport),
@@ -1438,12 +1333,12 @@ mod tests {
     use serde_json::json;
     use tokio::runtime::Builder;
 
-    use crate::config::{
+    use crate::mcp::mcp_tool_name;
+    use crate::mcp_client::McpClientBootstrap;
+    use axagent_runtime_core::config::{
         ConfigSource, McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig,
         McpStdioServerConfig, McpWebSocketServerConfig, ScopedMcpServerConfig,
     };
-    use crate::mcp::mcp_tool_name;
-    use crate::mcp_client::McpClientBootstrap;
 
     use super::{
         JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpInitializeClientInfo, McpInitializeParams,
@@ -1456,10 +1351,7 @@ mod tests {
     /// 查找 MCP 测试服务器 Rust 二进制路径
     fn mcp_test_server_binary() -> PathBuf {
         let test_exe = std::env::current_exe().expect("current exe");
-        let target_dir = test_exe
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("target dir");
+        let target_dir = test_exe.parent().and_then(|p| p.parent()).expect("target dir");
         let exe_name = if cfg!(windows) {
             "mcp-test-server.exe"
         } else {
@@ -1577,10 +1469,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn spawns_stdio_process_and_round_trips_io() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_echo_script();
             let bootstrap = sample_bootstrap(&script_path);
@@ -1589,10 +1478,7 @@ mod tests {
             let ready = process.read_line().await.expect("read ready");
             assert_eq!(ready, "READY:secret-value\n");
 
-            process
-                .write_line("ping from client")
-                .await
-                .expect("write line");
+            process.write_line("ping from client").await.expect("write line");
 
             let echoed = process.read_line().await.expect("read echo");
             assert_eq!(echoed, "ECHO:ping from client\n");
@@ -1609,7 +1495,7 @@ mod tests {
     fn rejects_non_stdio_bootstrap() {
         let config = ScopedMcpServerConfig {
             scope: ConfigSource::Local,
-            config: McpServerConfig::Sdk(crate::config::McpSdkServerConfig {
+            config: McpServerConfig::Sdk(axagent_runtime_core::config::McpSdkServerConfig {
                 name: "sdk-server".to_string(),
             }),
         };
@@ -1621,10 +1507,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn round_trips_initialize_request_and_response_over_stdio_frames() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_jsonrpc_script();
             let transport = script_transport(&script_path);
@@ -1669,10 +1552,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn write_jsonrpc_request_emits_content_length_frame() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_jsonrpc_script();
             let transport = script_transport(&script_path);
@@ -1704,10 +1584,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn given_lowercase_content_length_when_initialize_then_response_parses() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_jsonrpc_script();
             let transport = script_transport_with_env(
@@ -1745,10 +1622,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn given_mismatched_response_id_when_initialize_then_invalid_data_is_returned() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_jsonrpc_script();
             let transport = script_transport_with_env(
@@ -1785,10 +1659,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn direct_spawn_uses_transport_env() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let transport = rust_stdio_transport(BTreeMap::from([(
                 "MCP_TEST_TOKEN".to_string(),
@@ -1805,19 +1676,13 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn lists_tools_calls_tool_and_reads_resources_over_jsonrpc() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_mcp_server_script();
             let transport = script_transport(&script_path);
             let mut process = McpStdioProcess::spawn(&transport).expect("spawn fake mcp server");
 
-            let tools = process
-                .list_tools(JsonRpcId::Number(2), None)
-                .await
-                .expect("list tools");
+            let tools = process.list_tools(JsonRpcId::Number(2), None).await.expect("list tools");
             assert_eq!(tools.error, None);
             assert_eq!(tools.id, JsonRpcId::Number(2));
             assert_eq!(
@@ -1853,20 +1718,15 @@ mod tests {
             let call_result = call.result.expect("tool result");
             assert_eq!(call_result.is_error, Some(false));
             assert!(
-                call_result
-                    .structured_content
-                    .as_ref()
-                    .is_some_and(|v| v["echoed"] == "hello")
+                call_result.structured_content.as_ref().is_some_and(|v| v["echoed"] == "hello")
             );
             assert_eq!(call_result.content.len(), 1);
             assert_eq!(call_result.content[0].kind, "text");
             let text_val = call_result.content[0].data.get("text");
             assert!(text_val.is_some_and(|v| v.as_str().is_some_and(|s| s.contains("hello"))));
 
-            let resources = process
-                .list_resources(JsonRpcId::Number(3), None)
-                .await
-                .expect("list resources");
+            let resources =
+                process.list_resources(JsonRpcId::Number(3), None).await.expect("list resources");
             let resources_result = resources.result.expect("resources result");
             assert_eq!(resources_result.resources.len(), 1);
             assert_eq!(resources_result.resources[0].uri, "file://guide.txt");
@@ -1875,9 +1735,7 @@ mod tests {
             let read = process
                 .read_resource(
                     JsonRpcId::Number(4),
-                    McpReadResourceParams {
-                        uri: "file://guide.txt".to_string(),
-                    },
+                    McpReadResourceParams { uri: "file://guide.txt".to_string() },
                 )
                 .await
                 .expect("read resource");
@@ -1903,10 +1761,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn surfaces_jsonrpc_errors_from_tool_calls() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_mcp_server_script();
             let transport = script_transport(&script_path);
@@ -1915,11 +1770,7 @@ mod tests {
             let response = process
                 .call_tool(
                     JsonRpcId::Number(9),
-                    McpToolCallParams {
-                        name: "fail".to_string(),
-                        arguments: None,
-                        meta: None,
-                    },
+                    McpToolCallParams { name: "fail".to_string(), arguments: None, meta: None },
                 )
                 .await
                 .expect("call tool with error response");
@@ -1938,10 +1789,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_discovers_tools_from_stdio_config() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -1969,10 +1817,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_routes_tool_calls_to_correct_server() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2020,10 +1865,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_times_out_slow_tool_calls() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2052,11 +1894,7 @@ mod tests {
                 .expect_err("slow tool call should time out");
 
             match error {
-                McpServerManagerError::Timeout {
-                    server_name,
-                    method,
-                    timeout_ms,
-                } => {
+                McpServerManagerError::Timeout { server_name, method, timeout_ms } => {
                     assert_eq!(server_name, "slow");
                     assert_eq!(method, "tools/call");
                     assert_eq!(timeout_ms, 25);
@@ -2073,10 +1911,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_surfaces_parse_errors_from_tool_calls() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_mcp_server_script();
             let servers = BTreeMap::from([(
@@ -2103,11 +1938,7 @@ mod tests {
                 .expect_err("invalid json should fail");
 
             match error {
-                McpServerManagerError::InvalidResponse {
-                    server_name,
-                    method,
-                    details,
-                } => {
+                McpServerManagerError::InvalidResponse { server_name, method, details } => {
                     assert_eq!(server_name, "broken");
                     assert_eq!(method, "tools/call");
                     assert!(
@@ -2126,10 +1957,7 @@ mod tests {
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeeds_after_reset()
     {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2152,11 +1980,7 @@ mod tests {
                 .expect_err("first call should fail after transport drops");
 
             match first_error {
-                McpServerManagerError::Transport {
-                    server_name,
-                    method,
-                    source,
-                } => {
+                McpServerManagerError::Transport { server_name, method, source } => {
                     assert_eq!(server_name, "alpha");
                     assert_eq!(method, "tools/call");
                     assert_eq!(source.kind(), ErrorKind::UnexpectedEof);
@@ -2191,10 +2015,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn given_initialize_hangs_once_when_discover_tools_then_manager_retries_and_succeeds() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2217,10 +2038,7 @@ mod tests {
             )]);
             let mut manager = McpServerManager::from_servers(&servers);
 
-            let tools = manager
-                .discover_tools()
-                .await
-                .expect("discover tools after retry");
+            let tools = manager.discover_tools().await.expect("discover tools after retry");
 
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].qualified_name, mcp_tool_name("alpha", "echo"));
@@ -2239,10 +2057,7 @@ mod tests {
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn given_tool_call_disconnects_once_when_calling_twice_then_manager_resets_and_next_call_succeeds()
      {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2272,11 +2087,7 @@ mod tests {
                 .expect_err("first tool call should fail when transport drops");
 
             match first_error {
-                McpServerManagerError::Transport {
-                    server_name,
-                    method,
-                    source,
-                } => {
+                McpServerManagerError::Transport { server_name, method, source } => {
                     assert_eq!(server_name, "alpha");
                     assert_eq!(method, "tools/call");
                     assert_eq!(source.kind(), ErrorKind::UnexpectedEof);
@@ -2318,10 +2129,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_lists_and_reads_resources_from_stdio_servers() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2332,17 +2140,12 @@ mod tests {
             )]);
             let mut manager = McpServerManager::from_servers(&servers);
 
-            let listed = manager
-                .list_resources("alpha")
-                .await
-                .expect("list resources");
+            let listed = manager.list_resources("alpha").await.expect("list resources");
             assert_eq!(listed.resources.len(), 1);
             assert_eq!(listed.resources[0].uri, "file://guide.txt");
 
-            let read = manager
-                .read_resource("alpha", "file://guide.txt")
-                .await
-                .expect("read resource");
+            let read =
+                manager.read_resource("alpha", "file://guide.txt").await.expect("read resource");
             assert_eq!(read.contents.len(), 1);
             assert_eq!(read.contents[0].text.as_deref(), Some("contents for file://guide.txt"));
 
@@ -2354,10 +2157,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_discovery_report_keeps_healthy_servers_when_one_server_fails() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2389,10 +2189,7 @@ mod tests {
             assert_eq!(report.failed_servers[0].phase, McpLifecyclePhase::InitializeHandshake);
             assert!(!report.failed_servers[0].recoverable);
             assert_eq!(
-                report.failed_servers[0]
-                    .context
-                    .get("method")
-                    .map(String::as_str),
+                report.failed_servers[0].context.get("method").map(String::as_str),
                 Some("initialize")
             );
             assert!(report.failed_servers[0].error.contains("initialize"));
@@ -2480,10 +2277,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_shutdown_terminates_spawned_children_and_is_idempotent() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2505,10 +2299,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_reuses_spawned_server_between_discovery_and_call() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");
@@ -2549,10 +2340,7 @@ mod tests {
     #[test]
     #[ignore = "MCP stdio tests spawn child processes, hang in CI"]
     fn manager_reports_unknown_qualified_tool_name() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(async {
             let script_path = write_manager_mcp_server_script();
             let root = script_path.parent().expect("script parent");

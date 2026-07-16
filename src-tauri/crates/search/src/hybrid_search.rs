@@ -56,10 +56,7 @@ pub struct HybridSearcher {
 
 impl HybridSearcher {
     pub fn new(db: DatabaseConnection) -> Self {
-        Self {
-            vector_store: VectorStore::new(db.clone()),
-            db,
-        }
+        Self { vector_store: VectorStore::new(db.clone()), db }
     }
 
     pub fn vector_store(&self) -> &VectorStore {
@@ -67,6 +64,12 @@ impl HybridSearcher {
     }
 
     pub async fn ensure_fts5_index(&self, collection_id: &str) -> Result<()> {
+        if self.db.get_database_backend() == DbBackend::Postgres {
+            // PostgreSQL 关键词检索由 VectorStore 的 content_tsv 生成列 + GIN 索引承担。
+            // 直接复用 VectorStore 同名方法创建/校验 GIN 索引（幂等）。
+            return self.vector_store.ensure_fts5_index(collection_id).await;
+        }
+
         let safe_name = sanitize_name_for_table(collection_id);
         let meta_table = format!("vec_{safe_name}_meta");
         let fts_table = format!("{meta_table}_fts");
@@ -139,9 +142,7 @@ impl HybridSearcher {
             .vector_store
             .search(collection_id, query_embedding.clone(), options.top_k * 3)
             .await?;
-        let bm25_results = self
-            .bm25_search(collection_id, query, options.top_k * 3)
-            .await?;
+        let bm25_results = self.bm25_search(collection_id, query, options.top_k * 3).await?;
 
         let combined = match options.fusion {
             FusionAlgorithm::Weighted => self.merge_results_weighted(
@@ -168,9 +169,7 @@ impl HybridSearcher {
             .collect();
 
         filtered.sort_by(|a, b| {
-            b.combined_score
-                .partial_cmp(&a.combined_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.combined_score.partial_cmp(&a.combined_score).unwrap_or(std::cmp::Ordering::Equal)
         });
 
         Ok(filtered)
@@ -182,6 +181,10 @@ impl HybridSearcher {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<Bm25Result>> {
+        if self.db.get_database_backend() == DbBackend::Postgres {
+            return self.bm25_search_pg(collection_id, query, top_k).await;
+        }
+
         let sanitized = sanitize_fts5_query(query);
         if sanitized.is_empty() {
             return Ok(vec![]);
@@ -221,13 +224,7 @@ impl HybridSearcher {
                         let bm25_raw: f64 = row.try_get("", "bm25_score").ok().unwrap_or(0.0);
                         let bm25_score = (-bm25_raw as f32).max(0.0);
 
-                        Some(Bm25Result {
-                            id,
-                            document_id,
-                            chunk_index,
-                            content,
-                            bm25_score,
-                        })
+                        Some(Bm25Result { id, document_id, chunk_index, content, bm25_score })
                     })
                     .collect();
 
@@ -235,13 +232,68 @@ impl HybridSearcher {
                     return Ok(results);
                 }
 
-                self.bm25_search_fallback(&meta_table, &sanitized, top_k)
-                    .await
+                self.bm25_search_fallback(&meta_table, &sanitized, top_k).await
             },
-            _ => {
-                self.bm25_search_fallback(&meta_table, &sanitized, top_k)
-                    .await
+            _ => self.bm25_search_fallback(&meta_table, &sanitized, top_k).await,
+        }
+    }
+
+    /// PostgreSQL keyword search: match against the `content_tsv` generated
+    /// column (`tsvector`) and rank with `ts_rank`. Falls back to substring
+    /// (`ILIKE`) matching when no tsvector hit is found.
+    async fn bm25_search_pg(
+        &self,
+        collection_id: &str,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<Bm25Result>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let safe_name = sanitize_name_for_table(collection_id);
+        let meta_table = format!("vec_{safe_name}_meta");
+
+        let sql = format!(
+            "SELECT m.id, m.document_id, m.chunk_index, m.content, \
+             ts_rank(m.content_tsv, query) AS bm25_score \
+             FROM {meta_table} m, plainto_tsquery('simple', $1) query \
+             WHERE m.content_tsv @@ query \
+             ORDER BY bm25_score DESC \
+             LIMIT $2"
+        );
+
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                &sql,
+                vec![trimmed.to_string().into(), (top_k as i64).into()],
+            ))
+            .await;
+
+        match rows {
+            Ok(rows) if !rows.is_empty() => {
+                let results: Vec<Bm25Result> = rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let id: String = row.try_get("", "id").ok()?;
+                        let document_id: String = row.try_get("", "document_id").ok()?;
+                        let chunk_index: i32 = row.try_get("", "chunk_index").ok()?;
+                        let content: String = row.try_get("", "content").ok()?;
+                        let rank: f64 = row.try_get("", "bm25_score").ok().unwrap_or(0.0);
+                        let bm25_score = rank as f32;
+                        Some(Bm25Result { id, document_id, chunk_index, content, bm25_score })
+                    })
+                    .collect();
+
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+                self.bm25_search_fallback_pg(&meta_table, trimmed, top_k).await
             },
+            _ => self.bm25_search_fallback_pg(&meta_table, trimmed, top_k).await,
         }
     }
 
@@ -251,15 +303,17 @@ impl HybridSearcher {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<Bm25Result>> {
+        if self.db.get_database_backend() == DbBackend::Postgres {
+            return self.bm25_search_fallback_pg(meta_table, query, top_k).await;
+        }
+
         let words: Vec<&str> = query.split_whitespace().take(8).collect();
         if words.is_empty() {
             return Ok(vec![]);
         }
 
-        let conditions: Vec<String> = words
-            .iter()
-            .map(|w| format!("content LIKE '%{}%'", w.replace('\'', "''")))
-            .collect();
+        let conditions: Vec<String> =
+            words.iter().map(|w| format!("content LIKE '%{}%'", w.replace('\'', "''"))).collect();
         let where_clause = conditions.join(" OR ");
 
         let sql = format!(
@@ -290,13 +344,59 @@ impl HybridSearcher {
                 let content: String = row.try_get("", "content").ok()?;
                 let bm25_score: f32 = row.try_get("", "bm25_score").ok()?;
 
-                Some(Bm25Result {
-                    id,
-                    document_id,
-                    chunk_index,
-                    content,
-                    bm25_score,
-                })
+                Some(Bm25Result { id, document_id, chunk_index, content, bm25_score })
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    /// PostgreSQL keyword fallback: substring (`ILIKE`) match when the tsvector
+    /// path yields nothing. Mirrors the SQLite `LIKE` fallback semantics.
+    async fn bm25_search_fallback_pg(
+        &self,
+        meta_table: &str,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<Bm25Result>> {
+        let words: Vec<&str> = query.split_whitespace().take(8).collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conditions: Vec<String> =
+            words.iter().map(|w| format!("content ILIKE '%{}%'", w.replace('\'', "''"))).collect();
+        let where_clause = conditions.join(" OR ");
+
+        let sql = format!(
+            "SELECT id, document_id, chunk_index, content, \
+             (CASE WHEN content ILIKE '%{}%' THEN 1.0 ELSE 0.3 END) as bm25_score \
+             FROM {meta_table} \
+             WHERE {where_clause} \
+             LIMIT $1",
+            words.first().unwrap_or(&"").replace('\'', "''")
+        );
+
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                &sql,
+                vec![(top_k as i64).into()],
+            ))
+            .await
+            .map_err(|e| AxAgentError::Provider(format!("BM25 fallback search failed: {}", e)))?;
+
+        let results: Vec<Bm25Result> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let id: String = row.try_get("", "id").ok()?;
+                let document_id: String = row.try_get("", "document_id").ok()?;
+                let chunk_index: i32 = row.try_get("", "chunk_index").ok()?;
+                let content: String = row.try_get("", "content").ok()?;
+                let bm25_score: f32 = row.try_get("", "bm25_score").ok()?;
+
+                Some(Bm25Result { id, document_id, chunk_index, content, bm25_score })
             })
             .collect();
 
@@ -362,16 +462,10 @@ impl HybridSearcher {
         let mut score_map: std::collections::HashMap<String, HybridSearchResult> =
             std::collections::HashMap::new();
 
-        let max_vector_distance = vector_results
-            .iter()
-            .map(|r| r.score)
-            .fold(0f32, f32::max)
-            .max(f32::EPSILON);
-        let max_bm25_score = bm25_results
-            .iter()
-            .map(|r| r.bm25_score)
-            .fold(0f32, f32::max)
-            .max(f32::EPSILON);
+        let max_vector_distance =
+            vector_results.iter().map(|r| r.score).fold(0f32, f32::max).max(f32::EPSILON);
+        let max_bm25_score =
+            bm25_results.iter().map(|r| r.bm25_score).fold(0f32, f32::max).max(f32::EPSILON);
 
         for vr in vector_results {
             let normalized_vector = 1.0 - (vr.score / max_vector_distance).clamp(0.0, 1.0);
@@ -441,10 +535,7 @@ struct Bm25Result {
 }
 
 fn sanitize_name_for_table(collection_id: &str) -> String {
-    collection_id
-        .chars()
-        .map(|c| if c == '-' { '_' } else { c })
-        .collect()
+    collection_id.chars().map(|c| if c == '-' { '_' } else { c }).collect()
 }
 
 fn sanitize_fts5_query(query: &str) -> String {
@@ -475,4 +566,82 @@ fn sanitize_fts5_query(query: &str) -> String {
     }
 
     tokens.join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hybrid_search_options_default_fusion_rrf() {
+        let opts = HybridSearchOptions::default();
+        assert_eq!(opts.fusion, FusionAlgorithm::Rrf);
+        assert!((opts.vector_weight - 0.7).abs() < f32::EPSILON);
+        assert!((opts.bm25_weight - 0.3).abs() < f32::EPSILON);
+        assert_eq!(opts.top_k, 10);
+        assert_eq!(opts.rrf_k, 60.0);
+    }
+
+    #[test]
+    fn test_hybrid_search_options_weighted_fusion() {
+        let opts = HybridSearchOptions {
+            fusion: FusionAlgorithm::Weighted,
+            vector_weight: 0.5,
+            bm25_weight: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(opts.fusion, FusionAlgorithm::Weighted);
+        assert!((opts.vector_weight - 0.5).abs() < f32::EPSILON);
+        assert!((opts.bm25_weight - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_hybrid_search_result_serialization() {
+        let result = HybridSearchResult {
+            id: "test-id".to_string(),
+            document_id: "doc-id".to_string(),
+            chunk_index: 3,
+            content: "test content".to_string(),
+            vector_score: Some(0.85),
+            bm25_score: Some(0.42),
+            combined_score: 0.65,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["id"], "test-id");
+        assert_eq!(json["chunk_index"], 3);
+        assert!((json["combined_score"].as_f64().unwrap() - 0.65).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_fusion_algorithm_serde() {
+        assert_eq!(serde_json::to_value(FusionAlgorithm::Rrf).unwrap(), "Rrf");
+        assert_eq!(serde_json::to_value(FusionAlgorithm::Weighted).unwrap(), "Weighted");
+    }
+
+    #[test]
+    fn test_fusion_algorithm_default_is_rrf() {
+        assert_eq!(FusionAlgorithm::default(), FusionAlgorithm::Rrf);
+    }
+
+    #[test]
+    fn test_sanitize_name_for_table() {
+        assert_eq!(sanitize_name_for_table("my-collection"), "my_collection");
+        assert_eq!(sanitize_name_for_table("simple"), "simple");
+        assert_eq!(sanitize_name_for_table("a-b-c"), "a_b_c");
+    }
+
+    #[test]
+    fn test_hybrid_search_result_default_combined() {
+        let result = HybridSearchResult {
+            id: "id".into(),
+            document_id: "doc".into(),
+            chunk_index: 0,
+            content: "".into(),
+            vector_score: None,
+            bm25_score: None,
+            combined_score: 0.0,
+        };
+        assert_eq!(result.combined_score, 0.0);
+        assert!(result.vector_score.is_none());
+    }
 }

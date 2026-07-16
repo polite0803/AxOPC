@@ -9,7 +9,7 @@
  */
 
 import { useSkillStore } from "@/stores";
-import { Alert, Badge, Button, List, Space, Tag, Typography } from "antd";
+import { Alert, Badge, Button, Space, Tag, Typography } from "antd";
 import { AlertTriangle, CheckCircle, RefreshCw, XCircle } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -48,17 +48,38 @@ export function SkillDependencyCheck() {
         const depInfo: DependencyInfo[] = [];
         let allSatisfied = true;
 
-        for (const [depName, versionConstraint] of Object.entries(deps)) {
-          const installed = installedNames.has(depName);
-          if (!installed) {
-            allSatisfied = false;
+        // 兼容两种依赖数据格式：
+        // 1) Record<string, string>（前端类型定义，{ name: version }）
+        // 2) Array<{ name, version_constraint, required }>（Rust 后端返回）
+        if (Array.isArray(deps)) {
+          for (const dep of deps) {
+            const depName = typeof dep === "string" ? dep : dep?.name ?? dep?.skill_name ?? String(dep);
+            const installed = installedNames.has(depName);
+            if (!installed) {
+              allSatisfied = false;
+            }
+            depInfo.push({
+              skillName: depName,
+              required: dep?.required ?? true,
+              installed,
+              versionConstraint: typeof dep === "object"
+                ? (dep.version_constraint ?? dep.versionConstraint)
+                : undefined,
+            });
           }
-          depInfo.push({
-            skillName: depName,
-            required: true,
-            installed,
-            versionConstraint,
-          });
+        } else {
+          for (const [depName, versionConstraint] of Object.entries(deps as Record<string, string>)) {
+            const installed = installedNames.has(depName);
+            if (!installed) {
+              allSatisfied = false;
+            }
+            depInfo.push({
+              skillName: depName,
+              required: true,
+              installed,
+              versionConstraint,
+            });
+          }
         }
 
         if (depInfo.length > 0) {
@@ -124,11 +145,9 @@ export function SkillDependencyCheck() {
             </span>
           }
           description={
-            <List
-              size="small"
-              dataSource={report.dependencies}
-              renderItem={(dep) => (
-                <List.Item style={{ padding: "2px 0", border: "none" }}>
+            <div className="divide-y divide-gray-100" style={{ marginTop: 4 }}>
+              {report.dependencies.map((dep) => (
+                <div key={dep.skillName} style={{ padding: "2px 0", border: "none" }}>
                   <Space size={4}>
                     {dep.installed
                       ? (
@@ -162,10 +181,9 @@ export function SkillDependencyCheck() {
                         : t("skill.deps.missing")}
                     />
                   </Space>
-                </List.Item>
-              )}
-              style={{ marginTop: 4 }}
-            />
+                </div>
+              ))}
+            </div>
           }
           style={{ marginBottom: 8 }}
         />

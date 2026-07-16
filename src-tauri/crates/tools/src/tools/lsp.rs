@@ -2,8 +2,9 @@
 
 //! LSPTool - 语言服务器协议集成（9种操作）
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::Value;
 use std::process::Command;
 
@@ -36,6 +37,11 @@ impl Tool for LSPTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::FileRead
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -47,10 +53,7 @@ impl Tool for LSPTool {
         let col = input["column"].as_u64().unwrap_or(0);
         let query = input["query"].as_str().unwrap_or("");
 
-        let ext = std::path::Path::new(fp)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = std::path::Path::new(fp).extension().and_then(|e| e.to_str()).unwrap_or("");
         let (lsp, _args) = match ext {
             "rs" => ("rust-analyzer", "lsp"),
             "go" => ("gopls", "serve"),
@@ -69,7 +72,9 @@ impl Tool for LSPTool {
             )));
         }
 
-        let available = Command::new(lsp).arg("--version").output().is_ok();
+        let mut cmd = Command::new(lsp);
+        hide_window(&mut cmd);
+        let available = cmd.arg("--version").output().is_ok();
         let status = if available { "✅" } else { "⚠️ 未安装" };
 
         // 根据操作类型返回不同结果

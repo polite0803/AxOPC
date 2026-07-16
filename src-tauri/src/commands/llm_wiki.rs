@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
+use crate::commands::spawn_guard::catch_unwind_logged;
 use axagent_agent::{
     ingest_pipeline, lint_checker, purpose_manager, query_engine, schema_manager, wiki_compiler,
 };
-use axagent_core::{entity::wiki_sync_queue, repo::wiki};
-use axagent_harness::types::{ProviderProxyConfig, ProviderType};
+use axagent_dao::repo::note_backlink_repository::DaoNoteBacklinkRepository;
+use axagent_dao::repo::note_repository::DaoNoteRepository;
+use axagent_dao::repo::wiki;
+use axagent_dao::repo::wiki_repository::DaoWikiRepository;
+use axagent_dao::repo::wiki_source_repository::DaoWikiSourceRepository;
+use axagent_entities::wiki_sync_queue;
+use axagent_harness::kit_bridge::KitMarkdownParser;
+use axagent_harness::repositories;
+use axagent_harness::types::ProviderType;
+use axagent_harness::wiki_dtos::{
+    NoteBacklinkRepository, NoteRepository, WikiRepository, WikiSourceRepository,
+};
 use axagent_harness::{ProviderAdapter, ProviderRequestContext, resolve_base_url_for_type};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
@@ -13,6 +24,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tauri::Emitter;
 use tauri::State;
 
 #[derive(Debug, Serialize)]
@@ -28,8 +40,8 @@ pub struct WikiOutput {
     pub updated_at: i64,
 }
 
-impl From<axagent_core::entity::wikis::Model> for WikiOutput {
-    fn from(m: axagent_core::entity::wikis::Model) -> Self {
+impl From<axagent_entities::wikis::Model> for WikiOutput {
+    fn from(m: axagent_entities::wikis::Model) -> Self {
         Self {
             id: m.id,
             name: m.name,
@@ -58,8 +70,8 @@ pub struct WikiOperationOutput {
     pub completed_at: Option<i64>,
 }
 
-impl From<axagent_core::entity::wiki_operations::Model> for WikiOperationOutput {
-    fn from(m: axagent_core::entity::wiki_operations::Model) -> Self {
+impl From<axagent_entities::wiki_operations::Model> for WikiOperationOutput {
+    fn from(m: axagent_entities::wiki_operations::Model) -> Self {
         Self {
             id: m.id,
             wiki_id: m.wiki_id,
@@ -77,8 +89,8 @@ impl From<axagent_core::entity::wiki_operations::Model> for WikiOperationOutput 
 
 #[tauri::command]
 pub async fn llm_wiki_list(state: State<'_, AppState>) -> Result<Vec<WikiOutput>, String> {
-    let wikis = axagent_core::entity::wikis::Entity::find()
-        .order_by(axagent_core::entity::wikis::Column::CreatedAt, sea_orm::Order::Desc)
+    let wikis = axagent_entities::wikis::Entity::find()
+        .order_by(axagent_entities::wikis::Column::CreatedAt, sea_orm::Order::Desc)
         .all(state.harness.db())
         .await
         .map_err(|e| e.to_string())?;
@@ -107,9 +119,8 @@ pub async fn llm_wiki_create(
         embedding_provider: input.embedding_provider,
     };
 
-    let model = wiki::create_wiki(state.harness.db(), wiki_input)
-        .await
-        .map_err(|e| e.to_string())?;
+    let model =
+        wiki::create_wiki(state.harness.db(), wiki_input).await.map_err(|e| e.to_string())?;
 
     Ok(WikiOutput {
         id: model.id,
@@ -129,9 +140,7 @@ pub async fn llm_wiki_delete(state: State<'_, AppState>, wiki_id: String) -> Res
     let collection_id = format!("wiki_{}", wiki_id);
     let _ = state.vector_store.delete_collection(&collection_id).await;
 
-    wiki::delete_wiki(state.harness.db(), &wiki_id)
-        .await
-        .map_err(|e| e.to_string())
+    wiki::delete_wiki(state.harness.db(), &wiki_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -139,18 +148,15 @@ pub async fn llm_wiki_operations_list(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<Vec<WikiOperationOutput>, String> {
-    let operations = axagent_core::entity::wiki_operations::Entity::find()
-        .filter(axagent_core::entity::wiki_operations::Column::WikiId.eq(&wiki_id))
-        .order_by(axagent_core::entity::wiki_operations::Column::CreatedAt, sea_orm::Order::Desc)
+    let operations = axagent_entities::wiki_operations::Entity::find()
+        .filter(axagent_entities::wiki_operations::Column::WikiId.eq(&wiki_id))
+        .order_by(axagent_entities::wiki_operations::Column::CreatedAt, sea_orm::Order::Desc)
         .limit(100)
         .all(state.harness.db())
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(operations
-        .into_iter()
-        .map(WikiOperationOutput::from)
-        .collect())
+    Ok(operations.into_iter().map(WikiOperationOutput::from).collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,8 +167,13 @@ pub struct IngestSourceInput {
     pub path: String,
     pub url: Option<String>,
     pub title: Option<String>,
+    /// 内联文本内容，提供后将直接作为源内容使用，不从文件系统读取
+    pub content: Option<String>,
 }
 
+// 注意：输出结构刻意保持 snake_case（无 rename_all）。前端 `src/types/llmWiki.ts`
+// 的 IngestResult/QueryResult/PageResult 依赖 snake_case 字段名，请勿添加
+// `#[serde(rename_all = "camelCase")]`，否则会破坏前后端契约。
 #[derive(Debug, Serialize)]
 pub struct IngestResultOutput {
     pub source_id: String,
@@ -172,10 +183,16 @@ pub struct IngestResultOutput {
 
 #[tauri::command]
 pub async fn llm_wiki_ingest(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: IngestSourceInput,
 ) -> Result<IngestResultOutput, String> {
-    let pipeline = ingest_pipeline::IngestPipeline::new(Arc::new(state.harness.db().clone()));
+    let db = Arc::new(state.harness.db().clone());
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(db.clone()));
+    let wiki_source_repo: Arc<dyn WikiSourceRepository> =
+        Arc::new(DaoWikiSourceRepository::new(db.clone()));
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(db));
+    let pipeline = ingest_pipeline::IngestPipeline::new(wiki_repo, wiki_source_repo, note_repo);
 
     let source = ingest_pipeline::IngestSource {
         source_type: match input.source_type.as_str() {
@@ -192,31 +209,32 @@ pub async fn llm_wiki_ingest(
         url: input.url,
         title: input.title,
         folder_context: None,
+        content: input.content,
     };
 
     let result = pipeline.ingest(&input.wiki_id, source).await?;
 
     if !result.generated_note_ids.is_empty() {
-        let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
+        let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
             .await
             .map_err(|e| e.to_string())?;
 
         if wiki.embedding_provider.is_some() {
-            let container = axagent_core::rag::KnowledgeContainer::from_wiki(&wiki);
+            let container = axagent_search::rag::KnowledgeContainer::from_wiki(&wiki);
             let db = state.harness.db().clone();
             let master_key = state.harness.master_key_owned();
             let vector_store = state.vector_store.clone();
             let wiki_id = input.wiki_id.clone();
             let note_ids = result.generated_note_ids.clone();
+            let app_for_emit = app.clone();
 
-            tokio::spawn(async move {
+            tokio::spawn(catch_unwind_logged("llm_wiki.ingest", async move {
                 for note_id in &note_ids {
-                    let note_result = axagent_core::repo::note::get_note(&db, note_id).await;
+                    let note_result = axagent_dao::repo::note::get_note(&db, note_id).await;
                     if let Ok(note) = note_result {
                         let collection_id = format!("wiki_{}", wiki_id);
-                        let _ = vector_store
-                            .delete_document_embeddings(&collection_id, note_id)
-                            .await;
+                        let _ =
+                            vector_store.delete_document_embeddings(&collection_id, note_id).await;
 
                         let index_result = crate::indexing::index_source(
                             &db,
@@ -230,12 +248,28 @@ pub async fn llm_wiki_ingest(
                         )
                         .await;
 
-                        if let Err(e) = &index_result {
-                            tracing::error!("Wiki ingest indexing failed for {}: {}", note_id, e);
-                        }
+                        let (success, error_msg) = match &index_result {
+                            Ok(_) => (true, None),
+                            Err(e) => {
+                                tracing::error!(
+                                    "Wiki ingest indexing failed for {}: {}",
+                                    note_id,
+                                    e
+                                );
+                                (false, Some(e.to_string()))
+                            },
+                        };
+                        let _ = app_for_emit.emit(
+                            "wiki-note-indexed",
+                            serde_json::json!({
+                                "noteId": note_id,
+                                "success": success,
+                                "error": error_msg,
+                            }),
+                        );
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -253,6 +287,7 @@ pub struct CompileInput {
     pub source_ids: Vec<String>,
 }
 
+// 输出结构刻意保持 snake_case（无 rename_all），前端类型依赖此契约，勿改。
 #[derive(Debug, Serialize)]
 pub struct CompileResultOutput {
     pub new_pages: Vec<CompiledPageOutput>,
@@ -260,6 +295,7 @@ pub struct CompileResultOutput {
     pub errors: Vec<String>,
 }
 
+// 输出结构刻意保持 snake_case（无 rename_all），前端类型依赖此契约，勿改。
 #[derive(Debug, Serialize)]
 pub struct CompiledPageOutput {
     pub title: String,
@@ -304,20 +340,18 @@ async fn build_llm_adapter(
 ) -> Result<(Arc<dyn ProviderAdapter>, ProviderRequestContext, String), String> {
     let (provider_id, model_id) = parse_embedding_provider(embedding_provider)?;
 
-    let provider = axagent_core::repo::provider::get_provider(db, &provider_id)
+    let provider = axagent_dao::repo::provider::get_provider(db, &provider_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let key = axagent_core::repo::provider::get_active_key(db, &provider_id)
+    let key = axagent_dao::repo::provider::get_active_key(db, &provider_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    let api_key = axagent_core::crypto::decrypt_key(&key.key_encrypted, master_key)
-        .map_err(|e| e.to_string())?;
+    let api_key =
+        axagent_crypto::decrypt_key(&key.key_encrypted, master_key).map_err(|e| e.to_string())?;
 
-    let settings = axagent_core::repo::settings::get_settings(db)
-        .await
-        .unwrap_or_default();
+    let settings = axagent_dao::repo::settings::get_settings(db).await.unwrap_or_default();
 
     let ctx = ProviderRequestContext {
         api_key,
@@ -325,11 +359,11 @@ async fn build_llm_adapter(
         provider_id: provider.id.clone(),
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path,
-        proxy_config: ProviderProxyConfig::resolve(&provider.proxy_config, &settings),
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        proxy_config: axagent_harness::types::provider_model::resolve_provider_proxy(
+            &provider.proxy_config,
+            &settings,
+        ),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -343,10 +377,11 @@ async fn build_llm_adapter(
 
 #[tauri::command]
 pub async fn llm_wiki_compile(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: CompileInput,
 ) -> Result<CompileResultOutput, String> {
-    let wiki_model = axagent_core::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
+    let wiki_model = axagent_dao::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -358,8 +393,16 @@ pub async fn llm_wiki_compile(
         build_llm_adapter(state.harness.db(), state.harness.master_key(), &embedding_provider)
             .await?;
 
-    let compiler =
-        wiki_compiler::WikiCompiler::new(Arc::new(state.harness.db().clone()), adapter, ctx, model);
+    let compiler = wiki_compiler::WikiCompiler::new(
+        repositories::note_repository(),
+        repositories::wiki_repository(),
+        repositories::wiki_page_repository(),
+        repositories::wiki_source_repository(),
+        repositories::wiki_operation_repository(),
+        adapter,
+        ctx,
+        model,
+    );
 
     let result = compiler.compile(&input.wiki_id, input.source_ids).await?;
 
@@ -371,23 +414,24 @@ pub async fn llm_wiki_compile(
         .collect();
 
     if !pages_to_index.is_empty() {
-        let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
+        let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
             .await
             .map_err(|e| e.to_string())?;
 
         if wiki.embedding_provider.is_some() {
-            let container = axagent_core::rag::KnowledgeContainer::from_wiki(&wiki);
+            let container = axagent_search::rag::KnowledgeContainer::from_wiki(&wiki);
             let db = state.harness.db().clone();
             let master_key = state.harness.master_key_owned();
             let vector_store = state.vector_store.clone();
             let wiki_id = input.wiki_id.clone();
+            let app_for_emit = app.clone();
 
-            tokio::spawn(async move {
+            tokio::spawn(catch_unwind_logged("llm_wiki.compile", async move {
                 for (title, content) in &pages_to_index {
-                    let note_result = axagent_core::entity::notes::Entity::find()
-                        .filter(axagent_core::entity::notes::Column::VaultId.eq(&wiki_id))
-                        .filter(axagent_core::entity::notes::Column::Title.eq(title))
-                        .filter(axagent_core::entity::notes::Column::IsDeleted.eq(0))
+                    let note_result = axagent_entities::notes::Entity::find()
+                        .filter(axagent_entities::notes::Column::VaultId.eq(&wiki_id))
+                        .filter(axagent_entities::notes::Column::Title.eq(title))
+                        .filter(axagent_entities::notes::Column::IsDeleted.eq(0))
                         .one(&db)
                         .await;
 
@@ -415,10 +459,26 @@ pub async fn llm_wiki_compile(
                                 note_model.id,
                                 e
                             );
+                            let _ = app_for_emit.emit(
+                                "wiki-note-indexed",
+                                serde_json::json!({
+                                    "noteId": note_model.id,
+                                    "success": false,
+                                    "error": e.to_string(),
+                                }),
+                            );
+                        } else {
+                            let _ = app_for_emit.emit(
+                                "wiki-note-indexed",
+                                serde_json::json!({
+                                    "noteId": note_model.id,
+                                    "success": true,
+                                }),
+                            );
                         }
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -456,12 +516,14 @@ pub struct QueryInput {
     pub offset: Option<usize>,
 }
 
+// 输出结构刻意保持 snake_case（无 rename_all），前端类型依赖此契约，勿改。
 #[derive(Debug, Serialize)]
 pub struct QueryResultOutput {
     pub pages: Vec<PageResultOutput>,
     pub total: usize,
 }
 
+// 输出结构刻意保持 snake_case（无 rename_all），前端类型依赖此契约，勿改。
 #[derive(Debug, Serialize)]
 pub struct PageResultOutput {
     pub note_id: String,
@@ -476,7 +538,7 @@ pub async fn llm_wiki_query(
     state: State<'_, AppState>,
     input: QueryInput,
 ) -> Result<QueryResultOutput, String> {
-    let wiki = axagent_core::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki(state.harness.db(), &input.wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -487,14 +549,18 @@ pub async fn llm_wiki_query(
         offset: input.offset.unwrap_or(0),
     };
 
-    let engine = query_engine::QueryEngine::new(Arc::new(state.harness.db().clone()));
+    let db = state.harness.db().clone();
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(Arc::new(db.clone())));
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(Arc::new(db.clone())));
+    let backlink_repo: Arc<dyn NoteBacklinkRepository> =
+        Arc::new(DaoNoteBacklinkRepository::new(Arc::new(db)));
+    let engine = query_engine::QueryEngine::new(note_repo, wiki_repo, backlink_repo);
 
     let result = if let Some(ref ep) = wiki.embedding_provider {
         match generate_query_embedding(&state, ep, &input.query, wiki.embedding_dimensions).await {
             Ok(embedding) => {
-                let vs = Arc::new(WikiVectorSearchAdapter {
-                    vector_store: state.vector_store.clone(),
-                });
+                let vs =
+                    Arc::new(WikiVectorSearchAdapter { vector_store: state.vector_store.clone() });
                 let engine = engine.with_vector_store(vs);
                 match engine.query_with_embedding(&ctx, &embedding).await {
                     Ok(r) => r,
@@ -543,7 +609,7 @@ async fn generate_query_embedding(
 ) -> Result<Vec<f32>, String> {
     let embed_fn = crate::indexing::ProviderEmbedFn;
     let dims = dimensions.map(|d| d as usize);
-    let embed_response = axagent_core::rag::AsyncEmbedFn::generate(
+    let embed_response = axagent_search::rag::AsyncEmbedFn::generate(
         &embed_fn,
         state.harness.db(),
         state.harness.master_key(),
@@ -562,7 +628,7 @@ async fn generate_query_embedding(
 }
 
 struct WikiVectorSearchAdapter {
-    vector_store: Arc<axagent_core::vector_store::VectorStore>,
+    vector_store: Arc<axagent_search::vector_store::VectorStore>,
 }
 
 #[async_trait::async_trait]
@@ -580,28 +646,41 @@ impl query_engine::VectorSearch for WikiVectorSearchAdapter {
             .await
             .map_err(|e| e.to_string())?;
 
-        Ok(results
-            .into_iter()
-            .map(|r| (r.document_id, r.score as f64))
-            .collect())
+        Ok(results.into_iter().map(|r| (r.document_id, r.score as f64)).collect())
     }
 }
 
 #[tauri::command]
 pub async fn llm_wiki_lint(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     note_id: String,
 ) -> Result<lint_checker::LintResult, String> {
-    let checker = lint_checker::LintChecker::new(Arc::new(state.harness.db().clone()));
+    let parser: Box<dyn KitMarkdownParser> =
+        Box::new(axagent_kit::markdown_parser::MarkdownParser::new());
+    let checker = lint_checker::LintChecker::new(
+        repositories::note_repository(),
+        repositories::wiki_repository(),
+        repositories::wiki_page_repository(),
+        repositories::note_backlink_repository(),
+        parser,
+    );
     checker.lint_note(&note_id).await
 }
 
 #[tauri::command]
 pub async fn llm_wiki_lint_update_score(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     note_id: String,
 ) -> Result<f64, String> {
-    let checker = lint_checker::LintChecker::new(Arc::new(state.harness.db().clone()));
+    let parser: Box<dyn KitMarkdownParser> =
+        Box::new(axagent_kit::markdown_parser::MarkdownParser::new());
+    let checker = lint_checker::LintChecker::new(
+        repositories::note_repository(),
+        repositories::wiki_repository(),
+        repositories::wiki_page_repository(),
+        repositories::note_backlink_repository(),
+        parser,
+    );
     checker.update_quality_score(&note_id).await
 }
 
@@ -610,11 +689,11 @@ pub async fn llm_wiki_get_schema(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<String, String> {
-    let manager = schema_manager::SchemaManager::new(Arc::new(state.harness.db().clone()));
-    manager
-        .get_current_schema(&wiki_id)
-        .await
-        .map_err(|e| e.to_string())
+    let db = state.harness.db().clone();
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(Arc::new(db.clone())));
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(Arc::new(db)));
+    let manager = schema_manager::SchemaManager::new(note_repo, wiki_repo);
+    manager.get_current_schema(&wiki_id).await.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -629,7 +708,10 @@ pub async fn llm_wiki_validate_frontmatter(
     state: State<'_, AppState>,
     input: ValidateFrontmatterInput,
 ) -> Result<Vec<String>, String> {
-    let manager = schema_manager::SchemaManager::new(Arc::new(state.harness.db().clone()));
+    let db = state.harness.db().clone();
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(Arc::new(db.clone())));
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(Arc::new(db)));
+    let manager = schema_manager::SchemaManager::new(note_repo, wiki_repo);
     manager
         .validate_frontmatter(&input.wiki_id, &input.frontmatter)
         .await
@@ -643,11 +725,11 @@ pub async fn llm_wiki_create_schema_version(
     version: String,
     description: Option<String>,
 ) -> Result<schema_manager::SchemaVersion, String> {
-    let manager = schema_manager::SchemaManager::new(Arc::new(state.harness.db().clone()));
-    manager
-        .create_schema_version(&wiki_id, &version, description)
-        .await
-        .map_err(|e| e.to_string())
+    let db = state.harness.db().clone();
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(Arc::new(db.clone())));
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(Arc::new(db)));
+    let manager = schema_manager::SchemaManager::new(note_repo, wiki_repo);
+    manager.create_schema_version(&wiki_id, &version, description).await.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,25 +744,19 @@ pub async fn llm_wiki_update_schema(
     state: State<'_, AppState>,
     input: UpdateSchemaInput,
 ) -> Result<(), String> {
-    let wiki = axagent_core::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let schema_path = std::path::PathBuf::from(&wiki.root_path).join("SCHEMA.md");
     if let Some(parent) = schema_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
     }
-    tokio::fs::write(&schema_path, &input.content)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::write(&schema_path, &input.content).await.map_err(|e| e.to_string())?;
 
     let mut am = wiki.into_active_model();
     am.updated_at = Set(chrono::Utc::now().timestamp());
-    am.update(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -690,15 +766,13 @@ pub async fn llm_wiki_delete_schema(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<(), String> {
-    let wiki = axagent_core::repo::wiki::get_wiki_model(state.harness.db(), &wiki_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki_model(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let schema_path = std::path::PathBuf::from(&wiki.root_path).join("SCHEMA.md");
     if schema_path.exists() {
-        tokio::fs::remove_file(&schema_path)
-            .await
-            .map_err(|e| e.to_string())?;
+        tokio::fs::remove_file(&schema_path).await.map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -706,20 +780,36 @@ pub async fn llm_wiki_delete_schema(
 
 #[tauri::command]
 pub async fn llm_wiki_lint_vault(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<Vec<lint_checker::LintResult>, String> {
-    let checker = lint_checker::LintChecker::new(Arc::new(state.harness.db().clone()));
+    let parser: Box<dyn KitMarkdownParser> =
+        Box::new(axagent_kit::markdown_parser::MarkdownParser::new());
+    let checker = lint_checker::LintChecker::new(
+        repositories::note_repository(),
+        repositories::wiki_repository(),
+        repositories::wiki_page_repository(),
+        repositories::note_backlink_repository(),
+        parser,
+    );
     checker.lint_vault(&wiki_id).await
 }
 
 #[tauri::command]
 pub async fn llm_wiki_auto_fix(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     wiki_id: String,
     note_id: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let checker = lint_checker::LintChecker::new(Arc::new(state.harness.db().clone()));
+    let parser: Box<dyn KitMarkdownParser> =
+        Box::new(axagent_kit::markdown_parser::MarkdownParser::new());
+    let checker = lint_checker::LintChecker::new(
+        repositories::note_repository(),
+        repositories::wiki_repository(),
+        repositories::wiki_page_repository(),
+        repositories::note_backlink_repository(),
+        parser,
+    );
     checker.auto_fix(&wiki_id, note_id.as_deref()).await
 }
 
@@ -729,7 +819,7 @@ pub async fn llm_wiki_ask(
     wiki_id: String,
     question: String,
 ) -> Result<String, String> {
-    let wiki_model = axagent_core::repo::wiki::get_wiki_model(state.harness.db(), &wiki_id)
+    let wiki_model = axagent_dao::repo::wiki::get_wiki_model(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -742,7 +832,12 @@ pub async fn llm_wiki_ask(
         build_llm_adapter(state.harness.db(), state.harness.master_key(), &embedding_provider)
             .await?;
 
-    let engine = query_engine::QueryEngine::new(Arc::new(state.harness.db().clone()))
+    let db = state.harness.db().clone();
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(Arc::new(db.clone())));
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(Arc::new(db.clone())));
+    let backlink_repo: Arc<dyn NoteBacklinkRepository> =
+        Arc::new(DaoNoteBacklinkRepository::new(Arc::new(db)));
+    let engine = query_engine::QueryEngine::new(note_repo, wiki_repo, backlink_repo)
         .with_llm(adapter, ctx, model);
 
     engine.ask(&wiki_id, &question).await
@@ -762,26 +857,34 @@ pub async fn write_base64_to_file(
     state: State<'_, AppState>,
     input: WriteBase64Input,
 ) -> Result<String, String> {
-    let wiki = axagent_core::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
+    let wiki = axagent_dao::repo::wiki::get_wiki_model(state.harness.db(), &input.wiki_id)
         .await
         .map_err(|e| e.to_string())?;
 
     let bytes = base64_decode(&input.base64_content)?;
 
     let raw_dir = std::path::PathBuf::from(&wiki.root_path).join("raw");
-    tokio::fs::create_dir_all(&raw_dir)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&raw_dir).await.map_err(|e| e.to_string())?;
+
+    if input.file_name.contains("..")
+        || input.file_name.contains('/')
+        || input.file_name.contains('\\')
+    {
+        return Err(format!("Invalid file name: {}", input.file_name));
+    }
 
     let file_path = raw_dir.join(&input.file_name);
-    tokio::fs::write(&file_path, &bytes)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::fs::write(&file_path, &bytes).await.map_err(|e| e.to_string())?;
 
     let _source_content =
         String::from_utf8(bytes).unwrap_or_else(|_| "[Binary content]".to_string());
 
-    let pipeline = ingest_pipeline::IngestPipeline::new(Arc::new(state.harness.db().clone()));
+    let db = Arc::new(state.harness.db().clone());
+    let wiki_repo: Arc<dyn WikiRepository> = Arc::new(DaoWikiRepository::new(db.clone()));
+    let wiki_source_repo: Arc<dyn WikiSourceRepository> =
+        Arc::new(DaoWikiSourceRepository::new(db.clone()));
+    let note_repo: Arc<dyn NoteRepository> = Arc::new(DaoNoteRepository::new(db));
+    let pipeline = ingest_pipeline::IngestPipeline::new(wiki_repo, wiki_source_repo, note_repo);
     let source = ingest_pipeline::IngestSource {
         source_type: match input.source_type.as_str() {
             "web" => ingest_pipeline::IngestSourceType::WebArticle,
@@ -794,6 +897,7 @@ pub async fn write_base64_to_file(
         url: None,
         title: Some(input.file_name.clone()),
         folder_context: None,
+        content: None,
     };
 
     let result = pipeline.ingest(&input.wiki_id, source).await?;
@@ -829,9 +933,7 @@ pub async fn wiki_sync_process_pending(
         let item_clone = item.clone();
         let mut am = item.into_active_model();
         am.status = Set("processing".to_string());
-        am.update(state.harness.db())
-            .await
-            .map_err(|e| e.to_string())?;
+        am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
 
         match process_sync_event(
             state.harness.db(),
@@ -845,9 +947,7 @@ pub async fn wiki_sync_process_pending(
                 let mut am = item_clone.clone().into_active_model();
                 am.status = Set("completed".to_string());
                 am.processed_at = Set(Some(chrono::Utc::now().timestamp()));
-                am.update(state.harness.db())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
                 processed += 1;
             },
             Err(e) => {
@@ -855,9 +955,7 @@ pub async fn wiki_sync_process_pending(
                 am.status = Set("failed".to_string());
                 am.error_message = Set(Some(e.to_string()));
                 am.retry_count = Set(item_clone.retry_count + 1);
-                am.update(state.harness.db())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
             },
         }
     }
@@ -930,9 +1028,7 @@ pub async fn wiki_sync_process(state: State<'_, AppState>, queue_id: i64) -> Res
     let model_clone = model.clone();
     let mut am = model.into_active_model();
     am.status = Set("processing".to_string());
-    am.update(state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
 
     let result = process_sync_event(
         state.harness.db(),
@@ -947,9 +1043,7 @@ pub async fn wiki_sync_process(state: State<'_, AppState>, queue_id: i64) -> Res
             let mut am = model_clone.clone().into_active_model();
             am.status = Set("completed".to_string());
             am.processed_at = Set(Some(chrono::Utc::now().timestamp()));
-            am.update(state.harness.db())
-                .await
-                .map_err(|e| e.to_string())?;
+            am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
             Ok(())
         },
         Err(e) => {
@@ -957,9 +1051,7 @@ pub async fn wiki_sync_process(state: State<'_, AppState>, queue_id: i64) -> Res
             am.status = Set("failed".to_string());
             am.error_message = Set(Some(e.to_string()));
             am.retry_count = Set(model_clone.retry_count + 1);
-            am.update(state.harness.db())
-                .await
-                .map_err(|e| e.to_string())?;
+            am.update(state.harness.db()).await.map_err(|e| e.to_string())?;
             Err(e.to_string())
         },
     }
@@ -968,15 +1060,15 @@ pub async fn wiki_sync_process(state: State<'_, AppState>, queue_id: i64) -> Res
 async fn process_sync_event(
     db: &sea_orm::DatabaseConnection,
     master_key: &[u8; 32],
-    vector_store: &axagent_core::vector_store::VectorStore,
+    vector_store: &axagent_search::vector_store::VectorStore,
     model: &wiki_sync_queue::Model,
-) -> Result<(), axagent_core::error::AxAgentError> {
+) -> Result<(), axagent_harness::core_error::AxAgentError> {
     match model.event_type.as_str() {
         "note_created" | "note_updated" => {
-            let note = axagent_core::repo::note::get_note(db, &model.target_id).await?;
+            let note = axagent_dao::repo::note::get_note(db, &model.target_id).await?;
 
-            let wiki = axagent_core::repo::wiki::get_wiki(db, &model.wiki_id).await?;
-            let container = axagent_core::rag::KnowledgeContainer::from_wiki(&wiki);
+            let wiki = axagent_dao::repo::wiki::get_wiki(db, &model.wiki_id).await?;
+            let container = axagent_search::rag::KnowledgeContainer::from_wiki(&wiki);
             match &container.embedding_provider {
                 Some(_) => {
                     tracing::info!(
@@ -1007,15 +1099,13 @@ async fn process_sync_event(
             }
         },
         "note_deleted" => {
-            let collection_id = axagent_core::rag::collection_id("wiki", &model.wiki_id);
+            let collection_id = axagent_search::rag::collection_id("wiki", &model.wiki_id);
             tracing::info!(
                 "Sync: removing note {} from vector store for wiki {}",
                 model.target_id,
                 model.wiki_id
             );
-            vector_store
-                .delete_document_embeddings(&collection_id, &model.target_id)
-                .await
+            vector_store.delete_document_embeddings(&collection_id, &model.target_id).await
         },
         "source_ingested" => {
             tracing::info!("Sync: source {} ingested for wiki {}", model.target_id, model.wiki_id);
@@ -1031,7 +1121,7 @@ async fn process_sync_event(
         },
         "wiki_deleted" => {
             tracing::info!("Sync: wiki {} deleted, cleaning up", model.wiki_id);
-            let collection_id = axagent_core::rag::collection_id("wiki", &model.wiki_id);
+            let collection_id = axagent_search::rag::collection_id("wiki", &model.wiki_id);
             vector_store.delete_collection(&collection_id).await
         },
         _ => {
@@ -1045,8 +1135,8 @@ async fn process_sync_event(
 pub async fn wiki_check_capacity(
     state: State<'_, AppState>,
     wiki_id: String,
-) -> Result<axagent_core::rag::CapacityCheckResult, String> {
-    axagent_core::rag::check_vault_rag_capacity(state.harness.db(), &wiki_id)
+) -> Result<axagent_search::rag::CapacityCheckResult, String> {
+    axagent_search::rag::check_vault_rag_capacity(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1055,8 +1145,8 @@ pub async fn wiki_check_capacity(
 pub async fn wiki_get_capacity_info(
     state: State<'_, AppState>,
     wiki_id: String,
-) -> Result<axagent_core::rag::VaultCapacityInfo, String> {
-    axagent_core::rag::get_vault_capacity_info(state.harness.db(), &wiki_id)
+) -> Result<axagent_search::rag::VaultCapacityInfo, String> {
+    axagent_search::rag::get_vault_capacity_info(state.harness.db(), &wiki_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1066,7 +1156,9 @@ pub async fn llm_wiki_get_purpose(
     state: State<'_, AppState>,
     wiki_id: String,
 ) -> Result<String, String> {
-    purpose_manager::PurposeManager::load(state.harness.db(), &wiki_id).await
+    let wiki_repo: Arc<dyn WikiRepository> =
+        Arc::new(DaoWikiRepository::new(Arc::new(state.harness.db().clone())));
+    purpose_manager::PurposeManager::load(&*wiki_repo, &wiki_id).await
 }
 
 #[tauri::command]
@@ -1075,5 +1167,7 @@ pub async fn llm_wiki_update_purpose(
     wiki_id: String,
     content: String,
 ) -> Result<(), String> {
-    purpose_manager::PurposeManager::save(state.harness.db(), &wiki_id, &content).await
+    let wiki_repo: Arc<dyn WikiRepository> =
+        Arc::new(DaoWikiRepository::new(Arc::new(state.harness.db().clone())));
+    purpose_manager::PurposeManager::save(&*wiki_repo, &wiki_id, &content).await
 }

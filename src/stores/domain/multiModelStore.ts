@@ -85,7 +85,9 @@ export const useMultiModelStore = create<MultiModelState>((set, get) => ({
 
     // Track ALL models (first + companions) in a unified counter
     setIsMultiModelActive(true);
-    setMultiModelTotalRemaining(companionModels.length);
+    // 只计算伴随模型（companion）数量，不包含首个模型。
+    // 首个模型通过正常流式通道处理，其完成不依赖 multiModelTotalRemaining。
+    setMultiModelTotalRemaining(companionModels.length - 1);
     setMultiModelFirstModelId(companionModels[0].model_id);
     set({ pendingCompanionModels: [...companionModels] });
 
@@ -289,6 +291,8 @@ export const useMultiModelStore = create<MultiModelState>((set, get) => ({
     await allDone;
 
     // All done — cleanup
+    // 先保存 multiModelDoneMessageIds，在清理前捕获所有伴随模型的完成消息 ID
+    const completedMessageIds = [...get().multiModelDoneMessageIds];
     setIsMultiModelActive(false);
     setMultiModelFirstModelId(null);
     set({ pendingCompanionModels: [], multiModelDoneMessageIds: [] });
@@ -378,16 +382,26 @@ export const useMultiModelStore = create<MultiModelState>((set, get) => ({
 
         if (displayVersion) {
           useConversationStore.setState((s) => {
-            let kept = false;
             return {
               messages: s.messages.reduce<typeof s.messages>((acc, m) => {
                 if (
                   m.parent_message_id === parentId
                   && m.role === "assistant"
                 ) {
-                  if (!kept) {
-                    acc.push({ ...displayVersion, is_active: true });
-                    kept = true;
+                  // Multi-model mode: keep ALL companion model outputs
+                  // All of them are useful for side-by-side comparison
+                  if (m.id === displayVersion.id) {
+                    acc.push({ ...m, is_active: true });
+                  } else if (
+                    completedMessageIds.includes(m.id)
+                    && m.provider_id
+                    && m.model_id
+                  ) {
+                    // All successfully completed multi-model variants are kept active
+                    acc.push({ ...m, is_active: true });
+                  } else {
+                    // Only deactivate old versions that are not part of the current run
+                    acc.push({ ...m, is_active: false });
                   }
                 } else {
                   acc.push(m);
@@ -409,7 +423,11 @@ export const useMultiModelStore = create<MultiModelState>((set, get) => ({
 // ─── 向后兼容：同步多模型状态到 conversationStore ───
 // 消费者组件通过 useConversationStore 读取 multiModelParentId 等字段，
 // 所以 multiModelStore 状态变化时需要同步写入 conversationStore。
+// 使用 re-entrancy guard 防止 conversationStore 写入 multiModelStore 形成无限循环。
+let _syncingToConversation = false;
+
 useMultiModelStore.subscribe((state, prev) => {
+  if (_syncingToConversation) { return; }
   const updates: Partial<
     Pick<
       ConversationState,
@@ -432,6 +450,8 @@ useMultiModelStore.subscribe((state, prev) => {
     updates.pendingPromptText = state.pendingPromptText;
   }
   if (Object.keys(updates).length > 0) {
+    _syncingToConversation = true;
     useConversationStore.setState(updates);
+    _syncingToConversation = false;
   }
 });

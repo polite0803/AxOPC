@@ -6,13 +6,12 @@
 
 pub mod browser_automation;
 pub mod command_validator;
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "computer-use")]
 pub mod computer_control;
-#[cfg(target_os = "android")]
+#[cfg(not(feature = "computer-use"))]
 pub mod computer_control;
 pub mod git_tools;
 pub mod html_cleaner;
-pub mod memory_forgetting;
 pub mod model_knowledge;
 pub mod operation_audit;
 pub mod output_processor;
@@ -28,16 +27,20 @@ pub mod token_counter;
 pub mod unified_config;
 pub mod utils;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(feature = "computer-use")]
 pub mod ui_automation;
-#[cfg(target_os = "android")]
+#[cfg(not(feature = "computer-use"))]
 pub mod ui_automation;
 
 pub mod billing;
+pub mod bridge_impls;
 pub mod markdown_parser;
 pub mod marketplace;
 pub mod marketplace_service;
-pub mod plan_compiler;
+pub mod permission;
+// plan_compiler 已上移至 axagent-harness（避免 agent 测试依赖 kit 实现层 crate）；
+// 此处保留 re-export 以维持 kit 外部 API 不变。
+pub use axagent_harness::plan_compiler;
 pub mod preset_templates;
 pub mod prompts;
 pub mod screen_vision;

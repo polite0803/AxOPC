@@ -202,9 +202,7 @@ async fn fetch_wechat_token(
     );
     let resp = client.get(&url).send().await.ok()?;
     let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("access_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    body.get("access_token").and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
 async fn poll_wechat_cs_messages(
@@ -295,7 +293,7 @@ impl axagent_harness::WeChatWebhookHandler for WeChatAdapter {
         use sha1::Digest;
         let mut hasher = sha1::Sha1::new();
         hasher.update(combined.as_bytes());
-        let digest = format!("{:x}", hasher.finalize());
+        let digest = hex::encode(hasher.finalize());
 
         if digest != signature.to_lowercase() {
             return Err("签名验证失败".to_string());

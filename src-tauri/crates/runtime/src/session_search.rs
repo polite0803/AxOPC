@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchResult {
+pub struct SessionMessageSearchResult {
     pub session_id: String,
     pub message_index: usize,
     pub content: String,
@@ -48,9 +48,7 @@ impl Default for SessionSearchEngine {
 
 impl SessionSearchEngine {
     pub fn new() -> Self {
-        Self {
-            cache: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self { cache: Arc::new(RwLock::new(HashMap::new())) }
     }
 
     pub async fn index_session(&self, session_id: &str, messages: Vec<IndexedMessage>) {
@@ -65,13 +63,10 @@ impl SessionSearchEngine {
             })
             .collect();
 
-        self.cache
-            .write()
-            .await
-            .insert(session_id.to_string(), entries);
+        self.cache.write().await.insert(session_id.to_string(), entries);
     }
 
-    pub async fn search(&self, query: &SearchQuery) -> Vec<SearchResult> {
+    pub async fn search(&self, query: &SearchQuery) -> Vec<SessionMessageSearchResult> {
         let cache = self.cache.read().await;
         let mut results = Vec::new();
 
@@ -107,7 +102,7 @@ impl SessionSearchEngine {
 
                     let snippet = Self::create_snippet(&entry.content, mat.start(), 80);
 
-                    results.push(SearchResult {
+                    results.push(SessionMessageSearchResult {
                         session_id: session_id.clone(),
                         message_index: entry.message_index,
                         content: snippet,
@@ -120,11 +115,7 @@ impl SessionSearchEngine {
             }
         }
 
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         results.truncate(query.limit);
         if query.offset > 0 {
             results = results.into_iter().skip(query.offset).collect();

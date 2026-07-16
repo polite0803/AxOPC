@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::AppState;
-use axagent_core::repo::agent_role;
+use axagent_dao::repo::agent_role;
 use axagent_harness::types::AgentRoleDef;
 use serde::Serialize;
 use std::fs;
@@ -46,10 +46,7 @@ pub async fn import_agent_roles(
         let entry = entry.map_err(|e| e.to_string())?;
         let file_path = entry.path();
 
-        if file_path
-            .extension()
-            .is_none_or(|e| e != "yaml" && e != "yml")
-        {
+        if file_path.extension().is_none_or(|e| e != "yaml" && e != "yml") {
             continue;
         }
 
@@ -64,6 +61,7 @@ pub async fn import_agent_roles(
                     role.description.as_deref(),
                     &role.system_prompt,
                     &role.default_tools,
+                    &role.active_domains,
                     role.max_concurrent as i32,
                     role.timeout_seconds as i64,
                     &role.source,
@@ -85,11 +83,7 @@ pub async fn import_agent_roles(
         }
     }
 
-    Ok(ImportAgentRolesResult {
-        imported,
-        skipped,
-        errors,
-    })
+    Ok(ImportAgentRolesResult { imported, skipped, errors })
 }
 
 /// 快速更新 AgentRole 的 system_prompt
@@ -100,17 +94,15 @@ pub async fn update_agent_role(
     system_prompt: String,
 ) -> Result<(), String> {
     use sea_orm::{ActiveModelTrait, EntityTrait, Set};
-    let row = axagent_core::entity::agent_roles::Entity::find_by_id(&id)
+    let row = axagent_entities::agent_roles::Entity::find_by_id(&id)
         .one(app_state.harness.db())
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Role {} not found", id))?;
-    let mut am: axagent_core::entity::agent_roles::ActiveModel = row.into();
+    let mut am: axagent_entities::agent_roles::ActiveModel = row.into();
     am.system_prompt = Set(system_prompt);
-    am.updated_at = Set(axagent_core::utils::now_ts());
-    am.update(app_state.harness.db())
-        .await
-        .map_err(|e| e.to_string())?;
+    am.updated_at = Set(axagent_kit::utils::now_ts());
+    am.update(app_state.harness.db()).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -126,9 +118,36 @@ pub async fn delete_agent_role(app_state: State<'_, AppState>, id: String) -> Re
         return Err("内置角色不可删除".to_string());
     }
 
-    agent_role::delete_agent_role(app_state.harness.db(), &id)
-        .await
-        .map_err(|e| e.to_string())
+    agent_role::delete_agent_role(app_state.harness.db(), &id).await.map_err(|e| e.to_string())
+}
+
+/// 保存（创建/更新）AgentRole — 前端角色编辑器的后端入口。
+#[tauri::command]
+pub async fn save_agent_role(
+    app_state: State<'_, AppState>,
+    id: String,
+    name: String,
+    description: Option<String>,
+    system_prompt: String,
+    active_domains: Vec<String>,
+    source: String,
+) -> Result<(), String> {
+    let default_tools: Vec<String> = Vec::new();
+    agent_role::upsert_agent_role(
+        app_state.harness.db(),
+        &id,
+        &name,
+        description.as_deref(),
+        &system_prompt,
+        &default_tools,
+        &active_domains,
+        3,
+        600,
+        &source,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 解析 Open Agent Spec YAML 文件，无 agent block 则返回 None
@@ -136,9 +155,7 @@ fn parse_open_agent_spec(yaml_str: &str) -> Result<AgentRoleDef, String> {
     let doc: serde_yaml::Value =
         serde_yaml::from_str(yaml_str).map_err(|e| format!("YAML parse error: {}", e))?;
 
-    let agent = doc
-        .get("agent")
-        .ok_or_else(|| "Missing 'agent' block".to_string())?;
+    let agent = doc.get("agent").ok_or_else(|| "Missing 'agent' block".to_string())?;
     let name = agent
         .get("name")
         .and_then(|v| v.as_str())
@@ -169,15 +186,9 @@ fn parse_open_agent_spec(yaml_str: &str) -> Result<AgentRoleDef, String> {
         })
         .unwrap_or_default();
 
-    let max_concurrent = doc
-        .get("max_concurrent")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3) as usize;
+    let max_concurrent = doc.get("max_concurrent").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
 
-    let timeout_seconds = doc
-        .get("timeout_seconds")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(600);
+    let timeout_seconds = doc.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(600);
 
     let description = agent
         .get("description")
@@ -185,7 +196,7 @@ fn parse_open_agent_spec(yaml_str: &str) -> Result<AgentRoleDef, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let now = axagent_core::utils::now_ts();
+    let now = axagent_kit::utils::now_ts();
 
     Ok(AgentRoleDef {
         id: role_id,
@@ -193,6 +204,7 @@ fn parse_open_agent_spec(yaml_str: &str) -> Result<AgentRoleDef, String> {
         description,
         system_prompt,
         default_tools: tools,
+        active_domains: Vec::new(),
         max_concurrent,
         timeout_seconds,
         source: "imported".to_string(),

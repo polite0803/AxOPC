@@ -148,8 +148,6 @@ impl FineTuneTrainer {
         let job = self.check_job_ready(job_id)?;
 
         let job_clone = job.clone();
-        let _dataset_id = job_clone.dataset_id.clone();
-        let _base_model = job_clone.base_model.clone();
         let config = job_clone.config.clone();
 
         // Phase 1: Preparing
@@ -172,7 +170,9 @@ impl FineTuneTrainer {
 
         // Initialize progress tracking
         {
-            let job = self.get_job_mut(job_id).unwrap();
+            let job = self
+                .get_job_mut(job_id)
+                .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
             job.progress.total_epochs = config.epochs;
             job.progress.total_steps = total_steps;
         }
@@ -206,7 +206,9 @@ impl FineTuneTrainer {
 
                 // Track learning rates
                 {
-                    let job = self.get_job_mut(job_id).unwrap();
+                    let job = self
+                        .get_job_mut(job_id)
+                        .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
                     job.metrics.learning_rates.push(lr);
                     job.metrics.train_loss.push(loss);
                 }
@@ -236,7 +238,9 @@ impl FineTuneTrainer {
                     let val_loss = loss * 1.05; // simulated val loss (slightly higher)
                     val_losses.push(val_loss);
                     {
-                        let job = self.get_job_mut(job_id).unwrap();
+                        let job = self
+                            .get_job_mut(job_id)
+                            .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
                         job.metrics.val_loss.push(val_loss);
                     }
                     self.notify_progress(
@@ -262,15 +266,17 @@ impl FineTuneTrainer {
             TrainingPhase::Completed,
         );
 
-        let output_path = output_dir.join("adapter_model.safetensors");
+        let output_path = output_dir.join("adapter_model.json");
         let output_path_str = output_path.to_string_lossy().to_string();
 
-        // Write adapter weights placeholder (real impl writes actual LoRA tensor)
+        // Write adapter metadata (real impl writes actual LoRA safetensors)
         self.export_adapter_placeholder(&output_path, &job_clone)?;
 
         // Record final metrics
         {
-            let job = self.get_job_mut(job_id).unwrap();
+            let job = self
+                .get_job_mut(job_id)
+                .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
             job.metrics.final_loss = Some(final_loss);
             job.metrics.best_loss = Some(best_loss);
         }
@@ -278,7 +284,7 @@ impl FineTuneTrainer {
         self.complete_job(job_id, output_path_str.clone())?;
 
         let adapter_info = LoRAAdapterInfo::from_training_job(
-            self.get_job(job_id).unwrap(),
+            self.get_job(job_id).ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?,
             output_path_str.clone(),
         );
 
@@ -432,10 +438,8 @@ impl FineTuneTrainer {
         // Phase 3: Download and export adapter weights
         self.transition(job_id, JobStatus::Validating)?;
 
-        let adapter_url = final_response
-            .get("adapter_url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+        let adapter_url =
+            final_response.get("adapter_url").and_then(|v| v.as_str()).ok_or_else(|| {
                 FineTuneError::ValidationError("response missing 'adapter_url'".into())
             })?;
 
@@ -448,30 +452,33 @@ impl FineTuneTrainer {
         Self::download_adapter(adapter_url, api_key, &output_path).await?;
 
         // Finalize
+        let final_loss = final_response
+            .get("final_loss")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(0.0);
         {
-            let job = self.get_job_mut(job_id).unwrap();
-            job.metrics.final_loss = Some(
-                final_response
-                    .get("final_loss")
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0),
-            );
+            let job = self
+                .get_job_mut(job_id)
+                .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
+            job.metrics.final_loss = Some(final_loss);
         }
 
         self.complete_job(job_id, output_path_str.clone())?;
 
         let adapter_info = LoRAAdapterInfo::from_training_job(
-            self.get_job(job_id).unwrap(),
+            self.get_job(job_id).ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?,
             output_path_str.clone(),
         );
+
+        let best_loss = final_loss; // external API only reports a single final loss
 
         Ok(TrainingResult {
             job_id: job_id.to_string(),
             output_lora_path: output_path_str,
-            final_loss: 0.0,
-            best_loss: 0.0,
-            train_loss_curve: vec![],
+            final_loss,
+            best_loss,
+            train_loss_curve: vec![final_loss], // external API gives single value
             val_loss_curve: vec![],
             adapter_info,
         })
@@ -480,9 +487,8 @@ impl FineTuneTrainer {
     // ── Private helpers ───────────────────────────────────────────────
 
     fn check_job_ready(&self, job_id: &str) -> Result<TrainingJob, FineTuneError> {
-        let job = self
-            .get_job(job_id)
-            .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
+        let job =
+            self.get_job(job_id).ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
         if job.status != JobStatus::Pending {
             return Err(FineTuneError::ValidationError(format!(
                 "Cannot start job in status {:?}",
@@ -493,9 +499,8 @@ impl FineTuneTrainer {
     }
 
     fn transition(&mut self, job_id: &str, status: JobStatus) -> Result<(), FineTuneError> {
-        let job = self
-            .get_job_mut(job_id)
-            .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
+        let job =
+            self.get_job_mut(job_id).ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
         job.status = status.clone();
         if status == JobStatus::Preparing {
             self.current_job = Some(job_id.to_string());
@@ -515,9 +520,8 @@ impl FineTuneTrainer {
         eta: u64,
         phase: TrainingPhase,
     ) -> Result<(), FineTuneError> {
-        let job = self
-            .get_job_mut(job_id)
-            .ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
+        let job =
+            self.get_job_mut(job_id).ok_or_else(|| FineTuneError::NotFound(job_id.to_string()))?;
         job.progress.current_epoch = epoch;
         job.progress.current_step = step;
         job.progress.loss = loss;
@@ -584,7 +588,7 @@ impl FineTuneTrainer {
         }
     }
 
-    /// Write a placeholder adapter file with metadata (real impl writes LoRA tensor bytes).
+    /// Write adapter metadata as JSON (real impl writes actual LoRA safetensors).
     fn export_adapter_placeholder(
         &self,
         path: &Path,
@@ -598,8 +602,8 @@ impl FineTuneTrainer {
             "target_modules": job.config.target_modules,
             "dataset_id": job.dataset_id,
             "training_job_id": job.id,
-            "format": "safetensors",
-            "note": "Placeholder — real training backend not configured. Replace with actual LoRA weights from candle/llama.cpp training pipeline."
+            "format": "json",
+            "note": "Placeholder — real training backend not configured. Replace with actual LoRA weights (.safetensors) from candle/llama.cpp training pipeline."
         });
 
         let json_str = serde_json::to_string_pretty(&metadata)
@@ -636,10 +640,8 @@ impl FineTuneTrainer {
             .await
             .map_err(|e| FineTuneError::ValidationError(format!("upload failed: {}", e)))?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
+        let body: serde_json::Value =
+            resp.json().await.map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
 
         Ok(body)
     }
@@ -671,10 +673,8 @@ impl FineTuneTrainer {
             .await
             .map_err(|e| FineTuneError::ValidationError(format!("create job failed: {}", e)))?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
+        let body: serde_json::Value =
+            resp.json().await.map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
 
         Ok(body)
     }
@@ -697,10 +697,8 @@ impl FineTuneTrainer {
                 .await
                 .map_err(|e| FineTuneError::ValidationError(format!("poll failed: {}", e)))?;
 
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
+            let body: serde_json::Value =
+                resp.json().await.map_err(|e| FineTuneError::SerializationError(e.to_string()))?;
 
             let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -843,17 +841,9 @@ impl FineTuneTrainer {
 
     pub fn get_training_stats(&self) -> TrainingStats {
         let total = self.jobs.len();
-        let completed = self
-            .jobs
-            .iter()
-            .filter(|j| j.status == JobStatus::Completed)
-            .count();
+        let completed = self.jobs.iter().filter(|j| j.status == JobStatus::Completed).count();
         let running = self.jobs.iter().filter(|j| j.is_running()).count();
-        let failed = self
-            .jobs
-            .iter()
-            .filter(|j| j.status == JobStatus::Failed)
-            .count();
+        let failed = self.jobs.iter().filter(|j| j.status == JobStatus::Failed).count();
 
         TrainingStats {
             total_jobs: total,
@@ -908,9 +898,10 @@ impl DatasetConverter {
                     {"role": "user", "content": &s.input},
                     {"role": "assistant", "content": &s.output}
                 ]);
-                serde_json::to_string(&messages).unwrap_or_default()
+                serde_json::to_string(&messages)
+                    .map_err(|e| FineTuneError::SerializationError(e.to_string()))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(samples.join("\n"))
     }
@@ -919,8 +910,11 @@ impl DatasetConverter {
         let lines: Vec<String> = dataset
             .samples
             .iter()
-            .map(|s| serde_json::to_string(s).unwrap_or_default())
-            .collect();
+            .map(|s| {
+                serde_json::to_string(s)
+                    .map_err(|e| FineTuneError::SerializationError(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(lines.join("\n"))
     }
@@ -989,12 +983,8 @@ mod tests {
         assert!(result.is_ok());
         let training_result = result.unwrap();
         assert_eq!(training_result.job_id, job.id);
-        assert!(
-            training_result
-                .output_lora_path
-                .contains("adapter_model.safetensors")
-        );
-        assert!(training_result.train_loss_curve.len() > 0);
+        assert!(training_result.output_lora_path.contains("adapter_model.json"));
+        assert!(!training_result.train_loss_curve.is_empty());
         let found = trainer.get_job(&job.id).unwrap();
         assert_eq!(found.status, JobStatus::Completed);
         assert!(found.metrics.final_loss.is_some());
@@ -1166,7 +1156,9 @@ mod tests {
             "Previous execution reflection: needs improvement\n\nImprove future responses."
         );
 
-        std::fs::remove_file(&tmp).ok();
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            tracing::warn!(path = %tmp.display(), error = %e, "Failed to clean up temp file");
+        }
     }
 
     #[test]
@@ -1175,7 +1167,7 @@ mod tests {
         let called = std::sync::Arc::new(std::sync::Mutex::new(false));
         let called_clone = called.clone();
         trainer.set_callback(Box::new(move |status| {
-            *called_clone.lock().unwrap() = true;
+            *called_clone.lock().expect("trainer lock") = true;
             if status.phase == TrainingPhase::Training {
                 assert!(status.loss > 0.0, "training loss should be positive");
             }
@@ -1184,6 +1176,9 @@ mod tests {
         let job =
             trainer.create_job("ds1".to_string(), "model1".to_string(), LoRAConfig::default());
         trainer.start_training(&job.id).unwrap();
-        assert!(*called.lock().unwrap(), "callback should have been called during training");
+        assert!(
+            *called.lock().expect("trainer lock"),
+            "callback should have been called during training"
+        );
     }
 }

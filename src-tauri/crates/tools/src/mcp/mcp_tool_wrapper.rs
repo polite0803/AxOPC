@@ -13,17 +13,9 @@ use serde_json::Value;
 /// MCP 传输方式
 #[derive(Debug, Clone)]
 pub enum McpTransportConfig {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        env: HashMap<String, String>,
-    },
-    Http {
-        endpoint: String,
-    },
-    Sse {
-        endpoint: String,
-    },
+    Stdio { command: String, args: Vec<String>, env: HashMap<String, String> },
+    Http { endpoint: String },
+    Sse { endpoint: String },
 }
 
 /// MCP 工具包装器 - 将远程 MCP 工具暴露为本地 Tool trait 实现
@@ -51,9 +43,13 @@ impl Tool for McpToolWrapper {
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
+        // 解析 OAuth 凭据（HTTP/SSE 传输需要）
+        let auth = axagent_mcp::mcp_client::resolve_oauth_header(Some(&self.server_id)).await;
+        let auth_ref = auth.as_deref();
+
         let result = match &self.transport {
             McpTransportConfig::Stdio { command, args, env } => {
-                axagent_core::mcp_client::call_tool_stdio_pooled(
+                axagent_mcp::mcp_client::call_tool_stdio_pooled(
                     command,
                     args,
                     env,
@@ -69,7 +65,7 @@ impl Tool for McpToolWrapper {
                 })?
             },
             McpTransportConfig::Http { endpoint } => {
-                axagent_core::mcp_client::call_tool_http(endpoint, &self.tool_name, input, None)
+                axagent_mcp::mcp_client::call_tool_http(endpoint, &self.tool_name, input, auth_ref)
                     .await
                     .map_err(|e| {
                         ToolError::execution_failed_for(
@@ -79,7 +75,7 @@ impl Tool for McpToolWrapper {
                     })?
             },
             McpTransportConfig::Sse { endpoint } => {
-                axagent_core::mcp_client::call_tool_sse(endpoint, &self.tool_name, input, None)
+                axagent_mcp::mcp_client::call_tool_sse(endpoint, &self.tool_name, input, auth_ref)
                     .await
                     .map_err(|e| {
                         ToolError::execution_failed_for(

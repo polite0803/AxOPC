@@ -150,25 +150,24 @@ impl RealtimeClient {
             *state = RealtimeConnectionState::Connecting;
         }
 
+        // NOTE: OpenAI Realtime API 要求通过 URL query 传递 API Key 进行 WebSocket 认证。
+        // 这是 API 设计约束，无法改用 Header。通过 redact 函数保护错误/日志中的 URL。
         let url = if let Some(ref api_key) = self.config.api_key {
             format!("{}?api_key={}", self.config.url, api_key)
         } else {
             self.config.url.clone()
         };
+        let safe_url = crate::redact_api_key_from_url(&url);
 
         let (ws_stream, _) = timeout(self.config.connect_timeout, connect_async(&url))
             .await
             .map_err(|_| RealtimeClientError::ConnectTimeout)?
-            .map_err(|e| RealtimeClientError::ConnectionFailed(e.to_string()))?;
+            .map_err(|e| RealtimeClientError::ConnectionFailed(format!("{safe_url}: {e}")))?;
 
         let (mut write, mut read) = ws_stream.split();
 
         let session_msg = RealtimeClientMessage::SessionCreate {
-            model: self
-                .config
-                .model
-                .clone()
-                .unwrap_or_else(|| "gpt-4o-realtime".to_string()),
+            model: self.config.model.clone().unwrap_or_else(|| "gpt-4o-realtime".to_string()),
         };
         let msg_json = serde_json::to_string(&session_msg)
             .map_err(|e| RealtimeClientError::SerializationError(e.to_string()))?;
@@ -288,9 +287,7 @@ impl RealtimeClient {
     }
 
     pub async fn send_audio(&self, audio_data: &str) -> Result<(), RealtimeClientError> {
-        let msg = RealtimeClientMessage::AudioAppend {
-            audio: audio_data.to_string(),
-        };
+        let msg = RealtimeClientMessage::AudioAppend { audio: audio_data.to_string() };
         self.send_message(msg).await
     }
 
@@ -426,9 +423,7 @@ impl RealtimeStreamHandler {
                         tracing::error!("Max reconnect attempts reached for RealtimeClient");
                         break;
                     }
-                    let delay = self
-                        .client
-                        .calculate_backoff_delay(attempts.saturating_sub(1));
+                    let delay = self.client.calculate_backoff_delay(attempts.saturating_sub(1));
                     tracing::info!(
                         "Connection lost, attempting reconnect in {:?} (attempt {}/{})",
                         delay,

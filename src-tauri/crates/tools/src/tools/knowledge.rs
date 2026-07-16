@@ -5,19 +5,11 @@
 //! 将 builtin_handlers 中的 list_knowledge_bases、search_knowledge、
 //! create_knowledge_entity/flow/interface、add_knowledge_document 迁移为 Tool trait。
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
-use axagent_core::entity::{
-    knowledge_documents, knowledge_entities, knowledge_flows, knowledge_interfaces,
-};
-use sea_orm::{ActiveModelTrait, Set};
 use serde_json::Value;
 
 // ── 辅助函数 ──
-
-fn sea_db() -> Result<std::sync::Arc<sea_orm::DatabaseConnection>, ToolError> {
-    crate::global_state::get_sea_db().ok_or_else(|| ToolError::execution_failed("数据库未初始化"))
-}
 
 fn db_path() -> Result<String, ToolError> {
     crate::global_state::get_db_path()
@@ -26,10 +18,6 @@ fn db_path() -> Result<String, ToolError> {
 
 fn generate_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-fn current_timestamp() -> i64 {
-    chrono::Utc::now().timestamp()
 }
 
 // ── ListKnowledgeBasesTool ─────────────────────────────────────────────────
@@ -55,6 +43,10 @@ impl Tool for ListKnowledgeBasesTool {
 
     fn category(&self) -> ToolCategory {
         ToolCategory::Knowledge
+    }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
     }
 
     fn is_concurrency_safe(&self) -> bool {
@@ -89,11 +81,7 @@ impl Tool for ListKnowledgeBasesTool {
         if rows.is_empty() {
             Ok(ToolResult::success("未找到知识库。请在 设置 > 知识库 中创建。"))
         } else {
-            Ok(ToolResult::success(format!(
-                "可用知识库 ({}):\n{}",
-                rows.len(),
-                rows.join("\n")
-            )))
+            Ok(ToolResult::success(format!("可用知识库 ({}):\n{}", rows.len(), rows.join("\n"))))
         }
     }
 }
@@ -138,22 +126,14 @@ impl Tool for SearchKnowledgeTool {
         ToolCategory::Knowledge
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let base_id = input
-            .get("base_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let query = input
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let top_k = input
-            .get("top_k")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(5);
+        let base_id = input.get("base_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let query = input.get("query").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let top_k = input.get("top_k").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(5);
 
         if query.is_empty() {
             return Ok(ToolResult::error("Error: query 参数是必需的"));
@@ -205,7 +185,7 @@ impl Tool for SearchKnowledgeTool {
         })?;
 
         let rows: Vec<String> = stmt
-            .query_map(rusqlite::params![like_pattern, top_k], |row| {
+            .query_map(rusqlite::params![like_pattern, top_k as i64], |row| {
                 let content: String = row.get(0)?;
                 Ok(content)
             })
@@ -266,15 +246,13 @@ impl Tool for CreateKnowledgeEntityTool {
         ToolCategory::Knowledge
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let kb_id = input
-            .get("knowledge_base_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let name = input
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let kb_id = input.get("knowledge_base_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let name = input.get("name").and_then(|v| v.as_str()).unwrap_or_default();
 
         if kb_id.is_empty() {
             return Ok(ToolResult::error("Error: knowledge_base_id 是必需的"));
@@ -283,44 +261,34 @@ impl Tool for CreateKnowledgeEntityTool {
             return Ok(ToolResult::error("Error: name 是必需的"));
         }
 
-        let db = sea_db()?;
-        let id = generate_uuid();
-        let now = current_timestamp();
-
-        let am = knowledge_entities::ActiveModel {
-            id: Set(id.clone()),
-            knowledge_base_id: Set(kb_id.to_string()),
-            name: Set(name.to_string()),
-            entity_type: Set(input
+        let repo = axagent_harness::repositories::knowledge_entity_repository();
+        let input = axagent_harness::repo_dtos::CreateKnowledgeEntityInput {
+            knowledge_base_id: kb_id.to_string(),
+            name: name.to_string(),
+            entity_type: input
                 .get("entity_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("entity")
-                .to_string()),
-            description: Set(input
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())),
-            source_path: Set(input
+                .to_string(),
+            description: input.get("description").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            source_path: input
                 .get("source_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
-                .to_string()),
-            source_language: Set(input
+                .to_string(),
+            source_language: input
                 .get("source_language")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())),
-            properties: Set(input.get("properties").cloned().unwrap_or(Value::Null)),
-            lifecycle: Set(input.get("lifecycle").cloned()),
-            behaviors: Set(input.get("behaviors").cloned()),
-            metadata: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
+                .map(|s| s.to_string()),
+            properties: input.get("properties").cloned().unwrap_or(Value::Null),
+            lifecycle: input.get("lifecycle").cloned(),
+            behaviors: input.get("behaviors").cloned(),
         };
 
-        match am.insert(db.as_ref()).await {
-            Ok(_) => Ok(ToolResult::success(format!(
+        match repo.insert_entity(input).await {
+            Ok(dto) => Ok(ToolResult::success(format!(
                 "已创建知识实体 '{}' (id: {}) 在知识库 '{}' 中",
-                name, id, kb_id
+                name, dto.id, kb_id
             ))),
             Err(e) => Ok(ToolResult::error(format!("创建知识实体失败: {}", e))),
         }
@@ -364,15 +332,13 @@ impl Tool for CreateKnowledgeFlowTool {
         ToolCategory::Knowledge
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let kb_id = input
-            .get("knowledge_base_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let name = input
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let kb_id = input.get("knowledge_base_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let name = input.get("name").and_then(|v| v.as_str()).unwrap_or_default();
 
         if kb_id.is_empty() {
             return Ok(ToolResult::error("Error: knowledge_base_id 是必需的"));
@@ -381,42 +347,32 @@ impl Tool for CreateKnowledgeFlowTool {
             return Ok(ToolResult::error("Error: name 是必需的"));
         }
 
-        let db = sea_db()?;
-        let id = generate_uuid();
-        let now = current_timestamp();
-
-        let am = knowledge_flows::ActiveModel {
-            id: Set(id.clone()),
-            knowledge_base_id: Set(kb_id.to_string()),
-            name: Set(name.to_string()),
-            flow_type: Set(input
+        let repo = axagent_harness::repositories::knowledge_flow_repository();
+        let flow_input = axagent_harness::repo_dtos::CreateKnowledgeFlowInput {
+            knowledge_base_id: kb_id.to_string(),
+            name: name.to_string(),
+            flow_type: input
                 .get("flow_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("process")
-                .to_string()),
-            description: Set(input
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())),
-            source_path: Set(input
+                .to_string(),
+            description: input.get("description").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            source_path: input
                 .get("source_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
-                .to_string()),
-            steps: Set(input.get("steps").cloned().unwrap_or(Value::Null)),
-            decision_points: Set(input.get("decision_points").cloned()),
-            error_handling: Set(input.get("error_handling").cloned()),
-            preconditions: Set(input.get("preconditions").cloned()),
-            postconditions: Set(input.get("postconditions").cloned()),
-            metadata: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
+                .to_string(),
+            steps: input.get("steps").cloned().unwrap_or(Value::Null),
+            decision_points: input.get("decision_points").cloned(),
+            error_handling: input.get("error_handling").cloned(),
+            preconditions: input.get("preconditions").cloned(),
+            postconditions: input.get("postconditions").cloned(),
         };
 
-        match am.insert(db.as_ref()).await {
-            Ok(_) => Ok(ToolResult::success(format!(
+        match repo.insert_flow(flow_input).await {
+            Ok(dto) => Ok(ToolResult::success(format!(
                 "已创建知识流程 '{}' (id: {}) 在知识库 '{}' 中",
-                name, id, kb_id
+                name, dto.id, kb_id
             ))),
             Err(e) => Ok(ToolResult::error(format!("创建知识流程失败: {}", e))),
         }
@@ -459,15 +415,13 @@ impl Tool for CreateKnowledgeInterfaceTool {
         ToolCategory::Knowledge
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let kb_id = input
-            .get("knowledge_base_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let name = input
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let kb_id = input.get("knowledge_base_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let name = input.get("name").and_then(|v| v.as_str()).unwrap_or_default();
 
         if kb_id.is_empty() {
             return Ok(ToolResult::error("Error: knowledge_base_id 是必需的"));
@@ -476,45 +430,34 @@ impl Tool for CreateKnowledgeInterfaceTool {
             return Ok(ToolResult::error("Error: name 是必需的"));
         }
 
-        let db = sea_db()?;
-        let id = generate_uuid();
-        let now = current_timestamp();
-
-        let am = knowledge_interfaces::ActiveModel {
-            id: Set(id.clone()),
-            knowledge_base_id: Set(kb_id.to_string()),
-            name: Set(name.to_string()),
-            interface_type: Set(input
+        let repo = axagent_harness::repositories::knowledge_interface_repository();
+        let if_input = axagent_harness::repo_dtos::CreateKnowledgeInterfaceInput {
+            knowledge_base_id: kb_id.to_string(),
+            name: name.to_string(),
+            interface_type: input
                 .get("interface_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("api")
-                .to_string()),
-            description: Set(input
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())),
-            source_path: Set(input
+                .to_string(),
+            description: input.get("description").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            source_path: input
                 .get("source_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
-                .to_string()),
-            input_schema: Set(input.get("input_schema").cloned().unwrap_or(Value::Null)),
-            output_schema: Set(input.get("output_schema").cloned().unwrap_or(Value::Null)),
-            error_codes: Set(input.get("error_codes").cloned()),
-            communication_pattern: Set(input
+                .to_string(),
+            input_schema: input.get("input_schema").cloned().unwrap_or(Value::Null),
+            output_schema: input.get("output_schema").cloned().unwrap_or(Value::Null),
+            error_codes: input.get("error_codes").cloned(),
+            communication_pattern: input
                 .get("communication_pattern")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())),
-            version: Set(None),
-            metadata: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
+                .map(|s| s.to_string()),
         };
 
-        match am.insert(db.as_ref()).await {
-            Ok(_) => Ok(ToolResult::success(format!(
+        match repo.insert_interface(if_input).await {
+            Ok(dto) => Ok(ToolResult::success(format!(
                 "已创建知识接口 '{}' (id: {}) 在知识库 '{}' 中",
-                name, id, kb_id
+                name, dto.id, kb_id
             ))),
             Err(e) => Ok(ToolResult::error(format!("创建知识接口失败: {}", e))),
         }
@@ -551,19 +494,14 @@ impl Tool for AddKnowledgeDocumentTool {
         ToolCategory::Knowledge
     }
 
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let kb_id = input
-            .get("knowledge_base_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let title = input
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let content = input
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let kb_id = input.get("knowledge_base_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let title = input.get("title").and_then(|v| v.as_str()).unwrap_or_default();
+        let content = input.get("content").and_then(|v| v.as_str()).unwrap_or_default();
 
         if kb_id.is_empty() {
             return Ok(ToolResult::error("Error: knowledge_base_id 是必需的"));
@@ -575,8 +513,6 @@ impl Tool for AddKnowledgeDocumentTool {
             return Ok(ToolResult::error("Error: content 是必需的"));
         }
 
-        let db = sea_db()?;
-
         let temp_dir = std::env::temp_dir();
         let doc_id = generate_uuid();
         let file_path = temp_dir.join(format!("kb_doc_{}.md", doc_id));
@@ -584,29 +520,22 @@ impl Tool for AddKnowledgeDocumentTool {
         std::fs::write(&file_path, content)
             .map_err(|e| ToolError::execution_failed(format!("写入临时文件失败: {}", e)))?;
 
-        let id = generate_uuid();
-        let now = current_timestamp();
         let file_path_str = file_path.to_string_lossy().to_string();
 
-        let am = knowledge_documents::ActiveModel {
-            id: Set(id.clone()),
-            knowledge_base_id: Set(kb_id.to_string()),
-            title: Set(title.to_string()),
-            source_path: Set(file_path_str),
-            mime_type: Set("text/markdown".to_string()),
-            size_bytes: Set(content.len() as i64),
-            indexing_status: Set("pending".to_string()),
-            doc_type: Set("markdown".to_string()),
-            index_error: Set(None),
-            source_conversation_id: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
+        let repo = axagent_harness::repositories::knowledge_document_repository();
+        let doc_input = axagent_harness::repo_dtos::CreateKnowledgeDocumentInput {
+            knowledge_base_id: kb_id.to_string(),
+            title: title.to_string(),
+            source_path: file_path_str,
+            mime_type: "text/markdown".to_string(),
+            size_bytes: content.len() as i64,
+            doc_type: "markdown".to_string(),
         };
 
-        match am.insert(db.as_ref()).await {
-            Ok(_) => Ok(ToolResult::success(format!(
+        match repo.insert_document(doc_input).await {
+            Ok(dto) => Ok(ToolResult::success(format!(
                 "已添加文档 '{}' (id: {}) 到知识库 '{}'",
-                title, id, kb_id
+                title, dto.id, kb_id
             ))),
             Err(e) => Ok(ToolResult::error(format!("添加知识文档失败: {}", e))),
         }

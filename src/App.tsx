@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { AgentEntryPoint } from "@/components/agent/AgentEntryPoint";
-import { AgentMiniPanel } from "@/components/agent/AgentMiniPanel";
-import { AgentPanel } from "@/components/agent/AgentPanel";
-import { BuddyWidget } from "@/components/chat/BuddyWidget";
 import { TabBar } from "@/components/chat/TabBar";
-import { HelpPanel } from "@/components/help/HelpPanel";
 import { AppInitializer } from "@/components/layout/AppInitializer";
 import { CommandPalette } from "@/components/layout/CommandPalette";
 import { ContentArea } from "@/components/layout/ContentArea";
@@ -16,10 +11,27 @@ import { GlobalStatusBar } from "@/components/layout/GlobalStatusBar";
 import { ModuleErrorBoundary } from "@/components/layout/ModuleErrorBoundary";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { TitleBar } from "@/components/layout/TitleBar";
-import { InteractiveTutorial } from "@/components/onboarding/InteractiveTutorial";
-import { WelcomeWizard } from "@/components/onboarding/WelcomeWizard";
 import { PageErrorBoundary } from "@/components/shared/ErrorBoundary";
-import { SkillPanels } from "@/components/skill/SkillPanels";
+
+// 非首屏核心组件改为 lazy，避免 dev 模式下 Vite 逐个编译阻塞首帧。
+// 这些组件仅在特定条件下渲染（onboarding/帮助/agent面板/skill浮动面板），
+// 不在首屏关键路径上，用 Suspense fallback={null} 包裹即可。
+const LazyAgentPanel = lazy(() => import("@/components/agent/AgentPanel").then((m) => ({ default: m.AgentPanel })));
+const LazyAgentEntryPoint = lazy(() =>
+  import("@/components/agent/AgentEntryPoint").then((m) => ({ default: m.AgentEntryPoint }))
+);
+const LazyAgentMiniPanel = lazy(() =>
+  import("@/components/agent/AgentMiniPanel").then((m) => ({ default: m.AgentMiniPanel }))
+);
+const LazyBuddyWidget = lazy(() => import("@/components/chat/BuddyWidget").then((m) => ({ default: m.BuddyWidget })));
+const LazyHelpPanel = lazy(() => import("@/components/help/HelpPanel").then((m) => ({ default: m.HelpPanel })));
+const LazyInteractiveTutorial = lazy(() =>
+  import("@/components/onboarding/InteractiveTutorial").then((m) => ({ default: m.InteractiveTutorial }))
+);
+const LazyWelcomeWizard = lazy(() =>
+  import("@/components/onboarding/WelcomeWizard").then((m) => ({ default: m.WelcomeWizard }))
+);
+const LazySkillPanels = lazy(() => import("@/components/skill/SkillPanels").then((m) => ({ default: m.SkillPanels })));
 import { FEATURE_FLAGS } from "@/constants/featureFlags";
 import { useCommandPalette } from "@/hooks/useCommandPalette";
 import { useGlobalOverlayScrollbars } from "@/hooks/useGlobalOverlayScrollbars";
@@ -28,27 +40,36 @@ import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { useResolvedDarkMode } from "@/hooks/useResolvedDarkMode";
 import { useResponsive } from "@/hooks/useResponsive";
 import { useUpdateChecker } from "@/hooks/useUpdateChecker";
+import { setDefaultNavigate } from "@/lib/actionRouter";
 import { invoke, isTauri, listen } from "@/lib/invoke";
-import { useAgentPanelStore, useSettingsStore, useStreamStore, useUIStore } from "@/stores";
+import { message, setMessageInstance } from "@/lib/toast";
+import { useAgentPanelStore, useSettingsStore, useSkillStore, useStreamStore, useUIStore } from "@/stores";
 import { useShadcnTheme } from "@/theme/shadcnTheme";
 import type { ThemePreset } from "@/theme/shadcnTheme";
+import type { SkillProposal } from "@/types";
 import { App as AntdApp, ConfigProvider, theme } from "antd";
+import type { Locale } from "antd/es/locale";
 import { setDefaultI18nMap } from "markstream-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
 import "./i18n";
-import antdArEG from "antd/locale/ar_EG";
-import antdDeDE from "antd/locale/de_DE";
-import antdEnUS from "antd/locale/en_US";
-import antdEsES from "antd/locale/es_ES";
-import antdFrFR from "antd/locale/fr_FR";
-import antdHiIN from "antd/locale/hi_IN";
-import antdJaJP from "antd/locale/ja_JP";
-import antdKoKR from "antd/locale/ko_KR";
-import antdRuRU from "antd/locale/ru_RU";
-import antdZhCN from "antd/locale/zh_CN";
-import antdZhTW from "antd/locale/zh_TW";
+
+// antd locale 懒加载：dev 模式不阻塞 10 个未使用的 locale 模块加载。
+// 仅在语言切换时动态 import 对应 locale。
+const LOCAL_MODULE_MAP: Record<string, () => Promise<Record<string, unknown>>> = {
+  zh_CN: () => import("antd/locale/zh_CN"),
+  zh_TW: () => import("antd/locale/zh_TW"),
+  en_US: () => import("antd/locale/en_US"),
+  ja_JP: () => import("antd/locale/ja_JP"),
+  ko_KR: () => import("antd/locale/ko_KR"),
+  de_DE: () => import("antd/locale/de_DE"),
+  fr_FR: () => import("antd/locale/fr_FR"),
+  es_ES: () => import("antd/locale/es_ES"),
+  ru_RU: () => import("antd/locale/ru_RU"),
+  hi_IN: () => import("antd/locale/hi_IN"),
+  ar_EG: () => import("antd/locale/ar_EG"),
+};
 
 const LazyQuickBarPage = lazy(() => import("@/pages/QuickBarPage").then((m) => ({ default: m.QuickBarPage })));
 
@@ -92,7 +113,7 @@ function GlobalStatusBarWrapper() {
 
 function GlobalTabBar() {
   const location = useLocation();
-  const isChatPage = location.pathname === "/" || location.pathname === "";
+  const isChatPage = location.pathname === "/chat" || location.pathname === "/" || location.pathname === "";
   if (!isChatPage) { return null; }
   return (
     <ModuleErrorBoundary moduleName="TabBar">
@@ -104,10 +125,18 @@ function GlobalTabBar() {
 function AppInner() {
   const { token } = useToken();
   const { t } = useTranslation();
-  const { modal } = AntdApp.useApp();
+  const { modal, message: antdMessage } = AntdApp.useApp();
+  // 将 App.useApp().message 注入全局 toast proxy，使非组件模块（store / 全局快捷键）也能使用上下文感知的 message
+  setMessageInstance(antdMessage);
   const location = useLocation();
   const navigate = useNavigate();
   const { open: cmdOpen, setOpen: setCmdOpen } = useCommandPalette();
+
+  // 注册全局默认导航器：供非 React 调用方（如技能生命周期钩子）通过 ActionRouter 导航
+  useEffect(() => {
+    setDefaultNavigate(navigate);
+  }, [navigate]);
+  const handleCloseCmdPalette = useCallback(() => setCmdOpen(false), [setCmdOpen]);
   const isInSettings = location.pathname === "/settings"
     || location.pathname.startsWith("/settings/");
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
@@ -140,7 +169,9 @@ function AppInner() {
             /* not a Tauri webview window */
           }
         },
-      );
+      ).catch(() => {
+        /* Tauri API not available in browser mode */
+      });
     }
   }, [navigate, isQuickBarWindow]);
 
@@ -156,7 +187,11 @@ function AppInner() {
       okText: t("desktop.closeConfirmOk"),
       cancelText: t("desktop.closeConfirmCancel"),
       okButtonProps: { danger: true },
-      onOk: () => invoke("force_quit"),
+      onOk: () => {
+        invoke("force_quit").catch((err) => {
+          console.error("Force quit failed:", err);
+        });
+      },
     });
   }, [modal, t]);
 
@@ -169,6 +204,27 @@ function AppInner() {
       unlisten.then((fn) => fn());
     };
   }, [handleCloseRequested]);
+
+  // 监听后端子技能提案事件，自动弹出通知
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    const unlisten = listen<SkillProposal>("skill-proposal", (event) => {
+      const proposal = event.payload;
+      // 将提案添加到 store，供 SkillsPage 的 SkillProposalPanel 展示
+      useSkillStore.getState().addSkillProposal(proposal);
+      // 弹出通知，点击跳转到技能页面
+      message.info({
+        content: t("app.newSkillProposal", { name: proposal.suggested_name }),
+        duration: 8,
+        onClick: () => navigate("/skills"),
+      });
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [navigate, t]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -251,7 +307,7 @@ function AppInner() {
                     />
                   }
                 >
-                  <PageErrorBoundary title="QuickBar">
+                  <PageErrorBoundary title={t("app.quickBar")}>
                     <LazyQuickBarPage />
                   </PageErrorBoundary>
                 </Suspense>
@@ -260,11 +316,13 @@ function AppInner() {
           )
           : (
             <>
-              <SkillPanels />
+              <Suspense fallback={null}>
+                <LazySkillPanels />
+              </Suspense>
               <ModuleErrorBoundary moduleName="TitleBar">
                 <TitleBar />
               </ModuleErrorBoundary>
-              <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+              <CommandPalette open={cmdOpen} onClose={handleCloseCmdPalette} />
               <GlobalCopyMenu />
               <ErrorNotificationToast />
               <div className="main-area">
@@ -290,17 +348,37 @@ function AppInner() {
                   </div>
                   <GlobalStatusBarWrapper />
                 </div>
-                {agentInTheLoopEnabled && <AgentPanel />}
+                {agentInTheLoopEnabled && (
+                  <Suspense fallback={null}>
+                    <LazyAgentPanel />
+                  </Suspense>
+                )}
               </div>
             </>
           )}
       </div>
-      <WelcomeWizard />
-      <InteractiveTutorial />
-      <HelpPanel />
-      <BuddyWidget />
-      {agentInTheLoopEnabled && isAgentMiniMode && <AgentMiniPanel />}
-      {agentInTheLoopEnabled && !isAgentMiniMode && <AgentEntryPoint />}
+      <Suspense fallback={null}>
+        <LazyWelcomeWizard />
+      </Suspense>
+      <Suspense fallback={null}>
+        <LazyInteractiveTutorial />
+      </Suspense>
+      <Suspense fallback={null}>
+        <LazyHelpPanel />
+      </Suspense>
+      <Suspense fallback={null}>
+        <LazyBuddyWidget />
+      </Suspense>
+      {agentInTheLoopEnabled && isAgentMiniMode && (
+        <Suspense fallback={null}>
+          <LazyAgentMiniPanel />
+        </Suspense>
+      )}
+      {agentInTheLoopEnabled && !isAgentMiniMode && (
+        <Suspense fallback={null}>
+          <LazyAgentEntryPoint />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -337,32 +415,17 @@ function AppRoot() {
     [],
   );
 
-  const staticLocaleMap = useMemo<Record<string, typeof antdZhCN>>(
-    () => ({
-      zh_CN: antdZhCN,
-      zh_TW: antdZhTW,
-      en_US: antdEnUS,
-      ja_JP: antdJaJP,
-      ko_KR: antdKoKR,
-      de_DE: antdDeDE,
-      fr_FR: antdFrFR,
-      es_ES: antdEsES,
-      ru_RU: antdRuRU,
-      hi_IN: antdHiIN,
-      ar_EG: antdArEG,
-    }),
-    [],
-  );
+  const [antdLocale, setAntdLocale] = useState<Locale | undefined>(undefined);
 
-  const antdLocale = useMemo(() => {
-    if (localeMap[language]) {
-      return staticLocaleMap[localeMap[language]] ?? antdZhCN;
+  // 动态加载当前语言的 antd locale（替代顶层导入所有 11 个 locale）
+  useEffect(() => {
+    const localeKey = localeMap[language] || (language?.startsWith("zh") ? "zh_CN" : "en_US");
+    if (localeKey in LOCAL_MODULE_MAP) {
+      LOCAL_MODULE_MAP[localeKey]()
+        .then((mod) => setAntdLocale((mod as unknown as { default: Locale }).default))
+        .catch(() => {});
     }
-    if (language?.startsWith("zh")) {
-      return antdZhCN;
-    }
-    return staticLocaleMap["en_US"];
-  }, [language, localeMap, staticLocaleMap]);
+  }, [language, localeMap]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = isDark ? "dark" : "light";
@@ -405,13 +468,17 @@ function AppRoot() {
   useEffect(() => {
     const root = document.documentElement;
     root.style.setProperty("--font-weight", String(fontWeight));
-    const resolvedFont = fontFamily
-      || "'Geist Variable', 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+    // 21th 预设时默认使用等宽字体，其他预设使用无衬线字体
+    const is21th = themePreset?.includes("21th") ?? false;
+    const defaultFont = is21th
+      ? "'Geist Mono', ui-monospace, monospace"
+      : "'Geist Variable', 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+    const resolvedFont = fontFamily || defaultFont;
     const resolvedCode = codeFontFamily || "'JetBrains Mono Variable', ui-monospace, monospace";
     root.style.setProperty("--font-family", resolvedFont);
     document.body.style.fontFamily = resolvedFont;
     root.style.setProperty("--code-font-family", resolvedCode);
-  }, [fontWeight, fontFamily, codeFontFamily]);
+  }, [fontWeight, fontFamily, codeFontFamily, themePreset]);
 
   const themeConfig = useShadcnTheme(
     isDark,

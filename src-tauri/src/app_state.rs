@@ -2,13 +2,17 @@
 
 use crate::commands::proactive::ProactiveService;
 use crate::semantic_cache::SemanticCache;
-use crate::state::{AgentState, GatewayState, InfraState, MemoryState, SkillState, TaskState};
-use axagent_core::cloud_storage::SyncEngine;
-use axagent_core::file_authorizer::FileAuthorizer;
+use crate::state::{
+    AgentState, GatewayState, InfraState, LearningEngineState, MemoryState, SkillState, TaskState,
+    ToolState,
+};
+use axagent_credential::CredentialManager;
 use axagent_plugins::PluginManager;
 use axagent_runtime::dashboard_registry::DashboardRegistry;
 use axagent_runtime::webhook_subscription::WebhookSubscriptionManager;
 use axagent_runtime_core::prompt_cache::PromptCache;
+use axagent_storage::cloud_storage::SyncEngine;
+use axagent_storage::file_authorizer::FileAuthorizer;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,6 +23,14 @@ use tokio_util::sync::CancellationToken;
 
 use std::path::PathBuf;
 use tokio::sync::RwLock as TokioRwLock;
+
+// Tree of Thoughts constants
+/// 剪枝阈值：低于此分数的节点在 BFS 遍历中被丢弃
+pub const TOT_DEFAULT_PRUNING_THRESHOLD: f64 = 0.3;
+/// 最大搜索深度（单位：ToT 层数）
+pub const TOT_DEFAULT_MAX_DEPTH: u32 = 5;
+/// 每层最大分支数
+pub const TOT_DEFAULT_MAX_BRANCHES: u32 = 3;
 
 // Tree of Thoughts types
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,9 +78,9 @@ impl Default for TotSession {
             current_node_id: None,
             root_node_id: None,
             traversal_strategy: "bfs".to_string(),
-            pruning_threshold: 0.3,
-            max_depth: 5,
-            max_branches: 3,
+            pruning_threshold: TOT_DEFAULT_PRUNING_THRESHOLD,
+            max_depth: TOT_DEFAULT_MAX_DEPTH,
+            max_branches: TOT_DEFAULT_MAX_BRANCHES,
         }
     }
 }
@@ -202,7 +214,7 @@ pub struct AppState {
     pub skill_watcher_shutdown: std::sync::OnceLock<Arc<AtomicBool>>,
     /// 优雅关闭信号，通知所有后台任务停止
     pub shutdown_token: CancellationToken,
-    pub vector_store: Arc<axagent_core::vector_store::VectorStore>,
+    pub vector_store: Arc<axagent_search::vector_store::VectorStore>,
     pub indexing_semaphore: Arc<tokio::sync::Semaphore>,
     pub stream_cancel_flags: Arc<DashMap<String, Arc<AtomicBool>>>,
     pub agent_permission_senders:
@@ -217,6 +229,8 @@ pub struct AppState {
     pub agent_cancel_tokens: Arc<DashMap<String, Arc<AtomicBool>>>,
     pub agent_paused: Arc<Mutex<std::collections::HashSet<String>>>,
     pub running_agents: Arc<tokio::sync::RwLock<std::collections::HashSet<String>>>,
+    /// 前端 SteerInput 指令队列。conversationId → Vec<instruction>
+    pub steer_queue: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     pub reflector: Arc<axagent_agent::Reflector>,
     // 以下字段从 std::sync::RwLock 改为 tokio::sync::RwLock
     // 原因：std::sync::RwLock 的 guard 是 !Send，在异步上下文中跨 await 持有会导致未定义行为
@@ -239,6 +253,7 @@ pub struct AppState {
     pub parallel_execution_service:
         Arc<tokio::sync::RwLock<axagent_trajectory::ParallelExecutionService>>,
     pub cron_job_store: Arc<axagent_runtime_core::CronJobStore>,
+    pub cron_scheduler: Arc<tokio::sync::RwLock<Option<Arc<axagent_runtime::cron::CronScheduler>>>>,
     pub platform_manager: Arc<axagent_runtime::message_gateway::platform_manager::PlatformManager>,
     pub platform_bridge: Arc<axagent_runtime::message_gateway::platform_bridge::PlatformBridge>,
     pub user_profile: Arc<TokioRwLock<axagent_trajectory::UserProfile>>,
@@ -259,10 +274,15 @@ pub struct AppState {
     // Browser client: use tokio::sync::Mutex to replace global static mut to avoid data race
     #[cfg(not(target_os = "android"))]
     pub browser_client:
-        Arc<tokio::sync::Mutex<Option<axagent_core::browser_automation::PlaywrightClient>>>,
+        Arc<tokio::sync::Mutex<Option<axagent_kit::browser_automation::PlaywrightClient>>>,
     #[cfg(target_os = "android")]
     pub browser_client: Arc<tokio::sync::Mutex<Option<()>>>,
     pub dream_consolidator: Arc<axagent_trajectory::DreamConsolidator>,
+    /// Smart Router：ML 成本感知路由器（启发式 + 历史统计 + 成本预算）
+    pub cost_aware_router: Arc<crate::smart_router::CostAwareRouter>,
+    /// Orchestrator 流式报告器（多 Agent 实时协作的 chunk 推送）
+    pub stream_reporter:
+        Arc<TokioRwLock<Option<Arc<dyn axagent_harness::streaming::AgentStreamReporter>>>>,
     pub text_grad_engine: Arc<tokio::sync::Mutex<axagent_trajectory::TextGradEngine>>,
     pub auto_tool_creator: Arc<tokio::sync::Mutex<axagent_trajectory::AutoToolCreator>>,
     pub intrinsic_motivation:
@@ -278,7 +298,11 @@ pub struct AppState {
     pub sync_engine: Option<Arc<SyncEngine>>,
     pub plugin_manager: Arc<tokio::sync::RwLock<PluginManager>>,
     pub file_authorizer: Arc<FileAuthorizer>,
+    pub credential_manager: Arc<CredentialManager>,
     pub session_share_manager: SessionShareStore,
+    /// PTY 伪终端管理器，管理所有终端会话（仅桌面端可用）
+    #[cfg(not(mobile))]
+    pub pty_manager: Arc<axagent_runtime::pty::PtyManager>,
 
     // ── Phase 3 P1 Task 3.1: domain decomposition ───────────────────────────
     // The six sub-state structs below provide a focused, composable view of
@@ -298,6 +322,8 @@ pub struct AppState {
     pub agent: AgentState,
     pub memory: MemoryState,
     pub skill: SkillState,
+    pub learning: LearningEngineState,
+    pub tool: ToolState,
 }
 
 impl Drop for AppState {

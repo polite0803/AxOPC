@@ -3,14 +3,25 @@
 use sea_orm::*;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use axagent_entities::backup_manifests;
 use axagent_harness::core_error::{AxAgentError, Result};
+use axagent_harness::path_vars::PathEncoder;
 use axagent_harness::types::BackupManifest;
 use axagent_harness::util_fns::current_rfc3339;
 use axagent_harness::util_fns::gen_id;
 
-fn model_to_manifest(m: backup_manifests::Model) -> BackupManifest {
+/// Global cleanup lock — prevents concurrent `cleanup_old_backups` from
+/// racing on list + delete. Uses a semaphore to allow one at a time since
+/// the operation is lightweight.
+static CLEANUP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn cleanup_lock() -> &'static tokio::sync::Mutex<()> {
+    CLEANUP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn model_to_manifest(m: backup_manifests::Model, encoder: &dyn PathEncoder) -> BackupManifest {
     BackupManifest {
         id: m.id,
         version: m.version,
@@ -19,10 +30,7 @@ fn model_to_manifest(m: backup_manifests::Model) -> BackupManifest {
         checksum: m.checksum,
         object_counts_json: m.object_counts_json,
         source_app_version: m.source_app_version,
-        file_path: m
-            .file_path
-            .as_ref()
-            .map(|p| axagent_storage::path_vars::decode_path(p)),
+        file_path: m.file_path.as_ref().map(|p| encoder.decode_path(p)),
         file_size: m.file_size,
     }
 }
@@ -48,6 +56,7 @@ pub async fn create_backup(
     db: &DatabaseConnection,
     format: &str,
     backup_dir: &Path,
+    encoder: &dyn PathEncoder,
 ) -> Result<BackupManifest> {
     ensure_backup_dir(backup_dir)?;
 
@@ -69,9 +78,7 @@ pub async fn create_backup(
         },
     }
 
-    let file_size = std::fs::metadata(&file_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
+    let file_size = std::fs::metadata(&file_path).map(|m| m.len() as i64).unwrap_or(0);
     let checksum = compute_file_checksum(&file_path)?;
 
     // Count objects for manifest
@@ -80,18 +87,18 @@ pub async fn create_backup(
     let am = backup_manifests::ActiveModel {
         id: Set(id.clone()),
         version: Set(format.to_string()),
+        created_at: Set(current_rfc3339()),
         encrypted: Set(0),
         checksum: Set(checksum),
         object_counts_json: Set(object_counts),
         source_app_version: Set(env!("CARGO_PKG_VERSION").to_string()),
-        file_path: Set(Some(axagent_storage::path_vars::encode_path(&file_path.to_string_lossy()))),
+        file_path: Set(Some(encoder.encode_path(&file_path.to_string_lossy()))),
         file_size: Set(file_size),
-        ..Default::default()
     };
 
     am.insert(db).await?;
 
-    get_backup(db, &id).await
+    get_backup(db, &id, encoder).await
 }
 
 /// Create a SQLite backup using VACUUM INTO
@@ -116,13 +123,24 @@ async fn create_sqlite_backup(db: &DatabaseConnection, dest: &Path) -> Result<()
 async fn create_json_backup(db: &DatabaseConnection, dest: &Path) -> Result<()> {
     use axagent_entities::*;
 
-    let conversations = conversations::Entity::find().all(db).await?;
-    let messages = messages::Entity::find().all(db).await?;
-    let providers = providers::Entity::find().all(db).await?;
-    let provider_keys = provider_keys::Entity::find().all(db).await?;
-    let models = models::Entity::find().all(db).await?;
-    let settings = settings::Entity::find().all(db).await?;
-    let gateway_keys = gateway_keys::Entity::find().all(db).await?;
+    // 在事务中读取以获得跨表一致性快照。SQLite serializable 隔离级别
+    // 保证读取期间的数据一致性，防止中间表写入造成的交叉引用不一致。
+    let txn = db.begin().await.map_err(|e| {
+        AxAgentError::Gateway(format!("Failed to start transaction for backup: {}", e))
+    })?;
+
+    let conversations = conversations::Entity::find().all(&txn).await?;
+    let messages = messages::Entity::find().all(&txn).await?;
+    let providers = providers::Entity::find().all(&txn).await?;
+    let provider_keys = provider_keys::Entity::find().all(&txn).await?;
+    let models = models::Entity::find().all(&txn).await?;
+    let settings = settings::Entity::find().all(&txn).await?;
+    let gateway_keys = gateway_keys::Entity::find().all(&txn).await?;
+
+    // 只读事务，释放锁即可
+    txn.rollback().await.map_err(|e| {
+        AxAgentError::Gateway(format!("Failed to rollback backup transaction: {}", e))
+    })?;
 
     let data = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -149,10 +167,10 @@ fn compute_file_checksum(path: &Path) -> Result<String> {
     let data = std::fs::read(path)
         .map_err(|e| AxAgentError::Gateway(format!("Failed to read file for checksum: {}", e)))?;
     let hash = Sha256::digest(&data);
-    Ok(format!("{:x}", hash))
+    Ok(hex::encode(hash))
 }
 
-async fn count_objects(db: &DatabaseConnection) -> Result<String> {
+pub async fn count_objects(db: &DatabaseConnection) -> Result<String> {
     use axagent_entities::*;
 
     let conv_count = conversations::Entity::find().count(db).await.unwrap_or(0);
@@ -167,26 +185,37 @@ async fn count_objects(db: &DatabaseConnection) -> Result<String> {
     Ok(counts.to_string())
 }
 
-pub async fn list_backups(db: &DatabaseConnection) -> Result<Vec<BackupManifest>> {
+pub async fn list_backups(
+    db: &DatabaseConnection,
+    encoder: &dyn PathEncoder,
+) -> Result<Vec<BackupManifest>> {
     let models = backup_manifests::Entity::find()
         .order_by_desc(backup_manifests::Column::CreatedAt)
         .all(db)
         .await?;
 
-    Ok(models.into_iter().map(model_to_manifest).collect())
+    Ok(models.into_iter().map(|m| model_to_manifest(m, encoder)).collect())
 }
 
-pub async fn get_backup(db: &DatabaseConnection, id: &str) -> Result<BackupManifest> {
+pub async fn get_backup(
+    db: &DatabaseConnection,
+    id: &str,
+    encoder: &dyn PathEncoder,
+) -> Result<BackupManifest> {
     let model = backup_manifests::Entity::find_by_id(id)
         .one(db)
         .await?
         .ok_or_else(|| AxAgentError::NotFound(format!("BackupManifest {}", id)))?;
 
-    Ok(model_to_manifest(model))
+    Ok(model_to_manifest(model, encoder))
 }
 
-pub async fn delete_backup(db: &DatabaseConnection, id: &str) -> Result<()> {
-    let manifest = get_backup(db, id).await?;
+pub async fn delete_backup(
+    db: &DatabaseConnection,
+    id: &str,
+    encoder: &dyn PathEncoder,
+) -> Result<()> {
+    let manifest = get_backup(db, id, encoder).await?;
 
     // Delete the file from disk if it exists
     if let Some(ref path) = manifest.file_path {
@@ -204,9 +233,13 @@ pub async fn delete_backup(db: &DatabaseConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn batch_delete_backups(db: &DatabaseConnection, ids: &[String]) -> Result<()> {
+pub async fn batch_delete_backups(
+    db: &DatabaseConnection,
+    ids: &[String],
+    encoder: &dyn PathEncoder,
+) -> Result<()> {
     for id in ids {
-        delete_backup(db, id).await?;
+        delete_backup(db, id, encoder).await?;
     }
     Ok(())
 }
@@ -317,10 +350,8 @@ pub async fn restore_json_backup(
     }
 
     // 开始事务
-    let txn = db
-        .begin()
-        .await
-        .map_err(|e| AxAgentError::Gateway(format!("开始事务失败: {}", e)))?;
+    let txn =
+        db.begin().await.map_err(|e| AxAgentError::Gateway(format!("开始事务失败: {}", e)))?;
 
     for table_name in &table_order {
         let rows = match tables.get(*table_name).and_then(|v| v.as_array()) {
@@ -332,23 +363,22 @@ pub async fn restore_json_backup(
             continue;
         }
 
+        // 表名合法性校验：仅允许 ASCII 字母数字 + 下划线，防止 JSON 备份中
+        // 恶意表名通过 `INSERT INTO "{table_name}"` 注入 SQL 片段。
+        if !table_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(AxAgentError::Gateway(format!(
+                "Invalid table name '{table_name}' in backup: only ASCII alphanumeric and underscore allowed"
+            )));
+        }
+
         // Overwrite 策略：先清空表
         if matches!(strategy, axagent_harness::types::RestoreStrategy::Overwrite) {
-            if !table_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(AxAgentError::Gateway(format!(
-                    "Invalid table name '{}' in backup: only alphanumeric and underscore allowed",
-                    table_name
-                )));
-            }
             txn.execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
-                format!("DELETE FROM \"{}\"", table_name),
+                format!("DELETE FROM \"{table_name}\""),
             ))
             .await
-            .map_err(|e| AxAgentError::Gateway(format!("清空表 {} 失败: {}", table_name, e)))?;
+            .map_err(|e| AxAgentError::Gateway(format!("清空表 {table_name} 失败: {}", e)))?;
         }
 
         let mut imported = 0usize;
@@ -370,6 +400,16 @@ pub async fn restore_json_backup(
                 continue;
             }
 
+            // 列名白名单校验：JSON 备份中任意 key 都直接拼到 SQL，必须强制 ASCII
+            // 字母数字 + 下划线，否则丢弃该行（errored++）而非注入。
+            if !columns.iter().all(|c| {
+                !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            }) {
+                tracing::warn!("恢复表 {} 时跳过非法列名的行: {:?}", table_name, columns);
+                errored += 1;
+                continue;
+            }
+
             let placeholders: Vec<&str> = vec!["?"; columns.len()];
             let conflict_clause = match strategy {
                 axagent_harness::types::RestoreStrategy::Merge => "OR IGNORE",
@@ -377,17 +417,13 @@ pub async fn restore_json_backup(
             };
 
             let sql = format!(
-                "INSERT {} INTO \"{}\" ({}) VALUES ({})",
-                conflict_clause,
-                table_name,
+                "INSERT {conflict_clause} INTO \"{table_name}\" ({}) VALUES ({})",
                 columns.join(", "),
                 placeholders.join(", "),
             );
 
-            let values: Vec<Value> = columns
-                .iter()
-                .map(|col| json_value_to_sea_value(&obj[*col]))
-                .collect();
+            let values: Vec<Value> =
+                columns.iter().map(|col| json_value_to_sea_value(&obj[*col])).collect();
 
             match txn
                 .execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, values))
@@ -409,9 +445,7 @@ pub async fn restore_json_backup(
         });
     }
 
-    txn.commit()
-        .await
-        .map_err(|e| AxAgentError::Gateway(format!("提交事务失败: {}", e)))?;
+    txn.commit().await.map_err(|e| AxAgentError::Gateway(format!("提交事务失败: {}", e)))?;
 
     report.total_imported = report.tables_restored.iter().map(|t| t.rows_imported).sum();
     report.total_skipped = report.tables_restored.iter().map(|t| t.rows_skipped).sum();
@@ -421,8 +455,16 @@ pub async fn restore_json_backup(
 }
 
 /// Clean up old backups exceeding max_count (keeps most recent)
-pub async fn cleanup_old_backups(db: &DatabaseConnection, max_count: u32) -> Result<u32> {
-    let all = list_backups(db).await?;
+pub async fn cleanup_old_backups(
+    db: &DatabaseConnection,
+    max_count: u32,
+    encoder: &dyn PathEncoder,
+) -> Result<u32> {
+    // Serialise concurrent cleanup calls — the Operation is
+    // lightweight and should not race on list + delete.
+    let _guard = cleanup_lock().lock().await;
+
+    let all = list_backups(db, encoder).await?;
     if all.len() <= max_count as usize {
         return Ok(0);
     }
@@ -430,7 +472,7 @@ pub async fn cleanup_old_backups(db: &DatabaseConnection, max_count: u32) -> Res
     let to_delete = &all[max_count as usize..];
     let mut deleted = 0u32;
     for backup in to_delete {
-        delete_backup(db, &backup.id).await?;
+        delete_backup(db, &backup.id, encoder).await?;
         deleted += 1;
     }
     Ok(deleted)

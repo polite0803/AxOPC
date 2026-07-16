@@ -10,11 +10,17 @@ pub mod streaming;
 use crate::AppState;
 #[cfg(test)]
 use crate::app_state::SemanticCacheState;
+use crate::commands::agent::cancel_agent_internal;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::thinking as thinking_err;
 use crate::commands::error_code::title as title_err;
 #[cfg(test)]
 use crate::commands::proactive::ProactiveService;
+use crate::commands::spawn_guard::catch_unwind_logged;
+#[cfg(test)]
+use axagent_dao::repo::agent_session_repo::DaoAgentSessionRepository;
+#[cfg(test)]
+use axagent_harness::AgentSessionRepository;
 use axagent_harness::types::*;
 use axagent_harness::url_utils::resolve_base_url_for_type;
 use axagent_providers::{ProviderRequestContext, extract_reasoning_from_text};
@@ -245,7 +251,7 @@ pub(crate) async fn resolve_system_prompt(
 
     if let Some(ref cat_id) = conversation.category_id {
         if let Ok(categories) =
-            axagent_core::repo::conversation_category::list_conversation_categories(db).await
+            axagent_dao::repo::conversation_category::list_conversation_categories(db).await
         {
             if let Some(cat) = categories.iter().find(|c| &c.id == cat_id)
                 && let Some(ref s) = cat.system_prompt
@@ -257,9 +263,7 @@ pub(crate) async fn resolve_system_prompt(
     }
 
     // 3. Global default system prompt (lowest priority)
-    let settings = axagent_core::repo::settings::get_settings(db)
-        .await
-        .unwrap_or_default();
+    let settings = axagent_dao::repo::settings::get_settings(db).await.unwrap_or_default();
     settings.default_system_prompt.filter(|s| !s.is_empty())
 }
 
@@ -267,16 +271,16 @@ pub(crate) async fn persist_attachments(
     state: &AppState,
     conversation_id: &str,
     attachments: &[AttachmentInput],
-) -> axagent_core::error::Result<Vec<Attachment>> {
-    axagent_core::storage_paths::ensure_documents_dirs()?;
-    let file_store = axagent_core::file_store::FileStore::new();
+) -> axagent_harness::core_error::Result<Vec<Attachment>> {
+    axagent_storage::storage_paths::ensure_documents_dirs()?;
+    let file_store = axagent_storage::file_store::FileStore::new();
 
     let mut persisted = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         // Safety limit: reject base64 payloads larger than 100MB to prevent OOM
         const MAX_ATTACHMENT_BASE64_SIZE: usize = 100 * 1024 * 1024; // 100 MB
         if attachment.data.len() > MAX_ATTACHMENT_BASE64_SIZE {
-            return Err(axagent_core::error::AxAgentError::Validation(format!(
+            return Err(axagent_harness::core_error::AxAgentError::Validation(format!(
                 "Attachment '{}' base64 data is too large ({} bytes, max {} bytes)",
                 attachment.file_name,
                 attachment.data.len(),
@@ -284,10 +288,9 @@ pub(crate) async fn persist_attachments(
             )));
         }
 
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(&attachment.data)
-            .map_err(|e| {
-                axagent_core::error::AxAgentError::Validation(format!(
+        let data =
+            base64::engine::general_purpose::STANDARD.decode(&attachment.data).map_err(|e| {
+                axagent_harness::core_error::AxAgentError::Validation(format!(
                     "Invalid attachment base64 for {}: {}",
                     attachment.file_name, e
                 ))
@@ -296,7 +299,7 @@ pub(crate) async fn persist_attachments(
         // Safety limit: reject decoded data larger than 50MB
         const MAX_ATTACHMENT_DECODED_SIZE: usize = 50 * 1024 * 1024; // 50 MB
         if data.len() > MAX_ATTACHMENT_DECODED_SIZE {
-            return Err(axagent_core::error::AxAgentError::Validation(format!(
+            return Err(axagent_harness::core_error::AxAgentError::Validation(format!(
                 "Attachment '{}' decoded content is too large ({} bytes, max {} bytes)",
                 attachment.file_name,
                 data.len(),
@@ -304,8 +307,8 @@ pub(crate) async fn persist_attachments(
             )));
         }
         let saved = file_store.save_file(&data, &attachment.file_name, &attachment.file_type)?;
-        let stored_file_id = axagent_core::utils::gen_id();
-        axagent_core::repo::stored_file::create_stored_file(
+        let stored_file_id = axagent_kit::utils::gen_id();
+        axagent_dao::repo::stored_file::create_stored_file(
             state.harness.db(),
             &stored_file_id,
             &saved.hash,
@@ -457,12 +460,9 @@ pub(crate) fn strip_display_tags(content: &str) -> String {
     // Also strip <memory-item> and <retrieved-context> boundary tags (injected into LLM context)
     let content = {
         let mut s = content.to_string();
-        for tag_name in &[
-            "knowledge-retrieval",
-            "memory-retrieval",
-            "memory-item",
-            "retrieved-context",
-        ] {
+        for tag_name in
+            &["knowledge-retrieval", "memory-retrieval", "memory-item", "retrieved-context"]
+        {
             let tag_start = format!("<{} ", tag_name);
             let tag_start_bare = format!("<{}>", tag_name);
             let tag_end = format!("</{}>", tag_name);
@@ -526,9 +526,9 @@ pub(crate) fn strip_display_tags(content: &str) -> String {
 }
 
 pub(crate) fn build_message_content(
-    file_store: &axagent_core::file_store::FileStore,
+    file_store: &axagent_storage::file_store::FileStore,
     message: &Message,
-) -> axagent_core::error::Result<ChatContent> {
+) -> axagent_harness::core_error::Result<ChatContent> {
     // Strip display-only tags from all messages (not just assistant)
     // to prevent prompt injection via <knowledge-retrieval> or <memory-retrieval> tags
     let content = strip_display_tags(&message.content);
@@ -555,7 +555,7 @@ pub(crate) fn build_message_content(
     for attachment in image_attachments {
         let data_url = if attachment.file_path.is_empty() {
             let base64_data = attachment.data.as_ref().ok_or_else(|| {
-                axagent_core::error::AxAgentError::Validation(format!(
+                axagent_harness::core_error::AxAgentError::Validation(format!(
                     "Attachment {} is missing both file_path and inline data",
                     attachment.file_name
                 ))
@@ -587,13 +587,11 @@ pub(crate) fn build_message_content(
 }
 
 pub(crate) fn chat_message_from_message(
-    file_store: &axagent_core::file_store::FileStore,
+    file_store: &axagent_storage::file_store::FileStore,
     message: &Message,
-) -> axagent_core::error::Result<ChatMessage> {
-    let tool_calls: Option<Vec<ToolCall>> = message
-        .tool_calls_json
-        .as_ref()
-        .and_then(|s| serde_json::from_str(s).ok());
+) -> axagent_harness::core_error::Result<ChatMessage> {
+    let tool_calls: Option<Vec<ToolCall>> =
+        message.tool_calls_json.as_ref().and_then(|s| serde_json::from_str(s).ok());
 
     Ok(ChatMessage {
         role: match message.role {
@@ -612,7 +610,7 @@ pub(crate) fn chat_message_from_message(
 
 #[tauri::command]
 pub async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
-    axagent_core::repo::conversation::list_conversations(state.harness.db())
+    axagent_dao::repo::conversation::list_conversations(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -625,7 +623,7 @@ pub async fn create_conversation(
     provider_id: String,
     system_prompt: Option<String>,
 ) -> Result<Conversation, String> {
-    axagent_core::repo::conversation::create_conversation(
+    axagent_dao::repo::conversation::create_conversation(
         state.harness.db(),
         &title,
         &model_id,
@@ -647,7 +645,7 @@ pub async fn update_conversation(
         || input.enabled_wiki_ids.is_some();
 
     let updated =
-        axagent_core::repo::conversation::update_conversation(state.harness.db(), &id, input)
+        axagent_dao::repo::conversation::update_conversation(state.harness.db(), &id, input)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -660,16 +658,115 @@ pub async fn update_conversation(
     Ok(updated)
 }
 
+/// 取消对话关联的 agent 并清理所有运行时状态。
+/// 幂等操作——如果无运行中的 agent 则无副作用。
+async fn cancel_and_cleanup_agent(
+    app: &tauri::AppHandle,
+    app_state: &AppState,
+    conversation_id: &str,
+) {
+    // 调用共享的 agent 清理逻辑（取消 token、清理 prompter/paused/AskUser、emit 事件）
+    cancel_agent_internal(app, app_state, conversation_id, "Conversation deleted").await;
+
+    // 额外清理：删除会话时需要彻底清除所有状态，包括 always_allowed 和 running_agents
+    // （agent_cancel 命令中不会清理这两个，因为 RAII guard 负责 running_agents）
+    {
+        let mut always = app_state.agent_always_allowed.lock().await;
+        always.remove(conversation_id);
+    }
+    {
+        let mut running = app_state.running_agents.write().await;
+        running.remove(conversation_id);
+    }
+}
+
 #[tauri::command]
-pub async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    delete_conversation_with_attachments(state.harness.db(), &id).await
+pub async fn delete_conversation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    cancel_and_cleanup_agent(&app, state.inner(), &id).await;
+
+    let db = state.harness.db();
+    let file_store = axagent_storage::file_store::FileStore::new();
+
+    // 收集文件（事务外查询，避免事务持有过长时间）
+    let files = axagent_dao::repo::stored_file::list_stored_files_by_conversation(db, &id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 数据库事务：原子性删除所有关联记录
+    let txn = db.begin().await.map_err(|e| e.to_string())?;
+
+    // 1. 删除 stored_file 记录
+    axagent_entities::stored_files::Entity::delete_many()
+        .filter(axagent_entities::stored_files::Column::ConversationId.eq(&id))
+        .exec(&txn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 2. 删除消息
+    axagent_entities::messages::Entity::delete_many()
+        .filter(axagent_entities::messages::Column::ConversationId.eq(&id))
+        .exec(&txn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 3. 删除摘要
+    axagent_entities::conversation_summaries::Entity::delete_many()
+        .filter(axagent_entities::conversation_summaries::Column::ConversationId.eq(&id))
+        .exec(&txn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 4. 删除 agent_sessions
+    axagent_entities::agent_sessions::Entity::delete_many()
+        .filter(axagent_entities::agent_sessions::Column::ConversationId.eq(&id))
+        .exec(&txn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 5. 删除主对话
+    let result = axagent_entities::conversations::Entity::delete_by_id(&id)
+        .exec(&txn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if result.rows_affected == 0 {
+        let _ = txn.rollback().await;
+        return Err(format!("Conversation {} not found", id));
+    }
+
+    txn.commit().await.map_err(|e| e.to_string())?;
+
+    // 事务成功后删除磁盘文件
+    for file in files {
+        let remaining = axagent_dao::repo::stored_file::count_stored_files_with_storage_path(
+            db,
+            &file.storage_path,
+        )
+        .await
+        .unwrap_or(1);
+        if remaining == 0 {
+            let _ = file_store.delete_file(&file.storage_path);
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn batch_delete_conversations(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
+    // 统一清理所有对话的 agent 运行时状态
+    for id in &ids {
+        cancel_and_cleanup_agent(&app, state.inner(), id).await;
+    }
+
     let db = state.harness.db().clone();
     let tasks: Vec<_> = ids
         .iter()
@@ -677,8 +774,63 @@ pub async fn batch_delete_conversations(
             let db = db.clone();
             let id = id.clone();
             tokio::spawn(async move {
-                let file_store = axagent_core::file_store::FileStore::new();
-                delete_conversation_with_attachments_using(&db, &file_store, &id).await
+                let file_store = axagent_storage::file_store::FileStore::new();
+                let files =
+                    axagent_dao::repo::stored_file::list_stored_files_by_conversation(&db, &id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                let txn = db.begin().await.map_err(|e| e.to_string())?;
+
+                axagent_entities::stored_files::Entity::delete_many()
+                    .filter(axagent_entities::stored_files::Column::ConversationId.eq(&id))
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                axagent_entities::messages::Entity::delete_many()
+                    .filter(axagent_entities::messages::Column::ConversationId.eq(&id))
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                axagent_entities::conversation_summaries::Entity::delete_many()
+                    .filter(
+                        axagent_entities::conversation_summaries::Column::ConversationId.eq(&id),
+                    )
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                axagent_entities::agent_sessions::Entity::delete_many()
+                    .filter(axagent_entities::agent_sessions::Column::ConversationId.eq(&id))
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                let result = axagent_entities::conversations::Entity::delete_by_id(&id)
+                    .exec(&txn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                if result.rows_affected == 0 {
+                    let _ = txn.rollback().await;
+                    return Err(format!("Conversation {} not found", id));
+                }
+
+                txn.commit().await.map_err(|e| e.to_string())?;
+
+                for file in files {
+                    let remaining =
+                        axagent_dao::repo::stored_file::count_stored_files_with_storage_path(
+                            &db,
+                            &file.storage_path,
+                        )
+                        .await
+                        .unwrap_or(1);
+                    if remaining == 0 {
+                        let _ = file_store.delete_file(&file.storage_path);
+                    }
+                }
+
+                Ok(())
             })
         })
         .collect();
@@ -688,7 +840,7 @@ pub async fn batch_delete_conversations(
         match result {
             Ok(Ok(())) => deleted += 1,
             Ok(Err(e)) => tracing::warn!("批量删除对话失败: {}", e),
-            Err(e) => tracing::warn!("批量删除任务 panic: {}", e),
+            Err(e) => tracing::warn!("批量删除任务 panic: {:?}", e),
         }
     }
     Ok(deleted)
@@ -702,7 +854,7 @@ pub async fn branch_conversation(
     as_child: bool,
     title: Option<String>,
 ) -> Result<Conversation, String> {
-    axagent_core::repo::conversation::branch_conversation(
+    axagent_dao::repo::conversation::branch_conversation(
         state.harness.db(),
         &conversation_id,
         &until_message_id,
@@ -713,42 +865,41 @@ pub async fn branch_conversation(
     .map_err(|e| e.to_string())
 }
 
-async fn delete_conversation_with_attachments(
-    db: &sea_orm::DatabaseConnection,
-    conversation_id: &str,
-) -> Result<(), String> {
-    let file_store = axagent_core::file_store::FileStore::new();
-    delete_conversation_with_attachments_using(db, &file_store, conversation_id).await
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 async fn delete_conversation_with_attachments_using(
     db: &sea_orm::DatabaseConnection,
-    file_store: &axagent_core::file_store::FileStore,
+    file_store: &axagent_storage::file_store::FileStore,
     conversation_id: &str,
 ) -> Result<(), String> {
     let files =
-        axagent_core::repo::stored_file::list_stored_files_by_conversation(db, conversation_id)
+        axagent_dao::repo::stored_file::list_stored_files_by_conversation(db, conversation_id)
             .await
             .map_err(|e| e.to_string())?;
     for file in files {
         super::file_cleanup::delete_attachment_reference(db, file_store, &file.id).await?;
     }
 
+    axagent_dao::repo::message::clear_conversation_messages(db, conversation_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
     // 清理关联数据（无 FK 约束，需手动删除避免孤行）
-    if let Err(e) = axagent_core::repo::conversation::delete_summary(db, conversation_id).await {
+    if let Err(e) = axagent_dao::repo::conversation::delete_summary(db, conversation_id).await {
         tracing::warn!("Failed to delete conversation summary: {}", e);
     }
-    if let Err(e) = axagent_core::entity::agent_sessions::Entity::delete_many()
-        .filter(axagent_core::entity::agent_sessions::Column::ConversationId.eq(conversation_id))
+    if let Err(e) = axagent_entities::agent_sessions::Entity::delete_many()
+        .filter(axagent_entities::agent_sessions::Column::ConversationId.eq(conversation_id))
         .exec(db)
         .await
     {
         tracing::warn!("Failed to delete agent sessions: {}", e);
     }
 
-    axagent_core::repo::conversation::delete_conversation(db, conversation_id)
+    axagent_dao::repo::conversation::delete_conversation(db, conversation_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -756,7 +907,7 @@ pub async fn search_conversations(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<ConversationSearchResult>, String> {
-    axagent_core::repo::conversation::search_conversations(state.harness.db(), &query)
+    axagent_dao::repo::conversation::search_conversations(state.harness.db(), &query)
         .await
         .map_err(|e| e.to_string())
 }
@@ -766,7 +917,7 @@ pub async fn toggle_pin_conversation(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Conversation, String> {
-    axagent_core::repo::conversation::toggle_pin(state.harness.db(), &id)
+    axagent_dao::repo::conversation::toggle_pin(state.harness.db(), &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -776,7 +927,7 @@ pub async fn toggle_archive_conversation(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Conversation, String> {
-    axagent_core::repo::conversation::toggle_archive(state.harness.db(), &id)
+    axagent_dao::repo::conversation::toggle_archive(state.harness.db(), &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -788,7 +939,7 @@ pub async fn archive_conversation_to_knowledge_base(
     id: String,
     knowledge_base_id: String,
 ) -> Result<Conversation, String> {
-    let (updated_conv, doc) = axagent_core::repo::conversation::archive_to_knowledge_base(
+    let (updated_conv, doc) = axagent_dao::repo::conversation::archive_to_knowledge_base(
         state.harness.db(),
         &id,
         &knowledge_base_id,
@@ -798,12 +949,12 @@ pub async fn archive_conversation_to_knowledge_base(
 
     // Trigger async indexing for the newly created document
     let kb =
-        axagent_core::repo::knowledge::get_knowledge_base(state.harness.db(), &knowledge_base_id)
+        axagent_dao::repo::knowledge::get_knowledge_base(state.harness.db(), &knowledge_base_id)
             .await
             .map_err(|e| e.to_string())?;
 
     if kb.embedding_provider.is_some() {
-        let container = axagent_core::rag::KnowledgeContainer::from_knowledge_base(&kb);
+        let container = axagent_search::rag::KnowledgeContainer::from_knowledge_base(&kb);
         let db = state.harness.db().clone();
         let master_key = state.harness.master_key_owned();
         let vector_store = state.vector_store.clone();
@@ -812,7 +963,7 @@ pub async fn archive_conversation_to_knowledge_base(
         let mime = doc.mime_type.clone();
         let semaphore = state.indexing_semaphore.clone();
 
-        tokio::spawn(async move {
+        tokio::spawn(catch_unwind_logged("conversations.archive_conv_index", async move {
             let _permit = semaphore.acquire().await;
             let result = crate::indexing::index_source(
                 &db,
@@ -833,7 +984,7 @@ pub async fn archive_conversation_to_knowledge_base(
                     doc_id,
                     err_msg
                 );
-                let _ = axagent_core::repo::knowledge::update_document_status_with_error(
+                let _ = axagent_dao::repo::knowledge::update_document_status_with_error(
                     &db,
                     &doc_id,
                     "failed",
@@ -850,7 +1001,7 @@ pub async fn archive_conversation_to_knowledge_base(
                     "error": result.err().map(|e| e.to_string()),
                 }),
             );
-        });
+        }));
     }
 
     Ok(updated_conv)
@@ -860,7 +1011,7 @@ pub async fn archive_conversation_to_knowledge_base(
 pub async fn list_archived_conversations(
     state: State<'_, AppState>,
 ) -> Result<Vec<Conversation>, String> {
-    axagent_core::repo::conversation::list_archived_conversations(state.harness.db())
+    axagent_dao::repo::conversation::list_archived_conversations(state.harness.db())
         .await
         .map_err(|e| e.to_string())
 }
@@ -872,7 +1023,7 @@ pub async fn archive_workflow_session(
     conversation_id: String,
     feedback: Option<String>,
 ) -> Result<Conversation, String> {
-    use axagent_core::entity::{conversations, workflow_template};
+    use axagent_entities::{conversations, workflow_template};
     use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
     let db = state.harness.db();
@@ -907,11 +1058,11 @@ pub async fn archive_workflow_session(
             .map_err(|e| e.to_string())?
             .is_some()
         {
-            let messages = axagent_core::repo::message::list_messages(db, &conversation_id)
+            let messages = axagent_dao::repo::message::list_messages(db, &conversation_id)
                 .await
                 .map_err(|e| e.to_string())?;
 
-            let execution = axagent_core::entity::workflow_executions::ActiveModel {
+            let execution = axagent_entities::workflow_executions::ActiveModel {
                 id: Set(uuid::Uuid::new_v4().to_string()),
                 workflow_id: Set(template_id.clone()),
                 status: Set(conv
@@ -928,8 +1079,8 @@ pub async fn archive_workflow_session(
                     .to_string(),
                 )),
                 total_time_ms: Set(None),
-                created_at: Set(axagent_core::utils::now_ts()),
-                updated_at: Set(axagent_core::utils::now_ts()),
+                created_at: Set(axagent_kit::utils::now_ts()),
+                updated_at: Set(axagent_kit::utils::now_ts()),
             };
             execution.insert(db).await.map_err(|e| e.to_string())?;
         }
@@ -942,24 +1093,17 @@ pub async fn archive_workflow_session(
     am.updated_at = Set(now);
     let updated = am.update(db).await.map_err(|e| e.to_string())?;
 
-    let conv = axagent_core::repo::conversation::conversation_from_entity(updated);
+    let conv = axagent_dao::repo::conversation::conversation_from_entity(updated);
     Ok(conv)
 }
 
 pub(crate) async fn consume_stream(
     app: &tauri::AppHandle,
     stream: &mut std::pin::Pin<
-        Box<dyn futures::Stream<Item = axagent_core::error::Result<ChatStreamChunk>> + Send>,
+        Box<dyn futures::Stream<Item = std::result::Result<ChatStreamChunk, String>> + Send>,
     >,
     params: StreamConsumptionParams<'_>,
-) -> (
-    String,
-    Option<TokenUsage>,
-    Option<Vec<ToolCall>>,
-    Option<String>,
-    Option<f64>,
-    Option<i64>,
-) {
+) -> (String, Option<TokenUsage>, Option<Vec<ToolCall>>, Option<String>, Option<f64>, Option<i64>) {
     let StreamConsumptionParams {
         conversation_id,
         message_id,
@@ -1136,9 +1280,8 @@ pub(crate) async fn consume_stream(
 
                 // On done: close any still-open <think> block
                 if is_done && in_thinking_block {
-                    let total_ms = thinking_block_start
-                        .map(|s| s.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
+                    let total_ms =
+                        thinking_block_start.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
                     thinking_durations.push(total_ms);
                     emit_content.push_str(&get_thinking_block_end());
                     in_thinking_block = false;
@@ -1184,7 +1327,7 @@ pub(crate) async fn consume_stream(
                     thinking: emit_thinking_signal,
                     done: is_done,
                     is_final: None,
-                    usage: chunk.usage.clone(),
+                    usage: chunk.usage,
                     tool_calls: chunk.tool_calls.clone(),
                 };
                 if emitted_chunk.done && emitted_chunk.is_final.is_none() {
@@ -1212,7 +1355,7 @@ pub(crate) async fn consume_stream(
                 }
             },
             Err(e) => {
-                let err_msg = format!("{}", e);
+                let err_msg = e.to_string();
                 let _ = app.emit(
                     "chat-stream-error",
                     ChatStreamErrorEvent {
@@ -1230,9 +1373,7 @@ pub(crate) async fn consume_stream(
 
     // Close any dangling <think> block (e.g. stream cancelled mid-thinking)
     if in_thinking_block {
-        let total_ms = thinking_block_start
-            .map(|s| s.elapsed().as_millis() as u64)
-            .unwrap_or(0);
+        let total_ms = thinking_block_start.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
         thinking_durations.push(total_ms);
         full_content.push_str(&get_thinking_block_end());
     }
@@ -1263,11 +1404,11 @@ pub(crate) async fn consume_stream(
     // Compute timing metrics
     let first_token_latency_ms = first_token_time.map(|t| (t - stream_start).as_millis() as i64);
     let tokens_per_second = match (final_usage.as_ref(), first_token_time) {
-        (Some(usage), Some(ft)) if usage.completion_tokens > 0 => {
+        (Some(usage), Some(ft)) if usage.output_tokens > 0 => {
             let gen_duration =
                 stream_start.elapsed().as_secs_f64() - (ft - stream_start).as_secs_f64();
             if gen_duration > 0.0 {
-                Some(usage.completion_tokens as f64 / gen_duration)
+                Some(usage.output_tokens as f64 / gen_duration)
             } else {
                 None
             }
@@ -1445,11 +1586,7 @@ pub(crate) async fn execute_tool_call(
         tracing::info!("[web_search] LLM called");
         let args: serde_json::Value =
             serde_json::from_str(&tool_call.function.arguments).unwrap_or(serde_json::Value::Null);
-        let query = args
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if query.is_empty() {
             use crate::commands::error_code::tool as tool_err;
             return (
@@ -1461,18 +1598,18 @@ pub(crate) async fn execute_tool_call(
             );
         }
         let text = if let Ok(providers) =
-            axagent_core::repo::search_provider::list_search_providers(db).await
+            axagent_dao::repo::search_provider::list_search_providers(db).await
         {
             if let Some(p) = providers.iter().find(|p| p.enabled) {
-                let api_key = axagent_core::entity::search_providers::Entity::find_by_id(&p.id)
+                let api_key = axagent_entities::search_providers::Entity::find_by_id(&p.id)
                     .one(db)
                     .await
                     .ok()
                     .flatten()
                     .and_then(|e| e.api_key_ref)
-                    .and_then(|enc| axagent_core::crypto::decrypt_key(&enc, master_key).ok())
+                    .and_then(|enc| axagent_crypto::decrypt_key(&enc, master_key).ok())
                     .unwrap_or_default();
-                axagent_core::search::execute_search_text(
+                axagent_search::search::execute_search_text(
                     &p.provider_type,
                     p.endpoint.as_deref(),
                     &api_key,
@@ -1482,15 +1619,15 @@ pub(crate) async fn execute_tool_call(
                 )
                 .await
             } else {
-                axagent_core::search::execute_search_text("ddg", None, "", &query, 5, 10000).await
+                axagent_search::search::execute_search_text("ddg", None, "", &query, 5, 10000).await
             }
         } else {
-            axagent_core::search::execute_search_text("ddg", None, "", &query, 5, 10000).await
+            axagent_search::search::execute_search_text("ddg", None, "", &query, 5, 10000).await
         };
         return (text, false);
     }
 
-    let server_and_tool = axagent_core::repo::mcp_server::find_server_for_tool(
+    let server_and_tool = axagent_dao::repo::mcp_server::find_server_for_tool(
         db,
         &tool_call.function.name,
         mcp_server_ids,
@@ -1502,7 +1639,7 @@ pub(crate) async fn execute_tool_call(
         _ => {
             // Fallback: try local tool registry (Skill, Read, Write, etc.)
             {
-                let mut registry = axagent_tools::registry::UnifiedToolRegistry::new();
+                let registry = axagent_tools::registry::UnifiedToolRegistry::new();
                 let args: serde_json::Value = serde_json::from_str(&tool_call.function.arguments)
                     .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
                 let input_str = serde_json::to_string(&args).unwrap_or_default();
@@ -1533,19 +1670,21 @@ pub(crate) async fn execute_tool_call(
     let result = match server.transport.as_str() {
         "builtin" => {
             let input_str = serde_json::to_string(&arguments).unwrap_or_default();
-            let mut reg = axagent_tools::registry::UnifiedToolRegistry::new();
+            let reg = axagent_tools::registry::UnifiedToolRegistry::new();
             match tokio::time::timeout(
                 timeout_duration,
                 reg.execute(&tool_call.function.name, &input_str),
             )
             .await
             {
-                Ok(Ok(r)) => Ok(axagent_core::mcp_client::McpToolResult {
+                Ok(Ok(r)) => Ok(axagent_mcp::mcp_client::McpToolResult {
                     content: r.content,
                     is_error: r.is_error,
                     progress: Vec::new(),
                 }),
-                Ok(Err(e)) => Err(axagent_core::error::AxAgentError::Gateway(e.to_string())),
+                Ok(Err(e)) => {
+                    Err(axagent_harness::core_error::AxAgentError::Gateway(e.to_string()))
+                },
                 Err(_) => {
                     use crate::commands::error_code::tool as tool_err;
                     return (
@@ -1578,7 +1717,7 @@ pub(crate) async fn execute_tool_call(
                 .unwrap_or_default();
             match tokio::time::timeout(
                 timeout_duration,
-                axagent_core::mcp_client::call_tool_stdio(
+                axagent_mcp::mcp_client::call_tool_stdio(
                     &command,
                     &args,
                     &env,
@@ -1609,13 +1748,14 @@ pub(crate) async fn execute_tool_call(
                     return (ErrorResponse::err(tool_err::HTTP_NO_ENDPOINT), true);
                 },
             };
+            let auth = axagent_mcp::mcp_client::resolve_oauth_header(Some(&server.id)).await;
             match tokio::time::timeout(
                 timeout_duration,
-                axagent_core::mcp_client::call_tool_http(
+                axagent_mcp::mcp_client::call_tool_http(
                     &endpoint,
                     &tool_call.function.name,
                     arguments,
-                    None,
+                    auth.as_deref(),
                 ),
             )
             .await
@@ -1641,13 +1781,14 @@ pub(crate) async fn execute_tool_call(
                     return (ErrorResponse::err(tool_err::SSE_NO_ENDPOINT), true);
                 },
             };
+            let auth = axagent_mcp::mcp_client::resolve_oauth_header(Some(&server.id)).await;
             match tokio::time::timeout(
                 timeout_duration,
-                axagent_core::mcp_client::call_tool_sse(
+                axagent_mcp::mcp_client::call_tool_sse(
                     &endpoint,
                     &tool_call.function.name,
                     arguments,
-                    None,
+                    auth.as_deref(),
                 ),
             )
             .await
@@ -1747,7 +1888,7 @@ pub(crate) async fn generate_ai_title(
         let mid = model_id.to_string();
         let db = db.clone();
         async move {
-            axagent_core::repo::provider::get_model(&db, &pid, &mid)
+            axagent_dao::repo::provider::get_model(&db, &pid, &mid)
                 .await
                 .ok()
                 .and_then(|m| m.param_overrides)
@@ -1760,7 +1901,7 @@ pub(crate) async fn generate_ai_title(
         (&settings.title_summary_provider_id, &settings.title_summary_model_id)
     {
         // Try to use the configured title summary provider
-        let provider = match axagent_core::repo::provider::get_provider(db, pid).await {
+        let provider = match axagent_dao::repo::provider::get_provider(db, pid).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("Title summary provider not found, falling back: {}", e);
@@ -1777,7 +1918,7 @@ pub(crate) async fn generate_ai_title(
                 .await;
             },
         };
-        let key_row = match axagent_core::repo::provider::get_active_key(db, pid).await {
+        let key_row = match axagent_dao::repo::provider::get_active_key(db, pid).await {
             Ok(k) => k,
             Err(e) => {
                 tracing::warn!("Title summary provider has no active key, falling back: {}", e);
@@ -1794,7 +1935,7 @@ pub(crate) async fn generate_ai_title(
                 .await;
             },
         };
-        let dk = match axagent_core::crypto::decrypt_key(&key_row.key_encrypted, master_key) {
+        let dk = match axagent_crypto::decrypt_key(&key_row.key_encrypted, master_key) {
             Ok(dk) => dk,
             Err(e) => {
                 tracing::warn!("Title summary key decrypt failed, falling back: {}", e);
@@ -1811,7 +1952,10 @@ pub(crate) async fn generate_ai_title(
                 .await;
             },
         };
-        let proxy = ProviderProxyConfig::resolve(&provider.proxy_config, settings);
+        let proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+            &provider.proxy_config,
+            settings,
+        );
         let ctx = ProviderRequestContext {
             api_key: dk,
             key_id: key_row.id.clone(),
@@ -1856,10 +2000,7 @@ pub(crate) async fn generate_ai_title_with(
     use_max_completion_tokens: Option<bool>,
     harness: &axagent_runtime::harness::RuntimeHarness,
 ) -> Result<String, String> {
-    let prompt = settings
-        .title_summary_prompt
-        .as_deref()
-        .unwrap_or(DEFAULT_TITLE_PROMPT);
+    let prompt = settings.title_summary_prompt.as_deref().unwrap_or(DEFAULT_TITLE_PROMPT);
 
     let conversation_text = format_conversation_for_title(conversation_messages, 3000);
 
@@ -1884,10 +2025,7 @@ pub(crate) async fn generate_ai_title_with(
         model: model_id.to_string(),
         messages,
         stream: false,
-        temperature: settings
-            .title_summary_temperature
-            .map(|v| v as f64)
-            .or(Some(0.3)),
+        temperature: settings.title_summary_temperature.map(|v| v as f64).or(Some(0.3)),
         top_p: settings.title_summary_top_p.map(|v| v as f64),
         max_tokens: settings.title_summary_max_tokens.or(Some(50)),
         tools: None,
@@ -1899,19 +2037,18 @@ pub(crate) async fn generate_ai_title_with(
         conversation: None,
         previous_response_id: None,
         store: None,
+        response_format: None,
     };
 
-    let registry_key = provider.provider_type.registry_key();
-    let adapter = harness
-        .provider_registry()
-        .get(registry_key)
-        .ok_or_else(|| {
-            let err = format!("Adapter not found for provider type: {}", registry_key);
-            tracing::error!("[title-gen] {}", err);
-            err
-        })?;
+    let registry_key =
+        axagent_harness::types::provider_model::provider_registry_key(&provider.provider_type);
+    let adapter = harness.provider_registry().get(registry_key).ok_or_else(|| {
+        let err = format!("Adapter not found for provider type: {}", registry_key);
+        tracing::error!("[title-gen] {}", err);
+        err
+    })?;
 
-    let response = adapter.chat(ctx, request).await.map_err(|e| {
+    let response = adapter.chat(ctx, request.into()).await.map_err(|e| {
         let err = format!("Chat API error: {}", e);
         tracing::error!("[title-gen] {}", err);
         err
@@ -1967,12 +2104,12 @@ pub async fn regenerate_conversation_title(
     let master_key = state.harness.master_key_owned();
 
     // Load conversation
-    let conversation = axagent_core::repo::conversation::get_conversation(&db, &conversation_id)
+    let conversation = axagent_dao::repo::conversation::get_conversation(&db, &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
     // Load all messages to build full conversation context for title generation
-    let messages = axagent_core::repo::message::list_messages(&db, &conversation_id)
+    let messages = axagent_dao::repo::message::list_messages(&db, &conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1987,20 +2124,22 @@ pub async fn regenerate_conversation_title(
     }
 
     // Load provider for fallback
-    let provider = axagent_core::repo::provider::get_provider(&db, &conversation.provider_id)
+    let provider = axagent_dao::repo::provider::get_provider(&db, &conversation.provider_id)
         .await
         .map_err(|e| e.to_string())?;
-    let key_row = axagent_core::repo::provider::get_active_key(&db, &provider.id)
+    let key_row = axagent_dao::repo::provider::get_active_key(&db, &provider.id)
         .await
         .map_err(|e| e.to_string())?;
-    let decrypted_key = axagent_core::crypto::decrypt_key(&key_row.key_encrypted, &master_key)
+    let decrypted_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, &master_key)
         .map_err(|e| e.to_string())?;
 
-    let global_settings = axagent_core::repo::settings::get_settings(&db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let global_settings =
+        axagent_dao::repo::settings::get_settings(&db).await.map_err(|e| e.to_string())?;
 
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
     let ctx = ProviderRequestContext {
         api_key: decrypted_key,
         key_id: key_row.id.clone(),
@@ -2008,10 +2147,7 @@ pub async fn regenerate_conversation_title(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: provider.api_path.clone(),
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -2033,22 +2169,18 @@ pub async fn regenerate_conversation_title(
     let conv_id = conversation_id.clone();
     let conv_model_id = conversation.model_id.clone();
     let harness_clone = state.harness.clone();
-    tokio::spawn(async move {
+    tokio::spawn(catch_unwind_logged("conversations.batch_title", async move {
         let ai_title = generate_ai_title(
             &harness_clone,
             &conversation_messages,
-            TitleFallbackModel {
-                provider: &provider,
-                ctx: &ctx,
-                model_id: &conv_model_id,
-            },
+            TitleFallbackModel { provider: &provider, ctx: &ctx, model_id: &conv_model_id },
             &global_settings,
         )
         .await;
 
         match ai_title {
             Ok(title) => {
-                if let Err(e) = axagent_core::repo::conversation::update_conversation_title(
+                if let Err(e) = axagent_dao::repo::conversation::update_conversation_title(
                     &db, &conv_id, &title,
                 )
                 .await
@@ -2065,10 +2197,7 @@ pub async fn regenerate_conversation_title(
                 } else {
                     let _ = app_clone.emit(
                         "conversation-title-updated",
-                        ConversationTitleUpdatedEvent {
-                            conversation_id: conv_id.clone(),
-                            title,
-                        },
+                        ConversationTitleUpdatedEvent { conversation_id: conv_id.clone(), title },
                     );
                     let _ = app_clone.emit(
                         "conversation-title-generating",
@@ -2092,7 +2221,7 @@ pub async fn regenerate_conversation_title(
                 );
             },
         }
-    });
+    }));
 
     Ok(())
 }
@@ -2115,14 +2244,10 @@ pub(crate) fn build_memory_retrieval_tag(sources: &[RagSourceResult]) -> String 
     if sources.is_empty() {
         return String::new();
     }
-    let knowledge: Vec<&RagSourceResult> = sources
-        .iter()
-        .filter(|s| s.source_type == "knowledge")
-        .collect();
-    let memory: Vec<&RagSourceResult> = sources
-        .iter()
-        .filter(|s| s.source_type != "knowledge")
-        .collect();
+    let knowledge: Vec<&RagSourceResult> =
+        sources.iter().filter(|s| s.source_type == "knowledge").collect();
+    let memory: Vec<&RagSourceResult> =
+        sources.iter().filter(|s| s.source_type != "knowledge").collect();
     let mut result = String::new();
     if !knowledge.is_empty() {
         let json = serde_json::to_string(&knowledge).unwrap_or_default();
@@ -2145,17 +2270,13 @@ pub(crate) fn dedup_rag_against_working_memory(wm_content: &str, context_parts: 
     let wm_lower = wm_content.to_lowercase();
     context_parts.retain(|part| {
         let part_lower = part.to_lowercase();
-        let part_words: std::collections::HashSet<&str> = part_lower
-            .split_whitespace()
-            .filter(|w| w.len() > 3)
-            .collect();
+        let part_words: std::collections::HashSet<&str> =
+            part_lower.split_whitespace().filter(|w| w.len() > 3).collect();
         if part_words.is_empty() {
             return true;
         }
-        let wm_words: std::collections::HashSet<&str> = wm_lower
-            .split_whitespace()
-            .filter(|w| w.len() > 3)
-            .collect();
+        let wm_words: std::collections::HashSet<&str> =
+            wm_lower.split_whitespace().filter(|w| w.len() > 3).collect();
         let overlap = part_words.intersection(&wm_words).count();
         (overlap as f64 / part_words.len() as f64) < 0.7
     });
@@ -2166,12 +2287,12 @@ pub(crate) async fn sync_context_sources(
     conversation_id: &str,
     conversation: &Conversation,
 ) -> Result<(), String> {
-    axagent_core::repo::context_source::delete_context_sources_by_conversation(db, conversation_id)
+    axagent_dao::repo::context_source::delete_context_sources_by_conversation(db, conversation_id)
         .await
         .map_err(|e| e.to_string())?;
 
     for kb_id in &conversation.enabled_knowledge_base_ids {
-        let title = axagent_core::repo::knowledge::get_knowledge_base(db, kb_id)
+        let title = axagent_dao::repo::knowledge::get_knowledge_base(db, kb_id)
             .await
             .map(|kb| kb.name)
             .unwrap_or_else(|_| kb_id.clone());
@@ -2183,13 +2304,13 @@ pub(crate) async fn sync_context_sources(
             title,
             summary: None,
         };
-        axagent_core::repo::context_source::add_context_source(db, &input)
+        axagent_dao::repo::context_source::add_context_source(db, &input)
             .await
             .map_err(|e| e.to_string())?;
     }
 
     for mem_id in &conversation.enabled_memory_namespace_ids {
-        let title = axagent_core::repo::memory::get_namespace(db, mem_id)
+        let title = axagent_dao::repo::memory::get_namespace(db, mem_id)
             .await
             .map(|ns| ns.name)
             .unwrap_or_else(|_| mem_id.clone());
@@ -2201,13 +2322,13 @@ pub(crate) async fn sync_context_sources(
             title,
             summary: None,
         };
-        axagent_core::repo::context_source::add_context_source(db, &input)
+        axagent_dao::repo::context_source::add_context_source(db, &input)
             .await
             .map_err(|e| e.to_string())?;
     }
 
     for wiki_id in &conversation.enabled_wiki_ids {
-        let title = axagent_core::repo::wiki::get_wiki(db, wiki_id)
+        let title = axagent_dao::repo::wiki::get_wiki(db, wiki_id)
             .await
             .map(|w| w.name)
             .unwrap_or_else(|_| wiki_id.clone());
@@ -2219,7 +2340,7 @@ pub(crate) async fn sync_context_sources(
             title,
             summary: None,
         };
-        axagent_core::repo::context_source::add_context_source(db, &input)
+        axagent_dao::repo::context_source::add_context_source(db, &input)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -2238,7 +2359,7 @@ pub(crate) async fn resolve_rag_ids(
     let mut mem = Vec::new();
     let mut wiki = Vec::new();
 
-    match axagent_core::repo::context_source::list_context_sources(db, conversation_id).await {
+    match axagent_dao::repo::context_source::list_context_sources(db, conversation_id).await {
         Ok(sources) => {
             for src in sources {
                 if !src.enabled {
@@ -2302,7 +2423,7 @@ pub(crate) fn apply_rag_token_budget(context_parts: &[String], budget: usize) ->
     let mut rag_tokens = 0usize;
     for (i, part) in context_parts.iter().enumerate() {
         let item = format!("<memory-item id=\"rag-{}\">\n{}\n</memory-item>", i, part);
-        let item_tokens = axagent_core::token_counter::estimate_tokens(&item);
+        let item_tokens = axagent_kit::token_counter::estimate_tokens(&item);
         if rag_tokens + item_tokens > budget {
             tracing::warn!(
                 "RAG context budget exceeded: {}+{} > {}, truncating at item {}",
@@ -2321,14 +2442,12 @@ pub(crate) fn apply_rag_token_budget(context_parts: &[String], budget: usize) ->
 #[test]
 pub(crate) fn build_message_content_turns_images_into_multipart_data_urls() {
     let temp_dir =
-        std::env::temp_dir().join(format!("axagent-vision-test-{}", axagent_core::utils::gen_id()));
+        std::env::temp_dir().join(format!("axagent-vision-test-{}", axagent_kit::utils::gen_id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let result = {
-        let file_store = axagent_core::file_store::FileStore::with_root(temp_dir.clone());
-        let saved = file_store
-            .save_file(b"abc", "image.png", "image/png")
-            .unwrap();
+        let file_store = axagent_storage::file_store::FileStore::with_root(temp_dir.clone());
+        let saved = file_store.save_file(b"abc", "image.png", "image/png").unwrap();
         let message = Message {
             id: "msg-1".into(),
             conversation_id: "conv-1".into(),
@@ -2384,11 +2503,11 @@ pub(crate) fn build_message_content_turns_images_into_multipart_data_urls() {
 #[test]
 pub(crate) fn build_message_content_uses_inline_attachment_data_when_file_path_is_missing() {
     let temp_dir =
-        std::env::temp_dir().join(format!("axagent-vision-test-{}", axagent_core::utils::gen_id()));
+        std::env::temp_dir().join(format!("axagent-vision-test-{}", axagent_kit::utils::gen_id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let result = {
-        let file_store = axagent_core::file_store::FileStore::with_root(temp_dir.clone());
+        let file_store = axagent_storage::file_store::FileStore::with_root(temp_dir.clone());
         let message = Message {
             id: "msg-1".into(),
             conversation_id: "conv-1".into(),
@@ -2441,12 +2560,12 @@ pub(crate) fn build_message_content_uses_inline_attachment_data_when_file_path_i
 
 #[tokio::test]
 async fn delete_conversation_removes_attached_files_and_records() {
-    let db = axagent_core::db::create_test_pool().await.unwrap().conn;
+    let db = axagent_dao::db::create_test_pool().await.unwrap().conn;
     let temp_dir = std::env::temp_dir()
-        .join(format!("axagent-conv-delete-test-{}", axagent_core::utils::gen_id()));
+        .join(format!("axagent-conv-delete-test-{}", axagent_kit::utils::gen_id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
-    let conversation = axagent_core::repo::conversation::create_conversation(
+    let conversation = axagent_dao::repo::conversation::create_conversation(
         &db,
         "Files cleanup",
         "model-1",
@@ -2456,17 +2575,12 @@ async fn delete_conversation_removes_attached_files_and_records() {
     .await
     .unwrap();
 
-    let file_store = axagent_core::file_store::FileStore::with_root(temp_dir.clone());
-    let saved = file_store
-        .save_file(b"cleanup me", "cleanup.png", "image/png")
-        .unwrap();
+    let file_store = axagent_storage::file_store::FileStore::with_root(temp_dir.clone());
+    let saved = file_store.save_file(b"cleanup me", "cleanup.png", "image/png").unwrap();
     let physical_path = temp_dir.join(&saved.storage_path);
-    assert!(
-        physical_path.exists(),
-        "fixture file must exist before deleting the conversation"
-    );
+    assert!(physical_path.exists(), "fixture file must exist before deleting the conversation");
 
-    axagent_core::repo::stored_file::create_stored_file(
+    axagent_dao::repo::stored_file::create_stored_file(
         &db,
         "file-1",
         &saved.hash,
@@ -2486,13 +2600,11 @@ async fn delete_conversation_removes_attached_files_and_records() {
         "deleting a conversation should clean up its attached files, got: {result:?}"
     );
     assert!(
-        axagent_core::repo::conversation::get_conversation(&db, &conversation.id)
-            .await
-            .is_err(),
+        axagent_dao::repo::conversation::get_conversation(&db, &conversation.id).await.is_err(),
         "conversation must be deleted"
     );
     assert!(
-        axagent_core::repo::stored_file::list_stored_files_by_conversation(&db, &conversation.id)
+        axagent_dao::repo::stored_file::list_stored_files_by_conversation(&db, &conversation.id)
             .await
             .unwrap()
             .is_empty(),
@@ -2511,11 +2623,11 @@ async fn delete_conversation_removes_attached_files_and_records() {
 pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() {
     use base64::Engine;
 
-    let db = axagent_core::db::create_test_pool().await.unwrap().conn;
+    let db = axagent_dao::db::create_test_pool().await.unwrap().conn;
     let temp_dir = std::env::temp_dir()
-        .join(format!("axagent-persist-attachments-test-{}", axagent_core::utils::gen_id()));
+        .join(format!("axagent-persist-attachments-test-{}", axagent_kit::utils::gen_id()));
     fs::create_dir_all(&temp_dir).unwrap();
-    let conversation = axagent_core::repo::conversation::create_conversation(
+    let conversation = axagent_dao::repo::conversation::create_conversation(
         &db,
         "Image indexing",
         "model-1",
@@ -2525,7 +2637,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
     .await
     .unwrap();
 
-    let vector_store = Arc::new(axagent_core::vector_store::VectorStore::new(db.clone()));
+    let vector_store = Arc::new(axagent_search::vector_store::VectorStore::new(db.clone()));
     let memory_service = {
         let storage = axagent_trajectory::TrajectoryStorage::new(std::sync::Arc::new(db.clone()));
         let ms = axagent_trajectory::MemoryService::new(std::sync::Arc::new(storage))
@@ -2552,6 +2664,9 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         similarity_threshold: 0.85,
     }));
     let state = crate::AppState {
+        credential_manager: Arc::new(axagent_credential::CredentialManager::new(
+            axagent_credential::CredentialStore::new(temp_dir.join("credentials"), [0; 32]),
+        )),
         gateway: Arc::new(tokio::sync::Mutex::new(None)),
         close_to_tray: Arc::new(AtomicBool::new(false)),
         app_data_dir: temp_dir.clone(),
@@ -2570,16 +2685,21 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         agent_ask_senders: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         agent_always_allowed: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         agent_prompters: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        agent_session_manager: Arc::new(axagent_agent::SessionManager::new(db.clone())),
+        agent_session_manager: {
+            let repo: Arc<dyn AgentSessionRepository> =
+                Arc::new(DaoAgentSessionRepository::new(Arc::new(db.clone())));
+            Arc::new(axagent_agent::SessionManager::new(repo))
+        },
         agent_cancel_tokens: Arc::new(DashMap::new()),
         agent_paused: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         running_agents: Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
+        steer_queue: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         reflector: Arc::new(axagent_agent::Reflector::new()),
         shared_memory: Arc::new(tokio::sync::RwLock::new(
             axagent_runtime::shared_memory::SharedMemory::new(),
         )),
         sub_agent_registry: Arc::new(tokio::sync::RwLock::new(
-            axagent_trajectory::SubAgentRegistry::new().unwrap_or_default(),
+            axagent_trajectory::SubAgentRegistry::new().await.unwrap_or_default(),
         )),
         trajectory_storage: trajectory_storage.clone(),
         memory_service: memory_service.clone(),
@@ -2632,6 +2752,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             axagent_trajectory::ParallelExecutionService::new(10),
         )),
         cron_job_store: Arc::new(axagent_runtime_core::CronJobStore::new_ephemeral()),
+        cron_scheduler: Arc::new(tokio::sync::RwLock::new(None)),
         platform_manager: Arc::new(
             axagent_runtime::message_gateway::platform_manager::PlatformManager::new(),
         ),
@@ -2647,7 +2768,6 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             axagent_tools::registry::UnifiedToolRegistry::new(),
         )),
         work_engine: Arc::new(axagent_runtime::work_engine::WorkEngine::new(
-            Arc::new(db.clone()),
             [0; 32],
             Arc::new(axagent_providers::registry::ProviderRegistry::create_default())
                 as Arc<dyn axagent_harness::registry::ProviderRegistry>,
@@ -2658,11 +2778,13 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         proactive_service: Arc::new(tokio::sync::RwLock::new(ProactiveService::new())),
         dashboard_registry: None,
         webhook_subscription_manager: None,
+        #[cfg(not(mobile))]
+        pty_manager: Arc::new(axagent_runtime::pty::PtyManager::new()),
         semantic_cache: semantic_cache.clone(),
         prompt_cache: Arc::new(PromptCache::new()),
         harness: axagent_runtime::harness::RuntimeHarness::new(
             axagent_runtime::harness::HarnessDeps {
-                persistence: Arc::new(axagent_core::db::DbHandle {
+                persistence: Arc::new(axagent_dao::db::DbHandle {
                     conn: db.clone(),
                     path: ":memory:".into(),
                 }) as Arc<dyn axagent_harness::Persistence>,
@@ -2680,6 +2802,8 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         #[cfg(target_os = "android")]
         browser_client: Arc::new(tokio::sync::Mutex::new(None)),
         dream_consolidator: Arc::new(axagent_trajectory::DreamConsolidator::new()),
+        cost_aware_router: Arc::new(crate::smart_router::CostAwareRouter::new()),
+        stream_reporter: Arc::new(tokio::sync::RwLock::new(None)),
         text_grad_engine: Arc::new(tokio::sync::Mutex::new(
             axagent_trajectory::TextGradEngine::new(
                 axagent_trajectory::ComputationGraph::new(),
@@ -2728,12 +2852,12 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             axagent_plugins::PluginManagerConfig::new(temp_dir.clone()),
         ))),
         shutdown_token: tokio_util::sync::CancellationToken::new(),
-        file_authorizer: Arc::new(axagent_core::file_authorizer::FileAuthorizer::new()),
+        file_authorizer: Arc::new(axagent_storage::file_authorizer::FileAuthorizer::new()),
         session_share_manager: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         // ── Phase 3 P1 Task 3.1: domain sub-states ──
         infra: crate::state::InfraState::new(
             axagent_runtime::harness::RuntimeHarness::new(axagent_runtime::harness::HarnessDeps {
-                persistence: Arc::new(axagent_core::db::DbHandle {
+                persistence: Arc::new(axagent_dao::db::DbHandle {
                     conn: db.clone(),
                     path: ":memory:".into(),
                 }) as Arc<dyn axagent_harness::Persistence>,
@@ -2745,7 +2869,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             }),
             vector_store.clone(),
             Arc::new(tokio::sync::Semaphore::new(2)),
-            Arc::new(axagent_core::file_authorizer::FileAuthorizer::new()),
+            Arc::new(axagent_storage::file_authorizer::FileAuthorizer::new()),
             temp_dir.clone(),
         ),
         gateway_state: crate::state::GatewayState::new(Arc::new(tokio::sync::Mutex::new(None))),
@@ -2762,9 +2886,13 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         ),
         agent: crate::state::AgentState::new(
-            Arc::new(axagent_agent::SessionManager::new(db.clone())),
+            Arc::new(axagent_agent::SessionManager::new_for_test(Arc::new(
+                DaoAgentSessionRepository::new(Arc::new(db.clone())),
+            )
+                as Arc<dyn AgentSessionRepository>)),
             Arc::new(DashMap::new()),
             Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new())),
@@ -2777,7 +2905,6 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             )),
             Arc::new(tokio::sync::Mutex::new(axagent_tools::registry::UnifiedToolRegistry::new())),
             Arc::new(axagent_runtime::work_engine::WorkEngine::new(
-                Arc::new(db.clone()),
                 [0; 32],
                 Arc::new(axagent_providers::registry::ProviderRegistry::create_default())
                     as Arc<dyn axagent_harness::registry::ProviderRegistry>,
@@ -2786,7 +2913,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         memory: crate::state::MemoryState::new(
             Arc::new(tokio::sync::RwLock::new(axagent_runtime::shared_memory::SharedMemory::new())),
             Arc::new(tokio::sync::RwLock::new(
-                axagent_trajectory::SubAgentRegistry::new().unwrap_or_default(),
+                axagent_trajectory::SubAgentRegistry::new().await.unwrap_or_default(),
             )),
             memory_service.clone(),
             Arc::new(tokio::sync::Mutex::new(axagent_trajectory::NudgeService::new())),
@@ -2865,6 +2992,28 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
             )),
             Arc::new(tokio::sync::RwLock::new(ProactiveService::new())),
         ),
+        learning: crate::state::LearningEngineState::new(
+            Arc::new(tokio::sync::Mutex::new(axagent_trajectory::TextGradEngine::new(
+                axagent_trajectory::ComputationGraph::new(),
+                axagent_trajectory::TextGradConfig::default(),
+            ))),
+            Arc::new(tokio::sync::Mutex::new(axagent_trajectory::IntrinsicMotivationEngine::new(
+                axagent_trajectory::IntrinsicMotivationConfig::default(),
+            ))),
+            Arc::new(tokio::sync::Mutex::new(axagent_trajectory::CoevolutionEnvironment::new(
+                axagent_trajectory::CoevolutionConfig::default(),
+            ))),
+            Arc::new(tokio::sync::Mutex::new(
+                axagent_trajectory::ProcessRewardModel::default().with_default_provider("general"),
+            )),
+        ),
+        tool: crate::state::ToolState::new(Arc::new(tokio::sync::Mutex::new(
+            axagent_trajectory::AutoToolCreator::new(
+                axagent_trajectory::AutoToolCreatorConfig::default(),
+                Box::new(axagent_trajectory::DefaultLlmToolProvider::new()),
+                Box::new(axagent_trajectory::DefaultSandboxToolTester),
+            ),
+        ))),
     };
 
     let attachments = vec![AttachmentInput {
@@ -2874,11 +3023,9 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         data: base64::engine::general_purpose::STANDARD.encode(b"abc"),
     }];
 
-    axagent_core::storage_paths::set_documents_root(temp_dir.clone());
+    axagent_storage::storage_paths::set_documents_root(temp_dir.clone());
 
-    let persisted = persist_attachments(&state, &conversation.id, &attachments)
-        .await
-        .unwrap();
+    let persisted = persist_attachments(&state, &conversation.id, &attachments).await.unwrap();
     assert_eq!(persisted.len(), 1);
     assert!(
         persisted[0].file_path.starts_with("images/"),
@@ -2886,9 +3033,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
         persisted[0].file_path
     );
 
-    let stored_files = axagent_core::repo::stored_file::list_all_stored_files(&db)
-        .await
-        .unwrap();
+    let stored_files = axagent_dao::repo::stored_file::list_all_stored_files(&db).await.unwrap();
     assert_eq!(
         stored_files.len(),
         1,
@@ -2898,7 +3043,7 @@ pub(crate) async fn persist_attachments_registers_stored_files_for_files_page() 
     assert_eq!(stored_files[0].mime_type, "image/png");
 
     // Cleanup: remove file written to documents root
-    let _ = axagent_core::file_store::FileStore::new().delete_file(&persisted[0].file_path);
+    let _ = axagent_storage::file_store::FileStore::new().delete_file(&persisted[0].file_path);
     let _ = fs::remove_dir_all(&temp_dir);
 }
 

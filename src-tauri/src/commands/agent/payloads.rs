@@ -69,20 +69,6 @@ pub struct AgentErrorPayload {
     pub message: String,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentToolStartPayload {
-    #[serde(rename = "conversationId")]
-    pub conversation_id: String,
-    #[serde(rename = "assistantMessageId")]
-    pub assistant_message_id: String,
-    #[serde(rename = "toolUseId")]
-    pub tool_use_id: String,
-    #[serde(rename = "toolName")]
-    pub tool_name: String,
-    pub input: Value,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentToolUsePayload {
     #[serde(rename = "conversationId")]
@@ -94,24 +80,6 @@ pub struct AgentToolUsePayload {
     #[serde(rename = "toolName")]
     pub tool_name: String,
     pub input: Value,
-    #[serde(rename = "executionId")]
-    pub execution_id: Option<String>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentToolResultPayload {
-    #[serde(rename = "conversationId")]
-    pub conversation_id: String,
-    #[serde(rename = "assistantMessageId")]
-    pub assistant_message_id: String,
-    #[serde(rename = "toolUseId")]
-    pub tool_use_id: String,
-    #[serde(rename = "toolName")]
-    pub tool_name: String,
-    pub input: Value,
-    pub output: String,
-    pub is_error: bool,
     #[serde(rename = "executionId")]
     pub execution_id: Option<String>,
 }
@@ -146,39 +114,6 @@ pub struct PromptCachePayload {
     pub cache_read_input_tokens: u32,
     #[serde(rename = "tokenDrop")]
     pub token_drop: u32,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentPermissionPayload {
-    #[serde(rename = "conversationId")]
-    pub conversation_id: String,
-    #[serde(rename = "assistantMessageId")]
-    pub assistant_message_id: String,
-    #[serde(rename = "toolName")]
-    pub tool_name: String,
-    pub input: Value,
-    #[serde(rename = "riskLevel")]
-    pub risk_level: String,
-    #[serde(rename = "requestId")]
-    pub request_id: String,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubAgentCardPayload {
-    #[serde(rename = "conversationId")]
-    pub conversation_id: String,
-    #[serde(rename = "agentType")]
-    pub agent_type: String,
-    #[serde(rename = "agentName")]
-    pub agent_name: String,
-    pub description: String,
-    pub status: String,
-    #[serde(rename = "childConversationId")]
-    pub child_conversation_id: Option<String>,
-    #[serde(rename = "childSessionId")]
-    pub child_session_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +153,7 @@ pub struct AgentQueryRequest {
     /// Agent role for role-based tool filtering and system prompt selection.
     /// When set, only tools matching the role's `default_tools()` are exposed
     /// to the LLM, and the role's system prompt is prepended.
+    #[allow(dead_code)]
     pub role: Option<String>,
     /// Agent profile ID from the agent_profiles table. AgentProfile 是 Expert（技能）
     /// 和 AgentRole（岗位）的统一组装体，是 Agent 的唯一入口。
@@ -234,6 +170,10 @@ pub struct AgentOptions {
     /// 这些工具不会传给 LLM 也不会被执行。
     #[serde(rename = "disabledTools")]
     pub disabled_tools: Option<Vec<String>>,
+    /// 活跃功能域列表（例如 ["Core", "General"]），
+    /// 仅该域内的工具会传给 LLM。默认 ["Core", "General"]。
+    #[serde(rename = "activeDomains")]
+    pub active_domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -314,9 +254,6 @@ pub struct AgentGetSessionResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct AgentEnsureWorkspaceRequest {
-    #[serde(rename = "conversationId")]
-    #[allow(dead_code)]
-    pub conversation_id: String,
     #[serde(rename = "workspaceUri")]
     pub workspace_uri: Option<String>,
 }

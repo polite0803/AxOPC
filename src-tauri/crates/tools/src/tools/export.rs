@@ -4,7 +4,7 @@
 //!
 //! PdfInfo, DetectEncoding
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::Path;
@@ -35,15 +35,17 @@ impl Tool for PdfInfoTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::FileRead
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let file_path = input
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let file_path = input.get("path").and_then(|v| v.as_str()).unwrap_or_default();
         if file_path.is_empty() {
             return Ok(ToolResult::error("Error: path 是必需的"));
         }
@@ -87,15 +89,17 @@ impl Tool for DetectEncodingTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::FileRead
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::General
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
 
     async fn call(&self, input: Value, _ctx: &ToolContext) -> Result<ToolResult, ToolError> {
-        let file_path = input
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let file_path = input.get("path").and_then(|v| v.as_str()).unwrap_or_default();
         if file_path.is_empty() {
             return Ok(ToolResult::error("Error: path 是必需的"));
         }

@@ -4,17 +4,17 @@
 //!
 //! CiStatus / CiTrigger / CiListWorkflows
 
-use crate::{Tool, ToolCategory, ToolContext, ToolError, ToolResult};
+use crate::{Tool, ToolCategory, ToolContext, ToolDomain, ToolError, ToolResult};
 use async_trait::async_trait;
+use axagent_kit::utils::hide_window;
 use serde_json::Value;
 use std::process::Command;
 
 fn has_gh_cli() -> bool {
-    Command::new("gh")
-        .args(["--version"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("gh");
+    cmd.args(["--version"]);
+    hide_window(&mut cmd);
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 // ── CiStatusTool ──
@@ -48,6 +48,11 @@ impl Tool for CiStatusTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Automation
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -63,19 +68,17 @@ impl Tool for CiStatusTool {
         }
 
         let branch = input.get("branch").and_then(|v| v.as_str());
-        let limit = input
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5)
-            .to_string();
+        let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(5).to_string();
 
         let mut args = vec!["run", "list", "--limit", &limit];
         if let Some(b) = branch {
             args.extend(["--branch", b]);
         }
 
-        let output = Command::new("gh")
-            .args(&args)
+        let mut cmd = Command::new("gh");
+        cmd.args(&args);
+        hide_window(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| ToolError::execution_failed(format!("gh 命令执行失败: {}", e)))?;
 
@@ -120,6 +123,11 @@ impl Tool for CiTriggerTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Automation
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         false
     }
@@ -139,16 +147,15 @@ impl Tool for CiTriggerTool {
             .ok_or_else(|| ToolError::invalid_input("缺少 workflow 参数"))?;
         let git_ref = input["ref"].as_str().unwrap_or("HEAD");
 
-        let output = Command::new("gh")
-            .args(["workflow", "run", workflow, "--ref", git_ref])
+        let mut cmd = Command::new("gh");
+        cmd.args(["workflow", "run", workflow, "--ref", git_ref]);
+        hide_window(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| ToolError::execution_failed(format!("触发 CI 失败: {}", e)))?;
 
         if output.status.success() {
-            Ok(ToolResult::success(format!(
-                "✅ 已触发 CI 工作流: {} (ref: {})",
-                workflow, git_ref
-            )))
+            Ok(ToolResult::success(format!("✅ 已触发 CI 工作流: {} (ref: {})", workflow, git_ref)))
         } else {
             let err = String::from_utf8_lossy(&output.stderr);
             Err(ToolError::execution_failed(format!("触发 CI 失败: {}", err)))
@@ -174,6 +181,11 @@ impl Tool for CiListWorkflowsTool {
     fn category(&self) -> ToolCategory {
         ToolCategory::Automation
     }
+
+    fn domain(&self) -> ToolDomain {
+        ToolDomain::Devops
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         true
     }
@@ -188,8 +200,10 @@ impl Tool for CiListWorkflowsTool {
             ));
         }
 
-        let output = Command::new("gh")
-            .args(["workflow", "list"])
+        let mut cmd = Command::new("gh");
+        cmd.args(["workflow", "list"]);
+        hide_window(&mut cmd);
+        let output = cmd
             .output()
             .map_err(|e| ToolError::execution_failed(format!("gh 命令执行失败: {}", e)))?;
 

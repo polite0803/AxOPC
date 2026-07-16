@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// 1.97 起 clippy::items_after_test_module 升级为 warn(在 `-D warnings` 下变 deny),
+// 历史上把测试模块放在文件中间以贴近被测代码,这里显式 allow 保留现有排版。
+#![allow(clippy::items_after_test_module)]
+
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use axagent_core::constants::default_url;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::constants::default_url;
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
+use crate::url_utils::resolve_chat_url;
 use crate::{ProviderAdapter, ProviderRequestContext, build_http_client, parse_base64_data_url};
-use axagent_harness::url_utils::resolve_chat_url;
 
 const DEFAULT_BASE_URL: &str = default_url::ANTHROPIC_BASE;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -32,8 +38,8 @@ impl AnthropicAdapter {
             client: crate::build_default_http_client().unwrap_or_else(|e| {
                 tracing::warn!(
                     "{}",
-                    axagent_core::i18n::fmt_msg(
-                        axagent_core::i18n::I18nKey::ProviderHttpClientBuildFailed,
+                    axagent_harness::i18n::fmt_msg(
+                        axagent_harness::i18n::I18nKey::ProviderHttpClientBuildFailed,
                         &format!("Anthropic: {e}")
                     )
                 );
@@ -43,9 +49,7 @@ impl AnthropicAdapter {
     }
 
     fn base_url(ctx: &ProviderRequestContext) -> String {
-        ctx.base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        ctx.base_url.clone().unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
     fn chat_url(ctx: &ProviderRequestContext) -> String {
@@ -268,10 +272,7 @@ fn convert_messages(
                     },
                 };
 
-                result.push(AnthropicMessage {
-                    role: msg.role.clone(),
-                    content,
-                });
+                result.push(AnthropicMessage { role: msg.role.clone(), content });
             },
         }
     }
@@ -294,6 +295,39 @@ fn convert_messages(
     }
 
     (system, result)
+}
+
+/// Anthropic 不支持原生 response_format，通过在 system prompt 中注入 JSON Schema
+/// 约束来实现 Structured Output 强制契约。
+fn inject_structured_output_constraint(
+    system: Option<serde_json::Value>,
+    response_format: Option<&ResponseFormat>,
+) -> Option<serde_json::Value> {
+    let constraint = match response_format? {
+        ResponseFormat::JsonObject => {
+            "\n\nYou must respond with a valid JSON object. Do not include any text outside the JSON.".to_string()
+        }
+        ResponseFormat::JsonSchema { schema, .. } => {
+            format!(
+                "\n\nYou must respond with a valid JSON object that conforms to the following JSON Schema. Do not include any text outside the JSON.\n\n```json\n{}\n```",
+                serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string())
+            )
+        }
+    };
+
+    match system {
+        None => Some(serde_json::Value::String(constraint)),
+        Some(serde_json::Value::String(s)) => {
+            Some(serde_json::Value::String(format!("{s}{constraint}")))
+        },
+        Some(serde_json::Value::Array(arr)) => {
+            // cache-aware format: 追加一个 text block
+            let mut arr = arr;
+            arr.push(serde_json::json!({ "type": "text", "text": constraint }));
+            Some(serde_json::Value::Array(arr))
+        },
+        Some(other) => Some(other), // 不预期的格式，保持原样
+    }
 }
 
 /// Convert OpenAI-format tools to Anthropic-format tools.
@@ -331,9 +365,7 @@ mod tests {
                 ContentPart {
                     r#type: "image_url".to_string(),
                     text: None,
-                    image_url: Some(ImageUrl {
-                        url: "data:image/png;base64,YWJj".to_string(),
-                    }),
+                    image_url: Some(ImageUrl { url: "data:image/png;base64,YWJj".to_string() }),
                 },
             ]),
             tool_calls: None,
@@ -364,27 +396,23 @@ impl ProviderAdapter for AnthropicAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         let url = Self::chat_url(ctx);
         let (system, messages) = convert_messages(&request.messages);
+        let system = inject_structured_output_constraint(system, request.response_format.as_ref());
 
         let thinking = request.thinking_budget.and_then(|b| {
             if b == 0 {
                 None
             } else {
-                Some(AnthropicThinking {
-                    r#type: "enabled".to_string(),
-                    budget_tokens: b,
-                })
+                Some(AnthropicThinking { r#type: "enabled".to_string(), budget_tokens: b })
             }
         });
         let body = AnthropicRequest {
             model: request.model.clone(),
             messages,
-            max_tokens: request
-                .max_tokens
-                .unwrap_or(if thinking.is_some() { 16000 } else { 4096 }),
+            max_tokens: request.max_tokens.unwrap_or(if thinking.is_some() { 16000 } else { 4096 }),
             system,
             temperature: if thinking.is_some() {
                 None
@@ -417,17 +445,12 @@ impl ProviderAdapter for AnthropicAdapter {
 
         if !resp.status().is_success() {
             let s = resp.status();
-            let t = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("[body read error: {e}]"));
+            let t = resp.text().await.unwrap_or_else(|e| format!("[body read error: {e}]"));
             return Err(AxAgentError::Provider(format!("Anthropic API error {s}: {t}")));
         }
 
-        let ar: AnthropicResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let ar: AnthropicResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         let mut content = String::new();
         let mut thinking = None;
@@ -473,12 +496,11 @@ impl ProviderAdapter for AnthropicAdapter {
             content,
             thinking,
             usage: TokenUsage {
-                prompt_tokens: ar.usage.input_tokens,
-                completion_tokens: ar.usage.output_tokens,
-                total_tokens: ar.usage.input_tokens + ar.usage.output_tokens,
-                cache_creation_tokens: ar.usage.cache_creation_input_tokens,
-                cache_read_tokens: ar.usage.cache_read_input_tokens,
-                ..Default::default()
+                input_tokens: ar.usage.input_tokens,
+                output_tokens: ar.usage.output_tokens,
+                cache_creation_input_tokens: ar.usage.cache_creation_input_tokens.unwrap_or(0),
+                cache_read_input_tokens: ar.usage.cache_read_input_tokens.unwrap_or(0),
+                cache_miss_input_tokens: None,
             },
             tool_calls: if tool_calls.is_empty() {
                 None
@@ -503,22 +525,18 @@ impl ProviderAdapter for AnthropicAdapter {
         let url = Self::chat_url(ctx);
 
         let (system, messages) = convert_messages(&request.messages);
+        let system = inject_structured_output_constraint(system, request.response_format.as_ref());
         let thinking = request.thinking_budget.and_then(|b| {
             if b == 0 {
                 None
             } else {
-                Some(AnthropicThinking {
-                    r#type: "enabled".to_string(),
-                    budget_tokens: b,
-                })
+                Some(AnthropicThinking { r#type: "enabled".to_string(), budget_tokens: b })
             }
         });
         let body = AnthropicRequest {
             model: request.model.clone(),
             messages,
-            max_tokens: request
-                .max_tokens
-                .unwrap_or(if thinking.is_some() { 16000 } else { 4096 }),
+            max_tokens: request.max_tokens.unwrap_or(if thinking.is_some() { 16000 } else { 4096 }),
             system,
             temperature: if thinking.is_some() {
                 None
@@ -748,14 +766,12 @@ impl ProviderAdapter for AnthropicAdapter {
                                             done: false,
                                             is_final: None,
                                             usage: Some(TokenUsage {
-                                                prompt_tokens: accumulated_prompt_tokens,
-                                                completion_tokens: out,
-                                                total_tokens: accumulated_prompt_tokens + out,
-                                                cache_creation_tokens: Some(
+                                                input_tokens: accumulated_prompt_tokens,
+                                                output_tokens: out,
+                                                cache_creation_input_tokens:
                                                     accumulated_cache_creation,
-                                                ),
-                                                cache_read_tokens: Some(accumulated_cache_read),
-                                                ..Default::default()
+                                                cache_read_input_tokens: accumulated_cache_read,
+                                                cache_miss_input_tokens: None,
                                             }),
                                             tool_calls: None,
                                         }));
@@ -787,13 +803,11 @@ impl ProviderAdapter for AnthropicAdapter {
                                         || accumulated_cache_read > 0
                                     {
                                         Some(TokenUsage {
-                                            prompt_tokens: accumulated_prompt_tokens,
-                                            completion_tokens: accumulated_completion_tokens,
-                                            total_tokens: accumulated_prompt_tokens
-                                                + accumulated_completion_tokens,
-                                            cache_creation_tokens: Some(accumulated_cache_creation),
-                                            cache_read_tokens: Some(accumulated_cache_read),
-                                            ..Default::default()
+                                            input_tokens: accumulated_prompt_tokens,
+                                            output_tokens: accumulated_completion_tokens,
+                                            cache_creation_input_tokens: accumulated_cache_creation,
+                                            cache_read_input_tokens: accumulated_cache_read,
+                                            cache_miss_input_tokens: None,
                                         })
                                     } else {
                                         None
@@ -850,23 +864,18 @@ impl ProviderAdapter for AnthropicAdapter {
 
         if !resp.status().is_success() {
             let s = resp.status();
-            let t = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("[body read error: {e}]"));
+            let t = resp.text().await.unwrap_or_else(|e| format!("[body read error: {e}]"));
             return Err(AxAgentError::Provider(format!("Anthropic API error {s}: {t}")));
         }
 
-        let models: AnthropicModelsResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let models: AnthropicModelsResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         Ok(models
             .data
             .into_iter()
             .map(|m| {
-                let model_type = ModelType::detect(&m.id);
+                let model_type = axagent_harness::types::provider_model::detect_model_type(&m.id);
                 let mut caps = match model_type {
                     ModelType::Chat => vec![ModelCapability::TextChat],
                     ModelType::Embedding => vec![],

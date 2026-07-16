@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// 测试用 `PlatformConfig::default()` 后逐字段赋值更易读，避免每个 case 重复写出全部字段。
+// rust 1.97 起 clippy::field_reassign_with-default 升级为 deny,在此显式 allow。
+#![allow(clippy::field_reassign_with_default)]
+
 use axagent_runtime::message_gateway::platform_config::{PlatformConfig, PlatformConfigExt};
 
 #[test]
@@ -19,12 +23,7 @@ fn test_validate_telegram_requires_token() {
     config.telegram_enabled = true;
     let result = config.validate();
     assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Telegram bot token")
-    );
+    assert!(result.unwrap_err().to_string().contains("Telegram bot token"));
 }
 
 #[test]
@@ -42,12 +41,7 @@ fn test_validate_discord_requires_token() {
     config.discord_enabled = true;
     let result = config.validate();
     assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Discord bot token")
-    );
+    assert!(result.unwrap_err().to_string().contains("Discord bot token"));
 }
 
 #[test]
@@ -105,32 +99,12 @@ fn test_serialize_deserialize_config() {
 
 #[test]
 fn test_allowed_users_filtering() {
-    let config = PlatformConfig {
-        telegram_allowed_users: Some(vec![111, 222]),
-        ..Default::default()
-    };
+    let config =
+        PlatformConfig { telegram_allowed_users: Some(vec![111, 222]), ..Default::default() };
 
-    assert!(
-        config
-            .telegram_allowed_users
-            .as_ref()
-            .unwrap()
-            .contains(&111)
-    );
-    assert!(
-        config
-            .telegram_allowed_users
-            .as_ref()
-            .unwrap()
-            .contains(&222)
-    );
-    assert!(
-        !config
-            .telegram_allowed_users
-            .as_ref()
-            .unwrap()
-            .contains(&333)
-    );
+    assert!(config.telegram_allowed_users.as_ref().unwrap().contains(&111));
+    assert!(config.telegram_allowed_users.as_ref().unwrap().contains(&222));
+    assert!(!config.telegram_allowed_users.as_ref().unwrap().contains(&333));
 }
 
 #[test]

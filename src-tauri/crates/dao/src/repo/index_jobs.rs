@@ -146,11 +146,7 @@ pub async fn list_retryable_failed_jobs(db: &DatabaseConnection) -> Result<Vec<I
     let retry_col = Expr::col(index_jobs::Column::RetryCount);
     let max_col = Expr::col(index_jobs::Column::MaxRetries);
     let models = index_jobs::Entity::find()
-        .filter(
-            index_jobs::Column::Status
-                .eq(INDEX_JOB_STATUS_FAILED)
-                .and(retry_col.lt(max_col)),
-        )
+        .filter(index_jobs::Column::Status.eq(INDEX_JOB_STATUS_FAILED).and(retry_col.lt(max_col)))
         .order_by_asc(index_jobs::Column::CreatedAt)
         .all(db)
         .await?;
@@ -263,9 +259,11 @@ pub async fn mark_job_failed(db: &DatabaseConnection, id: &str, error: &str) -> 
         .ok_or_else(|| AxAgentError::NotFound(format!("IndexJob {}", id)))?;
 
     let mut am: index_jobs::ActiveModel = model.into();
-    let next_retry = am.retry_count.clone().unwrap() + 1;
+    let retry_count = am.retry_count.clone().unwrap();
+    let next_retry = retry_count + 1;
 
-    if next_retry < am.max_retries.clone().unwrap() {
+    let max_retries = am.max_retries.clone().unwrap();
+    if next_retry < max_retries {
         am.status = Set(INDEX_JOB_STATUS_RETRYING.to_string());
     } else {
         let now = std::time::SystemTime::now()
@@ -305,9 +303,8 @@ pub async fn cancel_job(db: &DatabaseConnection, id: &str) -> Result<()> {
         .ok_or_else(|| AxAgentError::NotFound(format!("IndexJob {}", id)))?;
 
     let mut am: index_jobs::ActiveModel = model.into();
-    if am.status.clone().unwrap() != INDEX_JOB_STATUS_PROCESSING
-        && am.status.clone().unwrap() != INDEX_JOB_STATUS_PENDING
-    {
+    let status = am.status.clone().unwrap();
+    if status != INDEX_JOB_STATUS_PROCESSING && status != INDEX_JOB_STATUS_PENDING {
         return Err(AxAgentError::Validation(
             "Can only cancel pending or processing jobs".to_string(),
         ));
@@ -345,10 +342,8 @@ pub async fn cancel_pending_jobs_for_item(
 }
 
 pub async fn count_jobs_by_status(db: &DatabaseConnection, status: &str) -> Result<u64> {
-    let count = index_jobs::Entity::find()
-        .filter(index_jobs::Column::Status.eq(status))
-        .count(db)
-        .await?;
+    let count =
+        index_jobs::Entity::find().filter(index_jobs::Column::Status.eq(status)).count(db).await?;
     Ok(count)
 }
 

@@ -14,18 +14,20 @@ pub fn start_background_services(
     app_dir: std::path::PathBuf,
     _tray_language: String,
 ) {
+    init_mcp_oauth(state);
     start_auto_backup(app, state, app_dir.clone());
-    start_webdav_sync(app, state, app_dir);
+    start_webdav_sync(app, state, app_dir.clone());
     #[cfg(not(mobile))]
     start_tray(app, &_tray_language);
     start_closed_loop_service(app, state);
     start_insight_generation(state);
     start_pattern_learning(state);
     start_cross_session_learning(state);
-    start_rl_reward_computation(state);
+    start_rl_reward_computation(state, app_dir);
     start_batch_processing(state);
     start_user_profile_persistence(state);
     start_skill_evolution(state);
+    start_dream_consolidation(state);
     start_auto_tool_observation(state);
     start_text_grad_analysis(state);
     start_cron_scheduler(state);
@@ -36,6 +38,20 @@ pub fn start_background_services(
     start_trajectory_cleanup(state);
     start_index_job_service(app, state);
     start_plugins(state);
+}
+
+/// 初始化 MCP OAuth 凭据存储的全局单例。
+///
+/// 必须在任何 MCP 工具调用前完成，否则 `McpOAuthStore::try_global()` 返回 `None`，
+/// 受保护服务器将按匿名方式连接（很可能 401）。
+fn init_mcp_oauth(state: &AppState) {
+    let master_key = state.harness.master_key_owned();
+    let crypto = std::sync::Arc::new(
+        axagent_crypto::platform_adapter_impl::DefaultCryptoService::new(master_key),
+    );
+    let store = std::sync::Arc::new(axagent_mcp::mcp_oauth::McpOAuthStore::new(crypto));
+    axagent_mcp::mcp_oauth::McpOAuthStore::init_global(store);
+    tracing::info!("[McpOAuth] 全局 OAuth 凭据存储已初始化");
 }
 
 fn start_plugins(state: &AppState) {
@@ -80,24 +96,31 @@ fn start_plugins(state: &AppState) {
     });
 }
 
-fn start_auto_backup(_app: &tauri::AppHandle, state: &AppState, app_dir: std::path::PathBuf) {
+fn start_auto_backup(app: &tauri::AppHandle, state: &AppState, app_dir: std::path::PathBuf) {
     let db = state.harness.db().clone();
     let app_data = app_dir.clone();
     let handle = state.auto_backup_handle.clone();
     let shutdown_token = state.shutdown_token.clone();
+    let app_for_emit = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Ok(settings) = axagent_core::repo::settings::get_settings(&db).await {
+        if let Ok(settings) = axagent_dao::repo::settings::get_settings(&db).await {
             if settings.auto_backup_enabled && settings.auto_backup_interval_hours > 0 {
                 let backup_dir_setting =
-                    axagent_core::path_vars::decode_path_opt(&settings.backup_dir);
+                    axagent_storage::path_vars::decode_path_opt(&settings.backup_dir);
                 let interval = settings.auto_backup_interval_hours;
                 let max_count = settings.auto_backup_max_count;
                 let interval_secs = interval as u64 * 3600;
                 let db2 = db.clone();
                 let app_dir2 = app_data.clone();
                 let shutdown_token = shutdown_token.clone();
+                let app_for_backup = app_for_emit.clone();
 
-                let initial_delay_secs = match axagent_core::repo::backup::list_backups(&db).await {
+                let initial_delay_secs = match axagent_dao::repo::backup::list_backups(
+                    &db,
+                    &axagent_storage::DefaultPathEncoder,
+                )
+                .await
+                {
                     Ok(backups) if !backups.is_empty() => {
                         let last_ts = &backups[0].created_at;
                         if let Ok(last_time) =
@@ -126,19 +149,27 @@ fn start_auto_backup(_app: &tauri::AppHandle, state: &AppState, app_dir: std::pa
                                 break;
                             }
                             _ = tokio::time::sleep(dur) => {
-                                let backup_dir = axagent_core::repo::backup::resolve_backup_dir(
+                                let backup_dir = axagent_dao::repo::backup::resolve_backup_dir(
                                     backup_dir_setting.as_deref(),
                                     &app_dir2,
                                 );
                                 if let Err(e) =
-                                    axagent_core::repo::backup::create_backup(&db2, "sqlite", &backup_dir)
+                                    axagent_dao::repo::backup::create_backup(&db2, "sqlite", &backup_dir, &axagent_storage::DefaultPathEncoder)
                                         .await
                                 {
                                     tracing::warn!("Auto-backup failed: {}", e);
+                                    let _ = app_for_backup.emit("auto-backup-completed", serde_json::json!({
+                                        "success": false,
+                                        "error": e.to_string(),
+                                    }));
                                 } else {
                                     tracing::info!("Auto-backup created");
+                                    let _ = app_for_backup.emit("auto-backup-completed", serde_json::json!({
+                                        "success": true,
+                                        "message": "Auto-backup created successfully",
+                                    }));
                                     let _ =
-                                        axagent_core::repo::backup::cleanup_old_backups(&db2, max_count)
+                                        axagent_dao::repo::backup::cleanup_old_backups(&db2, max_count, &axagent_storage::DefaultPathEncoder)
                                             .await;
                                 }
                             }
@@ -193,7 +224,7 @@ fn start_platform_adapters(state: &AppState) {
     let db = state.harness.db().clone();
 
     tauri::async_runtime::spawn(async move {
-        let config = axagent_core::repo::platform_config::get_platform_config(&db).await;
+        let config = axagent_dao::repo::platform_config::get_platform_config(&db).await;
         match platform_manager.reconcile(&config).await {
             Ok(report) => {
                 if !report.started.is_empty() {
@@ -219,21 +250,22 @@ fn start_platform_adapters(state: &AppState) {
     });
 }
 
-fn start_webdav_sync(_app: &tauri::AppHandle, state: &AppState, app_dir: std::path::PathBuf) {
+fn start_webdav_sync(app: &tauri::AppHandle, state: &AppState, app_dir: std::path::PathBuf) {
     let db = state.harness.db().clone();
     let master_key = state.harness.master_key_owned();
     let app_data_dir = app_dir.clone();
     let handle = state.webdav_sync_handle.clone();
     let shutdown_token = state.shutdown_token.clone();
+    let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Ok(settings) = axagent_core::repo::settings::get_settings(&db).await {
+        if let Ok(settings) = axagent_dao::repo::settings::get_settings(&db).await {
             if settings.webdav_sync_enabled && settings.webdav_sync_interval_minutes > 0 {
                 let db2 = db.clone();
                 let interval = settings.webdav_sync_interval_minutes;
                 let interval_secs = interval as u64 * 60;
 
                 let initial_delay_secs =
-                    match axagent_core::repo::settings::get_setting(&db, "webdav_last_sync_time")
+                    match axagent_dao::repo::settings::get_setting(&db, "webdav_last_sync_time")
                         .await
                     {
                         Ok(Some(ts)) => {
@@ -251,6 +283,7 @@ fn start_webdav_sync(_app: &tauri::AppHandle, state: &AppState, app_dir: std::pa
                     };
 
                 let task = crate::commands::webdav::spawn_webdav_sync_task(
+                    app_clone,
                     db2,
                     master_key,
                     app_data_dir,
@@ -276,7 +309,7 @@ fn start_closed_loop_service(_app: &tauri::AppHandle, state: &AppState) {
     let closed_loop = state.closed_loop_service.clone();
     let nudge_service = state.nudge_service.clone();
     tauri::async_runtime::spawn(async move {
-        if let Ok(settings) = axagent_core::repo::settings::get_settings(&db).await {
+        if let Ok(settings) = axagent_dao::repo::settings::get_settings(&db).await {
             if settings.closed_loop_enabled {
                 closed_loop.start();
                 let interval_minutes = settings.closed_loop_interval_minutes.max(1);
@@ -454,16 +487,16 @@ fn start_cross_session_learning(state: &AppState) {
     });
 }
 
-fn start_rl_reward_computation(state: &AppState) {
+fn start_rl_reward_computation(state: &AppState, app_dir: std::path::PathBuf) {
     let trajectory_storage = state.trajectory_storage.clone();
     let rl_engine = state.rl_engine.clone();
     let insight_system = state.insight_system.clone();
     let process_reward_model = state.process_reward_model.clone();
-    let db = state.harness.db().clone();
+    let _db = state.harness.db().clone();
     let master_key = state.harness.master_key_owned();
     tauri::async_runtime::spawn(async move {
         if let Some(bridge) =
-            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&db, &master_key).await
+            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&master_key).await
         {
             {
                 let mut rl = rl_engine.write().await;
@@ -498,8 +531,8 @@ fn start_rl_reward_computation(state: &AppState) {
             let mut total_advantages = 0;
             let mut total_prm_rewards = 0;
             for trajectory in &mut trajectories {
-                if trajectory.rewards.is_empty() {
-                    let mut rewards = rl.compute_rewards(trajectory);
+                {
+                    let mut rewards = rl.compute_rewards(trajectory).await;
                     total_rewards += rewards.len();
                     rl.shape_rewards(&mut rewards);
                     reward_normalizer.normalize(&mut rewards);
@@ -540,6 +573,12 @@ fn start_rl_reward_computation(state: &AppState) {
                                 avg_advantage,
                                 gradients
                             );
+                            // M7-C: 桥接 compute_policy_gradient → RLOptimizer 权重更新
+                            if !gradients.is_empty() {
+                                let mut opt =
+                                    crate::commands::_shared_state::SHARED_OPTIMIZER.write().await;
+                                opt.apply_gradients(&gradients);
+                            }
                         }
                     }
                     let total_reward: f64 = trajectory.rewards.iter().map(|r| r.value).sum();
@@ -558,10 +597,8 @@ fn start_rl_reward_computation(state: &AppState) {
                     total_prm_rewards,
                     trajectories.len()
                 );
-                let reward_trajectories: Vec<_> = trajectories
-                    .iter()
-                    .filter(|t| !t.rewards.is_empty())
-                    .collect();
+                let reward_trajectories: Vec<_> =
+                    trajectories.iter().filter(|t| !t.rewards.is_empty()).collect();
                 if reward_trajectories.len() >= 3 {
                     let avg_reward: f64 = reward_trajectories
                         .iter()
@@ -588,6 +625,12 @@ fn start_rl_reward_computation(state: &AppState) {
                     });
                 }
             }
+            // M7-E: 每轮遍历结束保存 RLOptimizer 状态
+            let save_dir = app_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::commands::_shared_state::save_rl_optimizer(&save_dir);
+            })
+            .await;
         }
     });
 }
@@ -680,13 +723,13 @@ fn start_skill_evolution(state: &AppState) {
     let constitution = state.constitution.clone();
     let intrinsic_motivation = state.intrinsic_motivation.clone();
     let coevolution_env = state.coevolution_env.clone();
-    let db = state.harness.db().clone();
+    let _db = state.harness.db().clone();
     let master_key = state.harness.master_key_owned();
     tauri::async_runtime::spawn(async move {
         if let Some(bridge) =
-            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&db, &master_key).await
+            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&master_key).await
         {
-            let mut engine = skill_evolution_engine.lock().await;
+            let engine = skill_evolution_engine.lock().await;
             engine.set_llm_provider(std::sync::Arc::new(bridge));
             drop(engine);
             tracing::info!("[evolution] LLM provider injected into SkillEvolutionEngine");
@@ -695,6 +738,8 @@ fn start_skill_evolution(state: &AppState) {
         let interval = std::time::Duration::from_secs(45 * 60);
         let success_threshold = 0.5;
         let min_usages = 3;
+        // P1: 连续失败次数阈值，达到即触发自动进化
+        let auto_trigger_consecutive_failures: u32 = 3;
         loop {
             tokio::time::sleep(interval).await;
             let skills: Vec<axagent_trajectory::Skill> = match trajectory_storage.get_skills().await
@@ -707,14 +752,18 @@ fn start_skill_evolution(state: &AppState) {
             };
             let weak_skills: Vec<_> = skills
                 .into_iter()
-                .filter(|s| s.total_usages >= min_usages && s.success_rate < success_threshold)
+                .filter(|s| {
+                    s.consecutive_failures >= auto_trigger_consecutive_failures
+                        || (s.total_usages >= min_usages && s.success_rate < success_threshold)
+                })
                 .collect();
             if weak_skills.is_empty() {
                 continue;
             }
             tracing::info!(
-                "[evolution] Found {} skills below success threshold ({:.0}%)",
+                "[evolution] Found {} skills to evolve (consecutive_failures>={} or success<{:.0}%)",
                 weak_skills.len(),
+                auto_trigger_consecutive_failures,
                 success_threshold * 100.0
             );
             let test_trajectories: Vec<axagent_trajectory::Trajectory> =
@@ -751,17 +800,10 @@ fn start_skill_evolution(state: &AppState) {
                         tracing::info!(
                             "[evolution] Constitution warnings for skill '{}' evolution: {:?}",
                             skill.name,
-                            violations
-                                .iter()
-                                .map(|v| &v.description)
-                                .collect::<Vec<_>>()
+                            violations.iter().map(|v| &v.description).collect::<Vec<_>>()
                         );
                     }
-                    if modification
-                        .validation_result
-                        .as_ref()
-                        .is_some_and(|v| v.success)
-                    {
+                    if modification.validation_result.as_ref().is_some_and(|v| v.success) {
                         tracing::info!(
                             "[evolution] Skill '{}' evolved: {} (confidence={:.3})",
                             skill.name,
@@ -935,6 +977,87 @@ fn start_skill_watcher(app: &tauri::AppHandle, state: &AppState) {
     });
 }
 
+/// Dream 巩固定时任务
+///
+/// 每 30 分钟检查一次：
+/// 1. 通过 trajectory 数量增量检测新会话，调用 record_new_session 累加计数
+/// 2. 检查 should_consolidate 门控（启用/未运行/间隔/会话数/锁）
+/// 3. 满足门控则执行 consolidate（经验回放→知识蒸馏→对比学习→建议生成）
+fn start_dream_consolidation(state: &AppState) {
+    let consolidator = state.dream_consolidator.clone();
+    let trajectory_storage = state.trajectory_storage.clone();
+    let last_trajectory_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let last_count = last_trajectory_count.clone();
+    tauri::async_runtime::spawn(async move {
+        // 初始化 trajectory 基线计数
+        if let Ok(trajs) = trajectory_storage.get_trajectories(Some(10000)).await {
+            last_count.store(trajs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let interval = std::time::Duration::from_secs(30 * 60);
+        loop {
+            tokio::time::sleep(interval).await;
+
+            // 检测新会话：trajectory 数量增量即为新会话数
+            let current_count = match trajectory_storage.get_trajectories(Some(10000)).await {
+                Ok(trajs) => trajs.len() as u64,
+                Err(e) => {
+                    tracing::warn!("[dream] 获取 trajectory 失败: {}", e);
+                    continue;
+                },
+            };
+            let prev_count = last_count.swap(current_count, std::sync::atomic::Ordering::Relaxed);
+            // 首次循环 prev_count == u64::MAX（基线），跳过计数
+            if prev_count != u64::MAX && current_count > prev_count {
+                let new_sessions = (current_count - prev_count) as usize;
+                for _ in 0..new_sessions {
+                    consolidator.record_new_session().await;
+                }
+                tracing::info!("[dream] 记录 {} 个新会话", new_sessions);
+            }
+
+            // 检查门控条件
+            if !consolidator.should_consolidate().await {
+                continue;
+            }
+
+            tracing::info!("[dream] 开始执行巩固...");
+            let result = consolidator
+                .consolidate(
+                    Some(&|n| tracing::info!("[dream] 提取 {} 条记忆", n)),
+                    Some(&|n| tracing::info!("[dream] 发现 {} 个模式", n)),
+                    Some(&|n| tracing::info!("[dream] 生成 {} 个建议", n)),
+                )
+                .await;
+
+            if result.executed {
+                tracing::info!(
+                    "[dream] 巩固完成: {} 条记忆, {} 个模式, {} 个建议, 耗时 {} 秒",
+                    result.memories_extracted,
+                    result.patterns_discovered,
+                    result.suggestions_generated,
+                    result.duration_secs
+                );
+
+                // Dream↔Evolution 联动：发现新模式时提示可能需要触发技能进化
+                // 注意：不直接调用 SkillEvolutionEngine（避免循环依赖），
+                // 仅记录日志，由独立的 start_skill_evolution 定时任务在下一轮自动检测弱技能并进化
+                if result.patterns_discovered > 0 {
+                    tracing::info!(
+                        "[dream] 发现 {} 个新模式，下一轮 skill evolution 将评估是否需要进化相关技能",
+                        result.patterns_discovered
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    "[dream] 巩固未执行: {}",
+                    result.error.as_deref().unwrap_or("未知原因")
+                );
+            }
+        }
+    });
+}
+
 fn start_memory_decay_tick(state: &AppState) {
     let memory_service = state.memory_service.clone();
     tauri::async_runtime::spawn(async move {
@@ -954,11 +1077,11 @@ fn start_memory_decay_tick(state: &AppState) {
 fn start_auto_tool_observation(state: &AppState) {
     let trajectory_storage = state.trajectory_storage.clone();
     let auto_tool_creator = state.auto_tool_creator.clone();
-    let db = state.harness.db().clone();
+    let _db = state.harness.db().clone();
     let master_key = state.harness.master_key_owned();
     tauri::async_runtime::spawn(async move {
         if let Some(bridge) =
-            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&db, &master_key).await
+            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&master_key).await
         {
             let mut atc = auto_tool_creator.lock().await;
             atc.set_llm_provider(Box::new(bridge));
@@ -992,10 +1115,7 @@ fn start_auto_tool_observation(state: &AppState) {
                 );
 
                 for (pattern, count) in frequent.iter().take(2) {
-                    if atc
-                        .get_tool(&axagent_trajectory::slugify(pattern))
-                        .is_none()
-                    {
+                    if atc.get_tool(&axagent_trajectory::slugify(pattern)).is_none() {
                         match atc
                             .create_tool_from_pattern(
                                 pattern,
@@ -1030,11 +1150,11 @@ fn start_auto_tool_observation(state: &AppState) {
 fn start_text_grad_analysis(state: &AppState) {
     let trajectory_storage = state.trajectory_storage.clone();
     let text_grad_engine = state.text_grad_engine.clone();
-    let db = state.harness.db().clone();
+    let _db = state.harness.db().clone();
     let master_key = state.harness.master_key_owned();
     tauri::async_runtime::spawn(async move {
         if let Some(bridge) =
-            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&db, &master_key).await
+            axagent_runtime::llm_bridge::build_llm_bridge_from_db(&master_key).await
         {
             let mut engine = text_grad_engine.lock().await;
             engine.set_provider(bridge);
@@ -1074,35 +1194,33 @@ fn start_text_grad_analysis(state: &AppState) {
                 }
 
                 if !trajectory.steps.is_empty() {
-                    let last_step = trajectory
-                        .steps
-                        .last()
-                        .expect("is_empty check guarantees Some");
-                    let feedback = match trajectory.outcome {
-                        axagent_trajectory::TrajectoryOutcome::Success => {
-                            format!("Task succeeded: {}", topic)
-                        },
-                        axagent_trajectory::TrajectoryOutcome::Failure => {
-                            format!(
-                                "Task failed: {} - last step: {}",
-                                topic,
-                                &last_step.content.chars().take(100).collect::<String>()
-                            )
-                        },
-                        axagent_trajectory::TrajectoryOutcome::Partial => {
-                            format!("Task partially completed: {}", topic)
-                        },
-                        axagent_trajectory::TrajectoryOutcome::Abandoned => {
-                            format!("Task abandoned: {}", topic)
-                        },
-                    };
-                    let last_id = format!(
-                        "{}_{}",
-                        &session_id[..session_id.len().min(8)],
-                        trajectory.steps.len() - 1
-                    );
-                    let _ = engine.forward();
-                    let _ = engine.backward(&last_id, &feedback).await;
+                    if let Some(last_step) = trajectory.steps.last() {
+                        let feedback = match trajectory.outcome {
+                            axagent_trajectory::TrajectoryOutcome::Success => {
+                                format!("Task succeeded: {}", topic)
+                            },
+                            axagent_trajectory::TrajectoryOutcome::Failure => {
+                                format!(
+                                    "Task failed: {} - last step: {}",
+                                    topic,
+                                    last_step.content.chars().take(100).collect::<String>()
+                                )
+                            },
+                            axagent_trajectory::TrajectoryOutcome::Partial => {
+                                format!("Task partially completed: {}", topic)
+                            },
+                            axagent_trajectory::TrajectoryOutcome::Abandoned => {
+                                format!("Task abandoned: {}", topic)
+                            },
+                        };
+                        let last_id = format!(
+                            "{}_{}",
+                            &session_id[..session_id.len().min(8)],
+                            trajectory.steps.len() - 1
+                        );
+                        let _ = engine.forward();
+                        let _ = engine.backward(&last_id, &feedback).await;
+                    }
                 }
             }
 
@@ -1137,14 +1255,14 @@ fn start_cron_scheduler(state: &AppState) {
                 Box::pin(async move {
                     let reg = registry.lock().await;
                     let known = reg.list_all_tool_names().contains(&tool_name)
-                        || reg.mcp_tools.contains_key(&tool_name);
+                        || reg.mcp.mcp_tools.contains_key(&tool_name);
                     if known {
                         let registry = registry.clone();
                         let cb: axagent_runtime::work_engine::ToolCallback =
                             std::sync::Arc::new(move |tn: String, args: serde_json::Value| {
                                 let registry = registry.clone();
                                 Box::pin(async move {
-                                    let mut reg = registry.lock().await;
+                                    let reg = registry.lock().await;
                                     let input_str = serde_json::to_string(&args)
                                         .unwrap_or_else(|_| "{}".to_string());
                                     match reg.execute(&tn, &input_str).await {
@@ -1189,9 +1307,8 @@ fn start_cron_scheduler(state: &AppState) {
                     }
                 })
             });
-        let rt = tokio::runtime::Runtime::new()
-            .expect("Failed to create tokio runtime for tool resolver");
-        rt.block_on(state.work_engine.set_tool_resolver(resolver));
+        // 复用 Tauri 全局 runtime，避免一次性创建/销毁 runtime 的开销。
+        tauri::async_runtime::block_on(state.work_engine.set_tool_resolver(resolver));
     }
 
     // 设置 RAG 知识源检索回调（供工作流 Agent 节点从知识库/记忆/Wiki 检索上下文）
@@ -1208,7 +1325,7 @@ fn start_cron_scheduler(state: &AppState) {
                 let vector_store = vector_store.clone();
                 Box::pin(async move {
                     let embed_fn = crate::indexing::ProviderEmbedFn;
-                    let result = axagent_core::rag::collect_rag_context(
+                    let result = axagent_search::rag::collect_rag_context(
                         &db,
                         &master_key,
                         &vector_store,
@@ -1224,9 +1341,8 @@ fn start_cron_scheduler(state: &AppState) {
                 })
             },
         );
-        let rt = tokio::runtime::Runtime::new()
-            .expect("Failed to create tokio runtime for RAG callback");
-        rt.block_on(state.work_engine.set_rag_callback(rag_callback));
+        // 复用 Tauri 全局 runtime，避免一次性创建/销毁 runtime 的开销。
+        tauri::async_runtime::block_on(state.work_engine.set_rag_callback(rag_callback));
     }
 
     let work_engine = state.work_engine.clone();
@@ -1293,6 +1409,12 @@ fn start_cron_scheduler(state: &AppState) {
     });
 
     let scheduler = Arc::new(CronScheduler::new(store, Arc::new(executor)));
+
+    // 保存到 AppState 以便外部控制（停止/重启）
+    {
+        let mut state_scheduler = tauri::async_runtime::block_on(state.cron_scheduler.write());
+        *state_scheduler = Some(scheduler.clone());
+    }
 
     tauri::async_runtime::spawn(async move {
         scheduler.start().await;

@@ -8,7 +8,7 @@
 //! `CredentialManager` and injects the appropriate auth headers.
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 use std::time::Duration;
 
 use crate::work_engine::execution_state::ExecutionState;
@@ -72,9 +72,9 @@ impl NodeExecutorTrait for WebhookSendExecutor {
         if let Some(cid) = c.credential_id.as_deref()
             && let Some(cm) = &ctx.credential_manager
         {
-            match cm.get_credential(cid) {
-                Ok(cred) => {
-                    for (key, value) in cm.get_auth_headers(&cred).unwrap_or_default() {
+            match cm.get_auth_headers(cid).await {
+                Ok(headers) => {
+                    for (key, value) in headers {
                         req = req.header(&key, &value);
                     }
                 },
@@ -97,9 +97,7 @@ impl NodeExecutorTrait for WebhookSendExecutor {
         if let Some(ref body) = c.body
             && !body.trim().is_empty()
         {
-            req = req
-                .header("Content-Type", "application/json")
-                .body(body.clone());
+            req = req.header("Content-Type", "application/json").body(body.clone());
         }
 
         let start = std::time::Instant::now();
@@ -129,6 +127,7 @@ impl NodeExecutorTrait for WebhookSendExecutor {
             } else {
                 Some(c.output_var.clone())
             },
+            control: None,
         })
     }
 }

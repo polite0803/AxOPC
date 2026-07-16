@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct SkillMatch {
     pub skill: MatchedSkill,
     #[serde(rename = "matchScore")]
@@ -21,7 +20,6 @@ pub(crate) struct SkillMatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct MatchedSkill {
     pub id: String,
     pub name: String,
@@ -32,7 +30,6 @@ pub(crate) struct MatchedSkill {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[allow(dead_code)]
 pub(crate) enum MatchSource {
     Installed,
     Marketplace,
@@ -40,7 +37,6 @@ pub(crate) enum MatchSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct MatchingResult {
     pub matches: Vec<SkillMatch>,
     #[serde(rename = "bestMatch")]
@@ -59,10 +55,8 @@ pub enum Complexity {
     High,
 }
 
-#[allow(dead_code)]
 struct KeywordPatterns;
 
-#[allow(dead_code)]
 impl KeywordPatterns {
     fn get() -> HashMap<&'static str, Vec<&'static str>> {
         let mut patterns = HashMap::new();
@@ -101,14 +95,7 @@ impl KeywordPatterns {
         patterns.insert("humanizer", vec!["humanize", "ai text", "writing"]);
         patterns.insert(
             "data-analysis",
-            vec![
-                "data analysis",
-                "visualization",
-                "insights",
-                "analyze",
-                "compare",
-                "data sets",
-            ],
+            vec!["data analysis", "visualization", "insights", "analyze", "compare", "data sets"],
         );
         patterns
     }
@@ -118,30 +105,18 @@ struct ComplexityIndicators;
 
 impl ComplexityIndicators {
     fn get_high() -> Vec<&'static str> {
-        vec![
-            "analyze",
-            "compare",
-            "multiple",
-            "complex",
-            "integrate",
-            "migrate",
-            "build system",
-        ]
+        vec!["analyze", "compare", "multiple", "complex", "integrate", "migrate", "build system"]
     }
 
     fn get_medium() -> Vec<&'static str> {
-        vec![
-            "create", "generate", "process", "convert", "extract", "manage",
-        ]
+        vec!["create", "generate", "process", "convert", "extract", "manage"]
     }
 
-    #[allow(dead_code)]
     fn get_low() -> Vec<&'static str> {
         vec!["show", "tell", "what is", "how to", "find", "search"]
     }
 }
 
-#[allow(dead_code)]
 fn calculate_match_score(
     user_input: &str,
     skill_id: &str,
@@ -152,7 +127,7 @@ fn calculate_match_score(
     let input_lower = user_input.to_lowercase();
     let skill_id_lower = skill_id.to_lowercase();
     let skill_name_lower = skill_name.to_lowercase();
-    let reasons: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     let mut score: f64 = 0.0;
 
     let patterns = KeywordPatterns::get();
@@ -164,6 +139,7 @@ fn calculate_match_score(
         for keyword in keywords {
             if input_lower.contains(keyword) {
                 score += 0.3;
+                reasons.push(format!("openclaw skill id matches keyword '{}'", keyword));
             }
         }
     }
@@ -173,6 +149,7 @@ fn calculate_match_score(
             for keyword in keywords.iter() {
                 if input_lower.contains(keyword) {
                     score += 0.25;
+                    reasons.push(format!("pattern '{}' matched keyword '{}'", key, keyword));
                 }
             }
         }
@@ -181,6 +158,7 @@ fn calculate_match_score(
     for tag in skill_tags {
         if input_lower.contains(&tag.to_lowercase()) {
             score += 0.2;
+            reasons.push(format!("tag '{}' matched", tag));
         }
     }
 
@@ -188,6 +166,7 @@ fn calculate_match_score(
     for word in desc_words {
         if word.len() > 4 && input_lower.contains(&word.to_lowercase()) {
             score += 0.1;
+            reasons.push(format!("description word '{}' matched", word));
         }
     }
 
@@ -218,7 +197,6 @@ pub fn estimate_complexity_public(user_input: &str) -> Complexity {
     estimate_complexity(user_input)
 }
 
-#[allow(dead_code)]
 pub(crate) struct SkillMatcher {
     min_score_threshold: f64,
 }
@@ -229,18 +207,13 @@ impl Default for SkillMatcher {
     }
 }
 
-#[allow(dead_code)]
 impl SkillMatcher {
     pub(crate) fn new() -> Self {
-        Self {
-            min_score_threshold: 0.1,
-        }
+        Self { min_score_threshold: 0.1 }
     }
 
     pub(crate) fn with_threshold(min_score_threshold: f64) -> Self {
-        Self {
-            min_score_threshold,
-        }
+        Self { min_score_threshold }
     }
 
     pub(crate) fn find_matches(
@@ -253,7 +226,7 @@ impl SkillMatcher {
         for skill in installed_skills {
             let tags = skill.metadata.hermes.tags.clone();
 
-            let (score, _reasons) = calculate_match_score(
+            let (score, reasons) = calculate_match_score(
                 user_input,
                 &skill.id,
                 &skill.name,
@@ -273,16 +246,14 @@ impl SkillMatcher {
                 matches.push(SkillMatch {
                     skill: matched_skill,
                     match_score: score,
-                    match_reasons: Vec::new(),
+                    match_reasons: reasons,
                     source: MatchSource::Installed,
                 });
             }
         }
 
         matches.sort_by(|a, b| {
-            b.match_score
-                .partial_cmp(&a.match_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.match_score.partial_cmp(&a.match_score).unwrap_or(std::cmp::Ordering::Equal)
         });
 
         let best_match = matches.first().cloned();
@@ -304,7 +275,6 @@ impl SkillMatcher {
         }
     }
 
-    #[allow(dead_code)]
     fn suggest_marketplace_skills(&self, user_input: &str) -> Vec<String> {
         let input_lower = user_input.to_lowercase();
         let mut suggestions = Vec::new();
@@ -329,7 +299,6 @@ impl SkillMatcher {
     }
 }
 
-#[allow(dead_code)]
 impl Skill {
     pub(crate) fn to_matched_skill(&self) -> MatchedSkill {
         MatchedSkill {
@@ -367,6 +336,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             last_used_at: None,
+            consecutive_failures: 0,
+            last_failure_at: None,
             metadata: SkillMetadata {
                 hermes: HermesMetadata {
                     tags: tags_clone,

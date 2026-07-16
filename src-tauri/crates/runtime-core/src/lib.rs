@@ -31,6 +31,7 @@ pub mod compact_thresholds;
 pub mod compact_warning;
 pub mod config;
 pub mod config_validate;
+pub mod context_contributor;
 pub mod conversation;
 pub mod cron_job;
 pub mod execution_progress;
@@ -38,13 +39,15 @@ pub mod feature_flags;
 pub mod fork_bridge;
 pub mod hook_chain;
 pub mod hooks;
+pub mod interceptor_chain;
+pub mod interceptors;
 pub mod json;
 pub mod message_importance;
 pub mod permission_enforcer;
 pub mod retry_policy;
-pub use retry_policy::{BackoffStrategy, FallbackStrategy, RetryPolicy};
+pub use retry_policy::{BackoffStrategy, FallbackStrategy, RetryError, RetryPolicy};
 pub mod llm_executor;
-pub use llm_executor::{LlmCallConfig, execute_llm};
+pub use llm_executor::{LlmCallConfig, execute_llm, execute_llm_stream};
 pub mod permissions;
 pub mod plugin_hooks;
 pub mod prompt_cache;
@@ -60,13 +63,16 @@ pub use balance::{Balance, BalanceError, BalanceInfo, fetch_deepseek_balance};
 
 pub use cache_guard::CacheGuard;
 
-pub use cron_job::{CronJob, CronJobStatus, CronJobStore, TaskConfig, TaskRunResult};
+pub use cron_job::{
+    CronJob, CronJobStatus, CronJobStore, ExecutionRecord, TaskConfig, TaskRunResult,
+};
 
 pub use compact::{
     CompactionConfig, CompactionResult, adaptive_compaction_config, cleanup_task_boundary,
-    compact_session, decay_weight, detect_task_boundary, estimate_message_tokens,
-    estimate_session_tokens, evaluate_compact_threshold, format_compact_summary,
-    get_compact_continuation_message, should_compact, smart_compact, summarize_turn,
+    compact_session, decay_weight, detect_task_boundary, emergency_compaction_config,
+    estimate_message_tokens, estimate_session_tokens, evaluate_compact_threshold,
+    format_compact_summary, get_compact_continuation_message, should_compact, smart_compact,
+    summarize_turn,
 };
 
 pub use compact_thresholds::{
@@ -93,7 +99,7 @@ pub use config::{
 pub use conversation::{
     ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent, ConversationRuntime,
     PromptCacheEvent, RuntimeError, StaticToolExecutor, ToolError, ToolErrorKind, ToolExecutor,
-    TurnSummary, auto_compaction_threshold_from_env,
+    TurnSummary, auto_compaction_threshold_from_env, create_conversation_runtime,
 };
 
 pub use execution_progress::{
@@ -136,7 +142,7 @@ pub use usage::{
 };
 
 pub use config_validate::{
-    ConfigDiagnostic, DiagnosticKind, ValidationResult, check_unsupported_format,
+    ConfigDiagnostic, ConfigValidationResult, DiagnosticKind, check_unsupported_format,
     format_diagnostics, validate_config_file,
 };
 

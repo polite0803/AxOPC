@@ -7,28 +7,23 @@ use crate::work_engine::node_executor_trait::{
     NodeError, NodeExecutorTrait, NodeOutput, error_code,
 };
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
 use axagent_harness::types::{ChatContent, ChatMessage, ChatRequest};
-use sea_orm::DatabaseConnection;
+use axagent_harness::workflow_types::WorkflowNode;
 use std::sync::Arc;
 
 use axagent_harness::build_provider_request_context;
-use axagent_runtime_core::{LlmCallConfig, execute_llm};
+use axagent_harness::{LlmCallConfig, execute_llm};
 
+#[derive(Default)]
 pub struct LlmExecutor {
-    db: Arc<DatabaseConnection>,
     master_key: [u8; 32],
     /// 由 Harness 注入的 ProviderRegistry（运行时按 provider 类型查找 adapter）
     provider_registry: Option<Arc<dyn axagent_harness::registry::ProviderRegistry>>,
 }
 
 impl LlmExecutor {
-    pub fn new(db: Arc<DatabaseConnection>, master_key: [u8; 32]) -> Self {
-        Self {
-            db,
-            master_key,
-            provider_registry: None,
-        }
+    pub fn new(master_key: [u8; 32]) -> Self {
+        Self { master_key, provider_registry: None }
     }
 }
 
@@ -38,15 +33,6 @@ impl axagent_harness::HasProviderRegistry for LlmExecutor {
         registry: Arc<dyn axagent_harness::registry::ProviderRegistry>,
     ) {
         self.provider_registry = Some(registry);
-    }
-}
-impl Default for LlmExecutor {
-    fn default() -> Self {
-        Self {
-            db: Arc::new(DatabaseConnection::default()),
-            master_key: [0u8; 32],
-            provider_registry: None,
-        }
     }
 }
 
@@ -75,16 +61,11 @@ impl NodeExecutorTrait for LlmExecutor {
         } else {
             None
         };
-        let session_model = context
-            .variables
-            .get(super::WORKFLOW_MODEL_VAR)
-            .and_then(|v| v.as_str());
-        let session_provider_id = context
-            .variables
-            .get(super::WORKFLOW_PROVIDER_ID_VAR)
-            .and_then(|v| v.as_str());
+        let session_model =
+            context.variables.get(super::WORKFLOW_MODEL_VAR).and_then(|v| v.as_str());
+        let session_provider_id =
+            context.variables.get(super::WORKFLOW_PROVIDER_ID_VAR).and_then(|v| v.as_str());
         let (prov, key, model, adapter, api_key) = super::resolve_provider_and_adapter(
-            &self.db,
             &self.master_key,
             self.provider_registry.as_ref(),
             node_model,
@@ -132,11 +113,8 @@ impl NodeExecutorTrait for LlmExecutor {
         // ── 严格模式约束注入（当 tool_permissions.strict_mode = true 时注入 system prompt） ──
         // 这是节点级别的 prompt 修改，execute_llm() 不处理此逻辑
         {
-            let strict_mode = context
-                .tool_permissions
-                .as_ref()
-                .map(|p| p.strict_mode)
-                .unwrap_or(false);
+            let strict_mode =
+                context.tool_permissions.as_ref().map(|p| p.strict_mode).unwrap_or(false);
             if strict_mode
                 && let Some(system_msg) = messages.iter_mut().find(|m| m.role == "system")
                 && let ChatContent::Text(ref mut text) = system_msg.content
@@ -168,6 +146,7 @@ impl NodeExecutorTrait for LlmExecutor {
                     "dry_run": true, "node_id": node.base_id(),
                 }),
                 output_var: None,
+                control: None,
             });
         }
 
@@ -187,22 +166,18 @@ impl NodeExecutorTrait for LlmExecutor {
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
         let llm_config = LlmCallConfig {
             max_context_tokens: llm_node.config.max_context_tokens,
             reserved_output_tokens: llm_node.config.reserved_output_tokens,
-            strict_mode: context
-                .tool_permissions
-                .as_ref()
-                .map(|p| p.strict_mode)
-                .unwrap_or(false),
+            strict_mode: context.tool_permissions.as_ref().map(|p| p.strict_mode).unwrap_or(false),
             ..Default::default()
         };
 
-        let result = execute_llm(&*adapter, &req_ctx, request.clone(), &llm_config)
-            .await
-            .map_err(|e| {
+        let result =
+            execute_llm(&*adapter, &req_ctx, request.clone(), &llm_config).await.map_err(|e| {
                 NodeError::exec_failed(
                     error_code::UNSUPPORTED_PROVIDER,
                     format!("LLM call failed: {e}"),
@@ -217,14 +192,9 @@ impl NodeExecutorTrait for LlmExecutor {
         {
             let secondary_request =
                 if matches!(cc_config.mode, axagent_harness::ConsistencyMode::CrossModelCompare) {
-                    let sec_model = cc_config
-                        .secondary_model
-                        .as_deref()
-                        .unwrap_or(&model_for_output);
-                    ChatRequest {
-                        model: sec_model.to_string(),
-                        ..request.clone()
-                    }
+                    let sec_model =
+                        cc_config.secondary_model.as_deref().unwrap_or(&model_for_output);
+                    ChatRequest { model: sec_model.to_string(), ..request.clone() }
                 } else {
                     request.clone()
                 };
@@ -252,10 +222,11 @@ impl NodeExecutorTrait for LlmExecutor {
             output: serde_json::json!({
                 "model": model_for_output, "provider": prov.id,
                 "content": response.content, "thinking": response.thinking,
-                "usage": { "input_tokens": response.usage.prompt_tokens, "output_tokens": response.usage.completion_tokens },
+                "usage": { "input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens },
                 "node_id": node.base_id(),
             }),
             output_var: None,
+            control: None,
         })
     }
 }

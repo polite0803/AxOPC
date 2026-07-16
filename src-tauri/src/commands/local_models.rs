@@ -2,7 +2,7 @@
 
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::provider as provider_err;
-use axagent_core::model_downloader::{LocalModelInfo, ModelDownloader, PresetModel};
+use axagent_search::model_downloader::{LocalModelInfo, ModelDownloader, PresetModel};
 
 #[tauri::command]
 pub async fn list_local_models() -> Result<Vec<LocalModelInfo>, String> {
@@ -14,19 +14,13 @@ pub async fn list_local_models() -> Result<Vec<LocalModelInfo>, String> {
 pub async fn download_model(filename: String) -> Result<(), String> {
     let dl = ModelDownloader::new();
     let presets = ModelDownloader::preset_models();
-    let preset = presets
-        .iter()
-        .find(|p| p.filename == filename)
-        .ok_or_else(|| {
-            ErrorResponse::err_with_detail(
-                provider_err::ADAPTER_NOT_FOUND,
-                format!("Unknown model: {}", filename),
-            )
-        })?;
-    dl.ensure_model(preset)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let preset = presets.iter().find(|p| p.filename == filename).ok_or_else(|| {
+        ErrorResponse::err_with_detail(
+            provider_err::ADAPTER_NOT_FOUND,
+            format!("Unknown model: {}", filename),
+        )
+    })?;
+    dl.ensure_model(preset).await.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

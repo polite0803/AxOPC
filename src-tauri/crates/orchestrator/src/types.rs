@@ -8,7 +8,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use axagent_core::workflow_types::AgentRole;
+use axagent_harness::workflow_types::AgentRole;
+use axagent_harness::workflow_types::ToolDef;
 
 // ── Orchestration Strategy ──────────────────────────────────────────
 
@@ -89,6 +90,22 @@ impl std::fmt::Display for SubTaskStatus {
     }
 }
 
+/// 将 orchestrator 本地 `SubTaskStatus` 转为 harness 层权威 `TaskStatus`。
+///
+/// 变体一一对应，转换无信息损失。
+impl From<SubTaskStatus> for axagent_harness::types::TaskStatus {
+    fn from(status: SubTaskStatus) -> Self {
+        match status {
+            SubTaskStatus::Pending => Self::Pending,
+            SubTaskStatus::Ready => Self::Ready,
+            SubTaskStatus::Running => Self::Running,
+            SubTaskStatus::Completed => Self::Completed,
+            SubTaskStatus::Failed => Self::Failed,
+            SubTaskStatus::Skipped => Self::Skipped,
+        }
+    }
+}
+
 /// A single sub-task decomposed from the high-level mission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubTask {
@@ -114,6 +131,10 @@ pub struct SubTask {
     pub attempts: u32,
     /// Maximum allowed retries before marking as Failed.
     pub max_retries: u32,
+    /// Tools available to this sub-task's Agent node.
+    /// Populated by the decomposer or caller. Empty = no tool access.
+    #[serde(default)]
+    pub tools: Vec<ToolDef>,
 }
 
 impl SubTask {
@@ -133,6 +154,7 @@ impl SubTask {
             error: None,
             attempts: 0,
             max_retries: 3,
+            tools: Vec::new(),
         }
     }
 
@@ -256,6 +278,8 @@ pub struct DecompositionPlan {
     pub max_parallel: u32,
     /// Maximum replanning rounds.
     pub max_replans: u32,
+    /// Current replan round counter (lives inside the plan lock for consistency).
+    pub replan_count: u32,
     /// Plan creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -268,6 +292,7 @@ impl DecompositionPlan {
             sub_tasks: Vec::new(),
             max_parallel: 4,
             max_replans: 3,
+            replan_count: 0,
             created_at: Utc::now(),
         }
     }
@@ -299,18 +324,12 @@ impl DecompositionPlan {
 
     /// Count of completed sub-tasks.
     pub fn completed_count(&self) -> usize {
-        self.sub_tasks
-            .iter()
-            .filter(|st| st.status == SubTaskStatus::Completed)
-            .count()
+        self.sub_tasks.iter().filter(|st| st.status == SubTaskStatus::Completed).count()
     }
 
     /// Count of failed sub-tasks.
     pub fn failed_count(&self) -> usize {
-        self.sub_tasks
-            .iter()
-            .filter(|st| st.status == SubTaskStatus::Failed)
-            .count()
+        self.sub_tasks.iter().filter(|st| st.status == SubTaskStatus::Failed).count()
     }
 }
 
@@ -323,33 +342,17 @@ pub enum OrchestrationEvent {
     /// Mission received and decomposition started.
     DecompositionStarted { mission: String, strategy: String },
     /// Decomposition completed with N sub-tasks.
-    DecompositionCompleted {
-        sub_task_count: usize,
-        plan: DecompositionPlan,
-    },
+    DecompositionCompleted { sub_task_count: usize, plan: DecompositionPlan },
     /// A sub-task has been dispatched to a worker.
-    SubTaskDispatched {
-        sub_task_id: String,
-        worker_node_id: String,
-    },
+    SubTaskDispatched { sub_task_id: String, worker_node_id: String },
     /// A sub-task completed successfully.
-    SubTaskCompleted {
-        sub_task_id: String,
-        handover: Option<StructuredHandover>,
-    },
+    SubTaskCompleted { sub_task_id: String, handover: Option<StructuredHandover> },
     /// A sub-task failed.
     SubTaskFailed { sub_task_id: String, error: String },
     /// Replanning triggered due to failures.
-    ReplanTriggered {
-        failed_sub_tasks: Vec<String>,
-        replan_round: u32,
-    },
+    ReplanTriggered { failed_sub_tasks: Vec<String>, replan_round: u32 },
     /// Orchestration fully complete (all sub-tasks terminal).
-    OrchestrationCompleted {
-        total_sub_tasks: usize,
-        completed: usize,
-        failed: usize,
-    },
+    OrchestrationCompleted { total_sub_tasks: usize, completed: usize, failed: usize },
     /// Orchestration aborted (max replans exceeded).
     OrchestrationAborted { reason: String },
 }
@@ -381,4 +384,7 @@ pub enum OrchestrationError {
 
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("Dispatch failed: {0}")]
+    DispatchFailed(String),
 }

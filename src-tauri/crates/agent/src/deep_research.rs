@@ -75,7 +75,7 @@ pub struct ResearchQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchResult {
+pub struct DeepResearchSearchItem {
     pub query: String,
     pub url: String,
     pub title: String,
@@ -85,7 +85,7 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResearchFinding {
     pub query: String,
-    pub results: Vec<SearchResult>,
+    pub results: Vec<DeepResearchSearchItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,11 +112,7 @@ impl DeepResearcher {
         search_provider: Arc<WebSearchProvider>,
         ingest_pipeline: Arc<IngestPipeline>,
     ) -> Self {
-        Self {
-            config,
-            search_provider,
-            ingest_pipeline,
-        }
+        Self { config, search_provider, ingest_pipeline }
     }
 
     pub async fn research(
@@ -141,8 +137,7 @@ impl DeepResearcher {
                 if let (Some(adapter), Some(ctx), Some(model)) =
                     (&llm_adapter, &llm_ctx, &llm_model)
                 {
-                    self.generate_queries(topic, &context, adapter.as_ref(), ctx, model)
-                        .await?
+                    self.generate_queries(topic, &context, adapter.as_ref(), ctx, model).await?
                 } else {
                     self.default_queries(topic)
                 }
@@ -281,14 +276,15 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
             conversation: None,
             previous_response_id: None,
             store: None,
+            response_format: None,
         };
 
-        let response = adapter
-            .chat(ctx, request)
+        let llm_config = axagent_harness::LlmCallConfig::default();
+        let response = axagent_harness::execute_llm(adapter, ctx, request, &llm_config)
             .await
             .map_err(|e| format!("LLM query generation failed: {}", e))?;
 
-        self.parse_queries(&response.content)
+        self.parse_queries(&response.response.content)
     }
 
     fn parse_queries(&self, response: &str) -> Result<Vec<ResearchQuery>, String> {
@@ -299,10 +295,7 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
 
         Ok(parsed
             .into_iter()
-            .map(|q| ResearchQuery {
-                query: q.query,
-                rationale: q.rationale,
-            })
+            .map(|q| ResearchQuery { query: q.query, rationale: q.rationale })
             .collect())
     }
 
@@ -364,24 +357,18 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
 
                 match provider.search(&search_query).await {
                     Ok(results) => {
-                        let search_results: Vec<SearchResult> = results
+                        let search_results: Vec<DeepResearchSearchItem> = results
                             .into_iter()
-                            .map(|r| SearchResult {
+                            .map(|r| DeepResearchSearchItem {
                                 query: query.clone(),
                                 url: r.url,
                                 title: r.title,
                                 snippet: r.snippet,
                             })
                             .collect();
-                        ResearchFinding {
-                            query,
-                            results: search_results,
-                        }
+                        ResearchFinding { query, results: search_results }
                     },
-                    Err(_) => ResearchFinding {
-                        query,
-                        results: Vec::new(),
-                    },
+                    Err(_) => ResearchFinding { query, results: Vec::new() },
                 }
             });
 
@@ -409,11 +396,8 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
         _previous_gaps: &[String],
     ) -> (f32, Vec<String>) {
         let total_results: usize = all_findings.iter().map(|f| f.results.len()).sum();
-        let unique_urls: HashSet<&str> = all_findings
-            .iter()
-            .flat_map(|f| f.results.iter())
-            .map(|r| r.url.as_str())
-            .collect();
+        let unique_urls: HashSet<&str> =
+            all_findings.iter().flat_map(|f| f.results.iter()).map(|r| r.url.as_str()).collect();
 
         let unique_query_count = all_findings.len();
         let url_diversity = unique_urls.len() as f32;
@@ -463,13 +447,7 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
             ("current state", vec!["recent", "current", "latest", "2024", "2025", "today"]),
             (
                 "applications",
-                vec![
-                    "application",
-                    "use case",
-                    "example",
-                    "practice",
-                    "implementation",
-                ],
+                vec!["application", "use case", "example", "practice", "implementation"],
             ),
             ("challenges", vec!["challenge", "problem", "limitation", "issue", "controversy"]),
         ];
@@ -550,14 +528,15 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
                 conversation: None,
                 previous_response_id: None,
                 store: None,
+                response_format: None,
             };
 
-            let response = adapter
-                .chat(ctx, request)
+            let llm_config = axagent_harness::LlmCallConfig::default();
+            let response = axagent_harness::execute_llm(adapter, ctx, request, &llm_config)
                 .await
                 .map_err(|e| format!("LLM gap query generation failed: {}", e))?;
 
-            self.parse_queries(&response.content)
+            self.parse_queries(&response.response.content)
         } else {
             let queries: Vec<ResearchQuery> = gaps
                 .iter()
@@ -634,10 +613,7 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
         for finding in findings {
             for result in &finding.results {
                 let key = result.title.to_lowercase();
-                snippet_groups
-                    .entry(key)
-                    .or_default()
-                    .push(result.url.clone());
+                snippet_groups.entry(key).or_default().push(result.url.clone());
             }
         }
 
@@ -672,7 +648,7 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
         ];
 
         let mut contradictions = Vec::new();
-        let all_results: Vec<&SearchResult> =
+        let all_results: Vec<&DeepResearchSearchItem> =
             findings.iter().flat_map(|f| f.results.iter()).collect();
 
         for i in 0..all_results.len() {
@@ -711,7 +687,11 @@ Output JSON array of {{"query": "...", "rationale": "..."}}:
         contradictions
     }
 
-    async fn ingest_result(&self, wiki_id: &str, result: &SearchResult) -> Result<String, String> {
+    async fn ingest_result(
+        &self,
+        wiki_id: &str,
+        result: &DeepResearchSearchItem,
+    ) -> Result<String, String> {
         let content = format!(
             "# {}\n\n**Source:** [{}]({})\n\n**Research Query:** {}\n\n---\n\n{}",
             result.title, result.url, result.url, result.query, result.snippet
@@ -738,9 +718,7 @@ pub struct DeepResearcherBuilder {
 
 impl DeepResearcherBuilder {
     pub fn new() -> Self {
-        Self {
-            config: DeepResearchConfig::default(),
-        }
+        Self { config: DeepResearchConfig::default() }
     }
 
     pub fn max_queries(mut self, max: usize) -> Self {
@@ -858,7 +836,7 @@ mod tests {
 
     #[test]
     fn test_search_result() {
-        let r = SearchResult {
+        let r = DeepResearchSearchItem {
             query: "test".to_string(),
             url: "https://example.com".to_string(),
             title: "Example".to_string(),
@@ -871,7 +849,7 @@ mod tests {
     fn test_research_finding() {
         let f = ResearchFinding {
             query: "test".to_string(),
-            results: vec![SearchResult {
+            results: vec![DeepResearchSearchItem {
                 query: "test".to_string(),
                 url: "https://a.com".to_string(),
                 title: "A".to_string(),
@@ -929,13 +907,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_analyze_coverage_empty() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let (score, gaps) = researcher.analyze_coverage("Rust programming", &[], &[]);
         assert!((score - 0.0).abs() < f32::EPSILON);
@@ -944,24 +917,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_analyze_coverage_with_findings() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "Rust programming".to_string(),
             results: vec![
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "Rust programming".to_string(),
                     url: "https://rust-lang.org".to_string(),
                     title: "Rust Programming Language definition and meaning".to_string(),
                     snippet: "Rust is a systems programming language focused on safety".to_string(),
                 },
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "Rust programming".to_string(),
                     url: "https://example.com".to_string(),
                     title: "Rust recent developments 2025".to_string(),
@@ -975,17 +943,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_analyze_coverage_identifies_gaps() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "obscure topic".to_string(),
-            results: vec![SearchResult {
+            results: vec![DeepResearchSearchItem {
                 query: "obscure topic".to_string(),
                 url: "https://example.com".to_string(),
                 title: "Some result".to_string(),
@@ -998,57 +961,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_gap_queries_without_llm() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
-        let gaps = vec![
-            "definition of Rust".to_string(),
-            "history of Rust".to_string(),
-        ];
-        let queries = researcher
-            .generate_gap_queries("Rust", &gaps, None, None, None)
-            .await
-            .unwrap();
+        let gaps = vec!["definition of Rust".to_string(), "history of Rust".to_string()];
+        let queries =
+            researcher.generate_gap_queries("Rust", &gaps, None, None, None).await.unwrap();
         assert!(!queries.is_empty());
         assert!(queries.len() <= 5);
     }
 
     #[tokio::test]
     async fn test_generate_gap_queries_empty_gaps() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
-        let queries = researcher
-            .generate_gap_queries("Rust", &[], None, None, None)
-            .await
-            .unwrap();
+        let queries = researcher.generate_gap_queries("Rust", &[], None, None, None).await.unwrap();
         assert!(!queries.is_empty());
     }
 
     #[tokio::test]
     async fn test_cross_validate_corroboration() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![
             ResearchFinding {
                 query: "q1".to_string(),
-                results: vec![SearchResult {
+                results: vec![DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://a.com".to_string(),
                     title: "Rust is safe".to_string(),
@@ -1057,7 +997,7 @@ mod tests {
             },
             ResearchFinding {
                 query: "q2".to_string(),
-                results: vec![SearchResult {
+                results: vec![DeepResearchSearchItem {
                     query: "q2".to_string(),
                     url: "https://b.com".to_string(),
                     title: "Rust is safe".to_string(),
@@ -1072,17 +1012,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_cross_validate_corroboration_no_overlap() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "q1".to_string(),
-            results: vec![SearchResult {
+            results: vec![DeepResearchSearchItem {
                 query: "q1".to_string(),
                 url: "https://a.com".to_string(),
                 title: "Unique title".to_string(),
@@ -1095,24 +1030,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_cross_validate_contradictions() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "q1".to_string(),
             results: vec![
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://a.com".to_string(),
                     title: "Rust is harmful".to_string(),
                     snippet: "Rust is harmful for productivity".to_string(),
                 },
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://b.com".to_string(),
                     title: "Rust is beneficial".to_string(),
@@ -1126,24 +1056,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_cross_validate_contradictions_same_url_ignored() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "q1".to_string(),
             results: vec![
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://same.com".to_string(),
                     title: "Rust is harmful".to_string(),
                     snippet: "Rust is harmful for productivity".to_string(),
                 },
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://same.com".to_string(),
                     title: "Rust is beneficial".to_string(),
@@ -1157,24 +1082,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_cross_validate_contradictions_no_contradictions() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let findings = vec![ResearchFinding {
             query: "q1".to_string(),
             results: vec![
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://a.com".to_string(),
                     title: "Rust overview".to_string(),
                     snippet: "Rust is a programming language".to_string(),
                 },
-                SearchResult {
+                DeepResearchSearchItem {
                     query: "q1".to_string(),
                     url: "https://b.com".to_string(),
                     title: "Rust features".to_string(),
@@ -1188,13 +1108,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_default_queries() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let queries = researcher.default_queries("Rust");
         assert_eq!(queries.len(), 5);
@@ -1203,13 +1118,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_context_with_overview() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let ctx = researcher.build_context(Some("Rust is a systems language"), "Rust safety");
         assert!(ctx.contains("Wiki Overview"));
@@ -1220,13 +1130,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_context_without_overview() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let ctx = researcher.build_context(None, "Rust safety");
         assert!(!ctx.contains("Wiki Overview"));
@@ -1235,13 +1140,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_extract_json_array() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let text = r#"Here are the results: [{"query": "test", "rationale": "why"}] done"#;
         let json = researcher.extract_json(text).unwrap();
@@ -1251,13 +1151,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_extract_json_object() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let text = r#"Result: {"key": "value"} end"#;
         let json = researcher.extract_json(text).unwrap();
@@ -1267,13 +1162,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_extract_json_no_json() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let result = researcher.extract_json("no json here");
         assert!(result.is_err());
@@ -1283,14 +1173,9 @@ mod tests {
     async fn test_url_deduplication_in_execute_searches() {
         let mut seen_urls: HashSet<String> = HashSet::new();
         seen_urls.insert("https://duplicate.com".to_string());
-        let new_urls = vec![
-            "https://duplicate.com".to_string(),
-            "https://unique.com".to_string(),
-        ];
-        let deduped: Vec<String> = new_urls
-            .into_iter()
-            .filter(|u| !seen_urls.contains(u))
-            .collect();
+        let new_urls = vec!["https://duplicate.com".to_string(), "https://unique.com".to_string()];
+        let deduped: Vec<String> =
+            new_urls.into_iter().filter(|u| !seen_urls.contains(u)).collect();
         for u in &deduped {
             seen_urls.insert(u.clone());
         }
@@ -1301,13 +1186,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_default_gap_queries_definition() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let gaps = vec!["definition of Rust".to_string()];
         let queries = researcher.default_gap_queries("Rust", &gaps);
@@ -1317,13 +1197,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_default_gap_queries_empty() {
-        let db = Arc::new(
-            sea_orm::Database::connect(sea_orm::ConnectOptions::new("sqlite::memory:"))
-                .await
-                .unwrap(),
-        );
-        let pipeline = Arc::new(IngestPipeline::new(db));
-        let searcher = Arc::new(WebSearchProvider::new());
+        let pipeline = Arc::new(IngestPipeline::new_for_test());
+        let searcher = Arc::new(WebSearchProvider::new_test());
         let researcher = DeepResearcher::new(DeepResearchConfig::default(), searcher, pipeline);
         let queries = researcher.default_gap_queries("Rust", &[]);
         assert!(!queries.is_empty());

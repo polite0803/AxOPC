@@ -6,13 +6,18 @@
 use crate::AppState;
 use crate::commands::error::ErrorResponse;
 use crate::commands::error_code::task as task_err;
-use axagent_runtime_core::{CronJob, CronJobStatus, TaskConfig, TaskRunResult};
+use axagent_runtime_core::{CronJob, CronJobStatus, ExecutionRecord, TaskConfig};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-/// SECURITY (C5): 调度任务必须经过操作者鉴权。
-/// 不再依赖环境变量门控——始终执行 operator 检查。
-/// active_operator 字段待 AppState 引入后此处改为真实校验。
+/// SECURITY (C5): 调度任务操作者鉴权。
+///
+/// 信任模型：AxAgent 是桌面应用，Tauri IPC 仅允许本地 webview 调用命令，
+/// 恶意网页无法直接访问 IPC 通道（由 Tauri capability + CSP 隔离）。
+/// 因此 `state_has_operator` 始终返回 `true`，表示桌面用户即为操作者。
+///
+/// 未来若引入多用户/远程模式，应在 AppState 中加入 `active_operator` 字段，
+/// 并将此函数改为 `state.active_operator.is_some()`。
 fn require_operator(state: &State<'_, AppState>) -> Result<(), String> {
     if !state_has_operator(state) {
         return Err("operator not authenticated".to_string());
@@ -21,12 +26,8 @@ fn require_operator(state: &State<'_, AppState>) -> Result<(), String> {
 }
 
 fn state_has_operator(_state: &State<'_, AppState>) -> bool {
-    // TODO(C5): 待 AppState 引入 active_operator: Option<String> 字段后，
-    // 此处改为 state.active_operator.is_some()。
-    // 当前调度任务未实施操作者认证，所有请求均通过。
-    tracing::warn!(
-        "SECURITY (C5): operator authentication not yet implemented — all scheduled task requests are permitted"
-    );
+    // 桌面应用信任边界：Tauri IPC 调用者即为操作者。
+    // 远程/多用户模式下需改为真实认证校验。
     true
 }
 
@@ -36,10 +37,18 @@ fn validate_cron_expression(cron: &str) -> Result<(), String> {
     if parts.len() != 5 {
         return Err(format!("Cron must have exactly 5 fields, got {}: '{}'", parts.len(), cron));
     }
-    // 第二字段（hour）和第三字段（dom）必须不是 `*` 才能限制频率。
-    // 简单规则：四字段全 `*` 会被认为"每分钟"，直接拒绝。
-    if parts.iter().all(|p| *p == "*") {
-        return Err("Cron 'every minute' is not allowed".to_string());
+    // 检查 minute 字段（第一字段），拒绝过于频繁的执行
+    let minute = parts[0];
+    if minute == "*" || minute == "*/1" {
+        return Err("Cron 表达式过于频繁：不允许每分钟执行，最小间隔为 2 分钟".to_string());
+    }
+    // 检查 */N 模式中 N < 1 的情况（实际上 N=1 已被上面覆盖）
+    if let Some(rest) = minute.strip_prefix("*/") {
+        if let Ok(n) = rest.parse::<u32>() {
+            if n < 1 {
+                return Err("Cron interval less than 1 minute is not allowed".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -91,10 +100,7 @@ fn cron_to_dto(job: &CronJob) -> ScheduledTaskDto {
         id: job.id.clone(),
         name: job.name.clone(),
         description: job.description.clone(),
-        task_type: job
-            .task_type
-            .clone()
-            .unwrap_or_else(|| "custom".to_string()),
+        task_type: job.task_type.clone().unwrap_or_else(|| "custom".to_string()),
         cron_expression: if job.schedule.is_empty() {
             None
         } else {
@@ -179,9 +185,7 @@ pub async fn create_scheduled_task(
     if let Some(ref cron) = input.cron_expression {
         validate_cron_expression(cron)?;
     }
-    let schedule = input
-        .cron_expression
-        .unwrap_or_else(|| "0 9 * * *".to_string());
+    let schedule = input.cron_expression.unwrap_or_else(|| "0 9 * * *".to_string());
     let desc = input.description.unwrap_or_else(|| input.name.clone());
     let mut job = CronJob::new(&input.name, &schedule, &desc, &desc);
     if let Some(ref task_type) = input.task_type {
@@ -261,10 +265,7 @@ pub async fn pause_scheduled_task(
     task_id: String,
 ) -> Result<(), String> {
     require_operator(&state)?;
-    state
-        .cron_job_store
-        .set_status(&task_id, CronJobStatus::Paused)
-        .await;
+    state.cron_job_store.set_status(&task_id, CronJobStatus::Paused).await;
     Ok(())
 }
 
@@ -274,10 +275,7 @@ pub async fn resume_scheduled_task(
     task_id: String,
 ) -> Result<(), String> {
     require_operator(&state)?;
-    state
-        .cron_job_store
-        .set_status(&task_id, CronJobStatus::Active)
-        .await;
+    state.cron_job_store.set_status(&task_id, CronJobStatus::Active).await;
     Ok(())
 }
 
@@ -290,17 +288,54 @@ pub async fn execute_scheduled_task(
     let job = state.cron_job_store.get(&task_id).await.ok_or_else(|| {
         ErrorResponse::err_with_detail(task_err::NOT_FOUND, format!("Task not found: {}", task_id))
     })?;
-    let result = TaskRunResult {
-        success: true,
-        output: Some(format!("Task '{}' executed manually", job.name)),
-        error: None,
-        duration_ms: 0,
-        executed_at: axagent_runtime_core::cron_job::now_millis(),
+
+    let started = axagent_runtime_core::cron_job::now_millis();
+
+    // 如果关联了工作流，真正执行工作流
+    let result = if let Some(ref wf_id) = job.workflow_id {
+        let opts = axagent_runtime::work_engine::RunOptions::default();
+        match state.work_engine.run_workflow(wf_id, opts).await {
+            Ok(workflow) => {
+                tracing::info!(
+                    "[execute_scheduled_task] 工作流任务 '{}' 手动执行完成: {:?}",
+                    job.name,
+                    workflow.status
+                );
+                axagent_runtime_core::TaskRunResult {
+                    success: true,
+                    output: Some(format!("{:?}", workflow.status)),
+                    error: None,
+                    duration_ms: (axagent_runtime_core::cron_job::now_millis() - started) as u64,
+                    executed_at: started,
+                }
+            },
+            Err(e) => {
+                let err_msg = format!("{:?}", e);
+                tracing::error!(
+                    "[execute_scheduled_task] 工作流任务 '{}' 手动执行失败: {err_msg}",
+                    job.name
+                );
+                axagent_runtime_core::TaskRunResult {
+                    success: false,
+                    output: None,
+                    error: Some(err_msg),
+                    duration_ms: (axagent_runtime_core::cron_job::now_millis() - started) as u64,
+                    executed_at: started,
+                }
+            },
+        }
+    } else {
+        // 无工作流关联的任务，记录为简单执行
+        axagent_runtime_core::TaskRunResult {
+            success: true,
+            output: Some(format!("任务 '{}' 已手动触发（无关联工作流）", job.name)),
+            error: None,
+            duration_ms: 0,
+            executed_at: started,
+        }
     };
-    state
-        .cron_job_store
-        .record_run(&task_id, result.clone())
-        .await;
+
+    state.cron_job_store.record_run(&task_id, result.clone()).await;
     Ok(TaskRunResultDto {
         success: result.success,
         output: result.output,
@@ -314,7 +349,7 @@ pub async fn get_scheduled_task_templates(
     state: State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, String> {
     require_operator(&state)?;
-    use axagent_core::entity::workflow_template;
+    use axagent_entities::workflow_template;
     use sea_orm::EntityTrait;
 
     let mut templates: Vec<serde_json::Value> = vec![
@@ -322,10 +357,7 @@ pub async fn get_scheduled_task_templates(
     ];
 
     // 查询所有已持久化的工作流模板
-    if let Ok(wf_templates) = workflow_template::Entity::find()
-        .all(state.harness.db())
-        .await
-    {
+    if let Ok(wf_templates) = workflow_template::Entity::find().all(state.harness.db()).await {
         for wt in wf_templates {
             templates.push(serde_json::json!({
                 "templateType": wt.id,
@@ -399,9 +431,17 @@ pub async fn create_cleanup_task(
 }
 
 #[tauri::command]
-pub async fn load_scheduled_tasks_from_db(state: State<'_, AppState>) -> Result<(), String> {
-    // CronJobStore 为内存存储；DB 持久化可在后续添加。
-    // 当前保持命令兼容，不做实际操作。
-    let _ = state;
-    Ok(())
+pub async fn load_scheduled_tasks_from_db(state: State<'_, AppState>) -> Result<usize, String> {
+    let count = state.cron_job_store.reload_from_db().await;
+    tracing::info!("[scheduled_task] 从 DB 重新加载了 {count} 个定时任务");
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn get_task_execution_history(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<ExecutionRecord>, String> {
+    require_operator(&state)?;
+    Ok(state.cron_job_store.get_execution_history(&task_id).await)
 }

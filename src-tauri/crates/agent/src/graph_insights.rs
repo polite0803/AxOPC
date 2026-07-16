@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axagent_core::repo::louvain::LouvainResult;
-use axagent_core::repo::note_graph::{LinkGraph, PageType};
+use axagent_harness::graph_dtos::{LinkGraph, RelevanceSignalExt};
+use axagent_harness::louvain_dtos::LouvainResult;
+use axagent_harness::page_type::PageType;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -93,11 +94,7 @@ impl GraphInsightAnalyzer {
         louvain: LouvainResult,
         source_map: HashMap<String, Vec<String>>,
     ) -> Self {
-        Self {
-            graph,
-            louvain,
-            source_map,
-        }
+        Self { graph, louvain, source_map }
     }
 
     pub fn analyze(&self) -> GraphInsights {
@@ -170,9 +167,7 @@ impl GraphInsightAnalyzer {
         }
 
         connections.sort_by(|a, b| {
-            b.surprise_score
-                .partial_cmp(&a.surprise_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.surprise_score.partial_cmp(&a.surprise_score).unwrap_or(std::cmp::Ordering::Equal)
         });
 
         connections
@@ -302,11 +297,7 @@ impl GraphInsightAnalyzer {
     }
 
     fn find_isolated_pages(&self) -> Vec<String> {
-        self.graph
-            .get_node_ids()
-            .into_iter()
-            .filter(|n| self.graph.get_degree(n) == 0)
-            .collect()
+        self.graph.get_node_ids().into_iter().filter(|n| self.graph.get_degree(n) == 0).collect()
     }
 
     fn compute_stats(&self) -> GraphInsightStats {

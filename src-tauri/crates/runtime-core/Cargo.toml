@@ -7,8 +7,9 @@ publish = false
 [dependencies]
 anyhow = { workspace = true }
 async-trait = "0.1"
-axagent-core = { path = "../core" }
 axagent-harness = { path = "../harness" }
+chrono = { workspace = true }
+futures = "0.3"
 hex = { workspace = true }
 reqwest = { workspace = true }
 sea-orm = { workspace = true }
@@ -21,8 +22,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-axagent-prompt-guard = { path = "../prompt-guard" }
-axagent-telemetry = { path = "../telemetry" }
+insta = { workspace = true }
 tempfile = "3"
 
 [lints]

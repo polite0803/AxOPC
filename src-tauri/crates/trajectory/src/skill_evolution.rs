@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+#![allow(clippy::await_holding_lock)]
 
 //! Skill Evolution System - GEPA-inspired skill improvement through genetic algorithms
 //!
@@ -15,13 +16,14 @@ pub use axagent_harness::trajectory_types::{
     LlmEvolutionProvider, LlmMutationFuture, LlmMutationRequest, LlmMutationResponse, ProcedureStep,
 };
 
-use crate::skill::{Skill, SkillModification, ValidationResult};
+use crate::skill::{Skill, SkillModification, SkillValidationResult};
 use crate::trajectory::{Trajectory, TrajectoryOutcome};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvolutionConfig {
@@ -35,6 +37,12 @@ pub struct EvolutionConfig {
     pub use_llm_mutation: bool,
     pub use_execution_validation: bool,
     pub validation_rounds: usize,
+    /// 自动触发进化的连续失败次数阈值（达到即触发进化）
+    pub auto_trigger_consecutive_failures: u32,
+    /// 自动触发进化的最小使用次数（与 success_threshold 联动）
+    pub auto_trigger_min_usages: u32,
+    /// 自动触发进化的成功率阈值（低于此值且达到 min_usages 即触发）
+    pub auto_trigger_success_threshold: f64,
 }
 
 impl Default for EvolutionConfig {
@@ -50,6 +58,9 @@ impl Default for EvolutionConfig {
             use_llm_mutation: true,
             use_execution_validation: true,
             validation_rounds: 3,
+            auto_trigger_consecutive_failures: 3,
+            auto_trigger_min_usages: 3,
+            auto_trigger_success_threshold: 0.5,
         }
     }
 }
@@ -98,11 +109,8 @@ impl EvolutionPopulation {
     }
 
     pub fn evolve(&mut self, config: &EvolutionConfig) {
-        self.individuals.sort_by(|a, b| {
-            b.fitness
-                .partial_cmp(&a.fitness)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        self.individuals
+            .sort_by(|a, b| b.fitness.partial_cmp(&a.fitness).unwrap_or(std::cmp::Ordering::Equal));
 
         let elite: Vec<SkillGenome> = self.individuals[..config.elite_count].to_vec();
 
@@ -112,7 +120,7 @@ impl EvolutionPopulation {
             let parent1 = tournament_select(&self.individuals, 3);
             let parent2 = tournament_select(&self.individuals, 3);
 
-            let child = if rand::thread_rng().r#gen::<f64>() < config.crossover_rate {
+            let child = if rand::rng().random::<f64>() < config.crossover_rate {
                 crossover_genomes(&parent1, &parent2)
             } else {
                 parent1.clone()
@@ -150,7 +158,7 @@ impl EvolutionPopulation {
 }
 
 fn tournament_select(population: &[SkillGenome], tournament_size: usize) -> SkillGenome {
-    use rand::seq::SliceRandom;
+    use rand::seq::IndexedRandom;
 
     // P1-10: 空种群直接 panic 防护
     if population.is_empty() {
@@ -164,10 +172,10 @@ fn tournament_select(population: &[SkillGenome], tournament_size: usize) -> Skil
         };
     }
 
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let size = population.len().min(tournament_size);
     let indices: Vec<usize> = (0..population.len()).collect();
-    let selected: Vec<usize> = indices.choose_multiple(&mut rng, size).cloned().collect();
+    let selected: Vec<usize> = indices.sample(&mut rng, size).cloned().collect();
 
     if selected.is_empty() {
         return population[0].clone();
@@ -192,11 +200,9 @@ fn crossover_genomes(parent1: &SkillGenome, parent2: &SkillGenome) -> SkillGenom
         return parent1.clone();
     }
 
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
-    let cross_point = rng
-        .gen_range(1..parent1.steps.len().max(2))
-        .min(parent1.steps.len());
+    let cross_point = rng.random_range(1..parent1.steps.len().max(2)).min(parent1.steps.len());
 
     let mut child_steps = parent1.steps[..cross_point].to_vec();
     if cross_point < parent2.steps.len() {
@@ -208,7 +214,7 @@ fn crossover_genomes(parent1: &SkillGenome, parent2: &SkillGenome) -> SkillGenom
     SkillGenome {
         skill_id: parent1.skill_id.clone(),
         content: child_content,
-        description: if rng.r#gen::<bool>() {
+        description: if rng.random::<bool>() {
             parent1.description.clone()
         } else {
             parent2.description.clone()
@@ -219,17 +225,17 @@ fn crossover_genomes(parent1: &SkillGenome, parent2: &SkillGenome) -> SkillGenom
 }
 
 fn mutate_genome(genome: &SkillGenome, mutation_rate: f64) -> SkillGenome {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut new_steps: Vec<ProcedureStep> = genome.steps.clone();
 
     for i in 0..new_steps.len() {
         // P1-9: 修复判断逻辑——当随机数 < mutation_rate 时触发变异
-        if rng.r#gen::<f64>() >= mutation_rate {
+        if rng.random::<f64>() >= mutation_rate {
             continue;
         }
 
         // 随机选择有意义的变异类型
-        match rng.gen_range(0u8..4) {
+        match rng.random_range(0u8..4) {
             // 0: 交换相邻步骤顺序
             0 if i + 1 < new_steps.len() => {
                 let j = i + 1;
@@ -291,9 +297,8 @@ fn parse_skill_content(content: &str) -> Vec<ProcedureStep> {
             continue;
         }
 
-        let tool_match: Option<String> = tool_regex
-            .captures(trimmed)
-            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
+        let tool_match: Option<String> =
+            tool_regex.captures(trimmed).and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
 
         if let Some(tool) = tool_match {
             steps.push(ProcedureStep {
@@ -324,7 +329,79 @@ fn serialize_steps(steps: &[ProcedureStep]) -> String {
     content
 }
 
-#[allow(dead_code)]
+/// 多维度启发式技能质量评估函数。
+/// 在没有 LLM 时作为后备方案，从结构完整性、代码质量、可读性等维度评分。
+fn evaluate_skill_quality_heuristic(content: &str) -> f64 {
+    let mut score: f64 = 0.0;
+    let content_lower = content.to_lowercase();
+
+    // 1. 结构完整性 (0-0.3): 是否包含关键章节
+    let mut structure_score: f64 = 0.0;
+    let sections = ["# ", "## ", "```", "description", "usage", "example"];
+    for section in &sections {
+        if content_lower.contains(section) {
+            structure_score += 0.05_f64;
+        }
+    }
+    score += structure_score.min(0.3_f64);
+
+    // 2. 代码质量指标 (0-0.25): 错误处理、验证、注释
+    let mut quality_score: f64 = 0.0;
+    let quality_indicators: [(&str, f64); 6] = [
+        ("error", 0.05),
+        ("verify", 0.05),
+        ("check", 0.03),
+        ("validate", 0.05),
+        ("retry", 0.04),
+        ("fallback", 0.03),
+    ];
+    for (indicator, weight) in &quality_indicators {
+        if content_lower.contains(indicator) {
+            quality_score += weight;
+        }
+    }
+    // 检查是否有合理数量的步骤
+    let step_count = content_lower.matches("step").count();
+    quality_score += (step_count.min(3) as f64) * 0.02_f64;
+    score += quality_score.min(0.25_f64);
+
+    // 3. 内容充实度 (0-0.2): 长度适中，不过短也不过长
+    let len = content.len() as f64;
+    let fullness: f64 = if len < 100.0 {
+        0.0
+    } else if len < 500.0 {
+        (len - 100.0) / 400.0 * 0.15
+    } else if len < 5000.0 {
+        0.15 + (len - 500.0) / 4500.0 * 0.05
+    } else {
+        0.2
+    };
+    score += fullness;
+
+    // 4. 可读性 (0-0.15): 段落结构、格式
+    let mut readability: f64 = 0.0;
+    if content.contains('\n') {
+        readability += 0.03_f64;
+    }
+    if content.contains("```") {
+        readability += 0.04_f64;
+    }
+    if content.contains("- ") || content.contains("* ") {
+        readability += 0.04_f64;
+    }
+    if content.contains("> ") {
+        readability += 0.04_f64;
+    }
+    score += readability.min(0.15_f64);
+
+    // 5. 基础分 (0-0.1): 确保任何非空内容都有基础分
+    if !content.is_empty() {
+        score += 0.1_f64;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
 pub(crate) struct DefaultLlmEvolutionProvider;
 
 impl LlmEvolutionProvider for DefaultLlmEvolutionProvider {
@@ -351,23 +428,15 @@ impl LlmEvolutionProvider for DefaultLlmEvolutionProvider {
         })
     }
 
+    /// ⚠️ 此实现仅为测试/演示用途的后备评估函数。
+    /// 基于多维度结构分析进行启发式评分，作为无 LLM 时的替代方案。
+    /// 生产环境应在 ExternalLlmEvolutionProvider 中替换为真实的 LLM 评估。
     fn evaluate_quality(
         &self,
         content: &str,
         _context: &str,
     ) -> Pin<Box<dyn Future<Output = Result<f64, String>> + Send + '_>> {
-        let score = (content.len() as f64 / 500.0).min(1.0) * 0.3
-            + if content.contains("error") || content.contains("Error") {
-                0.3
-            } else {
-                0.0
-            }
-            + if content.contains("verify") || content.contains("check") {
-                0.2
-            } else {
-                0.0
-            }
-            + 0.2;
+        let score = evaluate_skill_quality_heuristic(content);
         Box::pin(async move { Ok(score.clamp(0.0, 1.0)) })
     }
 }
@@ -387,11 +456,20 @@ pub trait SandboxExecutor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<SandboxValidationResult, String>> + Send + 'a>>;
 }
 
+/// Minimum number of trajectories required before the evolution engine
+/// performs any mutation. This guard prevents the engine from overfitting
+/// on a tiny sample and keeps it dormant for short-lived sessions.
+const MIN_TRAJECTORIES_FOR_EVOLUTION: usize = 10;
+
 pub struct SkillEvolutionEngine {
     config: EvolutionConfig,
     population: Option<EvolutionPopulation>,
-    llm_provider: Option<Arc<dyn LlmEvolutionProvider>>,
-    sandbox: Option<Arc<dyn SandboxExecutor>>,
+    /// Lazy-initialized LLM provider behind Arc+RwLock so it can be
+    /// injected after construction and swapped at runtime without
+    /// rebuilding the entire engine.
+    llm_provider: Arc<RwLock<Option<Arc<dyn LlmEvolutionProvider>>>>,
+    /// Lazy-initialized sandbox executor, same pattern as llm_provider.
+    sandbox: Arc<RwLock<Option<Arc<dyn SandboxExecutor>>>>,
 }
 
 impl Default for SkillEvolutionEngine {
@@ -405,8 +483,8 @@ impl SkillEvolutionEngine {
         Self {
             config: EvolutionConfig::default(),
             population: None,
-            llm_provider: None,
-            sandbox: None,
+            llm_provider: Arc::new(RwLock::new(None)),
+            sandbox: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -414,33 +492,34 @@ impl SkillEvolutionEngine {
         Self {
             config,
             population: None,
-            llm_provider: None,
-            sandbox: None,
+            llm_provider: Arc::new(RwLock::new(None)),
+            sandbox: Arc::new(RwLock::new(None)),
         }
     }
 
-    pub fn set_llm_provider(&mut self, provider: Arc<dyn LlmEvolutionProvider>) {
-        self.llm_provider = Some(provider);
+    pub fn set_llm_provider(&self, provider: Arc<dyn LlmEvolutionProvider>) {
+        // SAFETY: guard 在本语句结束时立即释放，不跨 await 点。
+        *self.llm_provider.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
     }
 
     pub fn set_sandbox(&mut self, executor: Arc<dyn SandboxExecutor>) {
         self.config.use_execution_validation = true;
-        self.sandbox = Some(executor);
+        // SAFETY: guard 在本语句结束时立即释放，不跨 await 点。
+        *self.sandbox.write().unwrap_or_else(|e| e.into_inner()) = Some(executor);
     }
 
     pub fn skill_count(&self) -> usize {
-        self.population
-            .as_ref()
-            .map(|p| p.individuals.len())
-            .unwrap_or(0)
+        self.population.as_ref().map(|p| p.individuals.len()).unwrap_or(0)
     }
 
     pub fn has_llm_provider(&self) -> bool {
-        self.llm_provider.is_some()
+        // SAFETY: guard 在本语句结束时立即释放，不跨 await 点。
+        self.llm_provider.read().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn has_sandbox(&self) -> bool {
-        self.sandbox.is_some()
+        // SAFETY: guard 在本语句结束时立即释放，不跨 await 点。
+        self.sandbox.read().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn initialize(&mut self, skill: &Skill) {
@@ -455,11 +534,7 @@ impl SkillEvolutionEngine {
         };
 
         if !should_evolve {
-            return self
-                .population
-                .as_ref()
-                .and_then(|p| p.best_individual())
-                .cloned();
+            return self.population.as_ref().and_then(|p| p.best_individual()).cloned();
         }
 
         if let Some(ref mut pop) = self.population {
@@ -475,16 +550,19 @@ impl SkillEvolutionEngine {
             }
         }
 
-        self.population
-            .as_ref()
-            .and_then(|p| p.best_individual())
-            .cloned()
+        self.population.as_ref().and_then(|p| p.best_individual()).cloned()
     }
 
     pub async fn evolve_generation_v2(
         &mut self,
         test_trajectories: &[&Trajectory],
     ) -> Option<SkillGenome> {
+        // Trajectory count guard: skip evolution when there isn't enough
+        // data to produce meaningful mutations.
+        if test_trajectories.len() < MIN_TRAJECTORIES_FOR_EVOLUTION {
+            return self.population.as_ref().and_then(|p| p.best_individual()).cloned();
+        }
+
         let should_evolve = if let Some(ref pop) = self.population {
             pop.generation < self.config.max_generations as u32 && !pop.is_converged(&self.config)
         } else {
@@ -492,67 +570,65 @@ impl SkillEvolutionEngine {
         };
 
         if !should_evolve {
-            return self
-                .population
-                .as_ref()
-                .and_then(|p| p.best_individual())
-                .cloned();
+            return self.population.as_ref().and_then(|p| p.best_individual()).cloned();
         }
 
         if let Some(ref mut pop) = self.population {
-            if self.config.use_llm_mutation
-                && let Some(ref provider) = self.llm_provider
-            {
-                for individual in &mut pop.individuals {
-                    let failure_evidence: Vec<String> = test_trajectories
-                        .iter()
-                        .filter(|t| {
-                            matches!(
-                                t.outcome,
-                                TrajectoryOutcome::Failure | TrajectoryOutcome::Abandoned
-                            ) && t
-                                .topic
-                                .to_lowercase()
-                                .contains(&individual.description.to_lowercase())
-                        })
-                        .map(|t| t.summary.clone())
-                        .take(5)
-                        .collect();
-
-                    let success_evidence: Vec<String> = test_trajectories
-                        .iter()
-                        .filter(|t| {
-                            matches!(t.outcome, TrajectoryOutcome::Success)
-                                && t.topic
+            if self.config.use_llm_mutation {
+                // SAFETY: read guard 在 .clone() 后立即释放，不跨 await 点。
+                let llm_provider =
+                    self.llm_provider.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(ref provider) = llm_provider {
+                    for individual in &mut pop.individuals {
+                        let failure_evidence: Vec<String> = test_trajectories
+                            .iter()
+                            .filter(|t| {
+                                matches!(
+                                    t.outcome,
+                                    TrajectoryOutcome::Failure | TrajectoryOutcome::Abandoned
+                                ) && t
+                                    .topic
                                     .to_lowercase()
                                     .contains(&individual.description.to_lowercase())
-                        })
-                        .map(|t| t.summary.clone())
-                        .take(5)
-                        .collect();
+                            })
+                            .map(|t| t.summary.clone())
+                            .take(5)
+                            .collect();
 
-                    let request = LlmMutationRequest {
-                        skill_name: individual.description.clone(),
-                        current_steps: individual.steps.clone(),
-                        failure_evidence,
-                        success_evidence,
-                    };
+                        let success_evidence: Vec<String> = test_trajectories
+                            .iter()
+                            .filter(|t| {
+                                matches!(t.outcome, TrajectoryOutcome::Success)
+                                    && t.topic
+                                        .to_lowercase()
+                                        .contains(&individual.description.to_lowercase())
+                            })
+                            .map(|t| t.summary.clone())
+                            .take(5)
+                            .collect();
 
-                    if let Ok(response) = provider.generate_mutation(&request).await
-                        && response.confidence > 0.5
-                    {
-                        // P1-8: 保留变异前快照，若新 fitness 更低则回滚
-                        let snapshot_steps = individual.steps.clone();
-                        let snapshot_content = individual.content.clone();
-                        let snapshot_fitness = individual.fitness;
-                        individual.steps = response.revised_steps;
-                        individual.content = serialize_steps(&individual.steps);
-                        Self::evaluate_fitness_static(individual, test_trajectories);
-                        if individual.fitness < snapshot_fitness {
-                            // 新 fitness 倒退，回滚
-                            individual.steps = snapshot_steps;
-                            individual.content = snapshot_content;
-                            individual.fitness = snapshot_fitness;
+                        let request = LlmMutationRequest {
+                            skill_name: individual.description.clone(),
+                            current_steps: individual.steps.clone(),
+                            failure_evidence,
+                            success_evidence,
+                        };
+
+                        if let Ok(response) = provider.generate_mutation(&request).await
+                            && response.confidence > 0.5
+                        {
+                            // P1-8: 保留变异前快照，若新 fitness 更低则回滚
+                            let snapshot_steps = individual.steps.clone();
+                            let snapshot_content = individual.content.clone();
+                            let snapshot_fitness = individual.fitness;
+                            individual.steps = response.revised_steps;
+                            individual.content = serialize_steps(&individual.steps);
+                            Self::evaluate_fitness_static(individual, test_trajectories);
+                            if individual.fitness < snapshot_fitness {
+                                individual.steps = snapshot_steps;
+                                individual.content = snapshot_content;
+                                individual.fitness = snapshot_fitness;
+                            }
                         }
                     }
                 }
@@ -562,23 +638,27 @@ impl SkillEvolutionEngine {
                 Self::evaluate_fitness_static(individual, test_trajectories);
             }
 
-            if self.config.use_execution_validation
-                && let Some(ref sandbox) = self.sandbox
-            {
-                for individual in &mut pop.individuals.iter_mut() {
-                    let mut total_success = 0.0;
-                    let mut rounds = 0;
-                    for trajectory in test_trajectories.iter().take(self.config.validation_rounds) {
-                        if let Ok(result) =
-                            sandbox.execute_skill(individual, &trajectory.topic).await
+            if self.config.use_execution_validation {
+                // SAFETY: read guard 在 .clone() 后立即释放，不跨 await 点。
+                let sandbox = self.sandbox.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(ref sandbox) = sandbox {
+                    for individual in &mut pop.individuals.iter_mut() {
+                        let mut total_success = 0.0;
+                        let mut rounds = 0;
+                        for trajectory in
+                            test_trajectories.iter().take(self.config.validation_rounds)
                         {
-                            total_success += result.success_rate;
-                            rounds += 1;
+                            if let Ok(result) =
+                                sandbox.execute_skill(individual, &trajectory.topic).await
+                            {
+                                total_success += result.success_rate;
+                                rounds += 1;
+                            }
                         }
-                    }
-                    if rounds > 0 {
-                        individual.fitness =
-                            individual.fitness * 0.6 + (total_success / rounds as f64) * 0.4;
+                        if rounds > 0 {
+                            individual.fitness =
+                                individual.fitness * 0.6 + (total_success / rounds as f64) * 0.4;
+                        }
                     }
                 }
             }
@@ -591,20 +671,13 @@ impl SkillEvolutionEngine {
             }
         }
 
-        self.population
-            .as_ref()
-            .and_then(|p| p.best_individual())
-            .cloned()
+        self.population.as_ref().and_then(|p| p.best_individual()).cloned()
     }
 
     fn evaluate_fitness_static(genome: &mut SkillGenome, test_trajectories: &[&Trajectory]) {
         let relevant: Vec<&Trajectory> = test_trajectories
             .iter()
-            .filter(|t| {
-                t.topic
-                    .to_lowercase()
-                    .contains(&genome.description.to_lowercase())
-            })
+            .filter(|t| t.topic.to_lowercase().contains(&genome.description.to_lowercase()))
             .cloned()
             .collect();
 
@@ -635,19 +708,12 @@ impl SkillEvolutionEngine {
 
         let time_score = (avg_time / 100.0).min(1.0);
 
-        let error_handling_bonus = genome
-            .steps
-            .iter()
-            .filter(|s| s.error_handling.is_some())
-            .count() as f64
-            / genome.steps.len().max(1) as f64
-            * 0.1;
+        let error_handling_bonus =
+            genome.steps.iter().filter(|s| s.error_handling.is_some()).count() as f64
+                / genome.steps.len().max(1) as f64
+                * 0.1;
 
-        let condition_bonus = genome
-            .steps
-            .iter()
-            .filter(|s| s.condition.is_some())
-            .count() as f64
+        let condition_bonus = genome.steps.iter().filter(|s| s.condition.is_some()).count() as f64
             / genome.steps.len().max(1) as f64
             * 0.05;
 
@@ -683,13 +749,13 @@ impl SkillEvolutionEngine {
             let is_improved = best.fitness > skill.quality_score;
 
             let validation_result = if is_improved && self.config.use_execution_validation {
-                Some(ValidationResult {
+                Some(SkillValidationResult {
                     success: true,
                     quality_delta: best.fitness - skill.quality_score,
                     issues: Vec::new(),
                 })
             } else if is_improved {
-                Some(ValidationResult {
+                Some(SkillValidationResult {
                     success: true,
                     quality_delta: best.fitness - skill.quality_score,
                     issues: vec!["Validation without execution - consider enabling sandbox validation".to_string()],
@@ -737,6 +803,21 @@ impl SkillEvolutionEngine {
 
     pub fn is_running(&self) -> bool {
         self.population.is_some()
+    }
+
+    /// 判断 Skill 是否需要自动进化
+    /// 条件1：连续失败次数 >= auto_trigger_consecutive_failures
+    /// 条件2：总使用次数 >= auto_trigger_min_usages 且成功率 < auto_trigger_success_threshold
+    pub fn should_auto_evolve(&self, skill: &Skill) -> bool {
+        if skill.consecutive_failures >= self.config.auto_trigger_consecutive_failures {
+            return true;
+        }
+        if skill.total_usages >= self.config.auto_trigger_min_usages
+            && skill.success_rate < self.config.auto_trigger_success_threshold
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -826,8 +907,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_engine_with_llm_provider() {
-        let mut engine = SkillEvolutionEngine::new();
+        let engine = SkillEvolutionEngine::new();
         engine.set_llm_provider(Arc::new(DefaultLlmEvolutionProvider));
-        assert!(engine.llm_provider.is_some());
+        assert!(engine.llm_provider.read().unwrap_or_else(|e| e.into_inner()).is_some());
     }
 }

@@ -7,7 +7,7 @@
 //! node config (via `CredentialManager::get_database_connection_string`).
 
 use async_trait::async_trait;
-use axagent_core::workflow_types::WorkflowNode;
+use axagent_harness::workflow_types::WorkflowNode;
 use sqlx::Row;
 use sqlx::any::AnyPoolOptions;
 
@@ -69,7 +69,7 @@ fn normalize_sql(sql: &str) -> String {
 /// Build the connection string, preferring credential manager when
 /// `credential_id` is set, otherwise falling back to `connection_name`
 /// (which may reference an environment variable).
-fn resolve_connection_string(
+async fn resolve_connection_string(
     ctx: &ExecutionState,
     credential_id: Option<&str>,
     connection_name: Option<&str>,
@@ -82,6 +82,7 @@ fn resolve_connection_string(
             )
         })?;
         cm.get_database_connection_string(cid)
+            .await
             .map_err(|e| NodeError::exec_failed("DATABASE_CREDENTIAL_FAILED", e.to_string()))
     } else if let Some(name) = connection_name {
         // Interpret as env var name (e.g. DATABASE_URL)
@@ -119,7 +120,8 @@ impl NodeExecutorTrait for DatabaseQueryExecutor {
             ctx,
             c.credential_id.as_deref(),
             c.connection_name.as_deref(),
-        )?;
+        )
+        .await?;
 
         let pool = AnyPoolOptions::new()
             .max_connections(1)
@@ -141,11 +143,7 @@ impl NodeExecutorTrait for DatabaseQueryExecutor {
         // P1-15: DDL/DML 权限校验 —— 只允许 SELECT 除非显式 allow_writes
         // 注：当前 DatabaseQueryNode 配置未必有 allow_writes 字段，按 SELECT-only 默认
         let normalized = normalize_sql(&c.query);
-        let upper_first = normalized
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let upper_first = normalized.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
         if DDL_DML_KEYWORDS.iter().any(|kw| upper_first == *kw) {
             let _ = pool.close().await;
             return Err(NodeError::exec_failed(
@@ -157,7 +155,8 @@ impl NodeExecutorTrait for DatabaseQueryExecutor {
             ));
         }
 
-        let rows = sqlx::query(&c.query)
+        let query_str = c.query.clone();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query_str))
             .fetch_all(&pool)
             .await
             .map_err(|e| NodeError::exec_failed("DATABASE_QUERY_FAILED", e.to_string()));
@@ -201,6 +200,7 @@ impl NodeExecutorTrait for DatabaseQueryExecutor {
             } else {
                 Some(c.output_var.clone())
             },
+            control: None,
         })
     }
 }

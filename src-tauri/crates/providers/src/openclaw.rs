@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use futures::Stream;
 use std::pin::Pin;
@@ -17,9 +19,7 @@ pub struct OpenClawAdapter {
 
 impl OpenClawAdapter {
     pub fn new() -> Self {
-        Self {
-            inner: HermesAdapter::new(),
-        }
+        Self { inner: HermesAdapter::new() }
     }
 
     /// 构造使用 OpenClaw base_url 的 ProviderRequestContext,
@@ -27,7 +27,7 @@ impl OpenClawAdapter {
     fn remap_ctx(&self, ctx: &ProviderRequestContext) -> ProviderRequestContext {
         let mut out = ctx.clone();
         if out.base_url.is_none() {
-            out.base_url = Some(axagent_core::constants::default_url::OPENCLAW_HOST.to_string());
+            out.base_url = Some(axagent_harness::constants::default_url::OPENCLAW_HOST.to_string());
         }
         out
     }
@@ -44,7 +44,7 @@ impl ProviderAdapter for OpenClawAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         let remapped = self.remap_ctx(ctx);
         self.inner.chat(&remapped, request).await

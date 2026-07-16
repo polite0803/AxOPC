@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::OAuthConfig;
+use axagent_runtime_core::config::OAuthConfig;
 
 /// Persisted OAuth access token bundle used by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,11 +156,7 @@ impl OAuthAuthorizationRequest {
             ("code_challenge", self.code_challenge.clone()),
             ("code_challenge_method", self.code_challenge_method.as_str().to_string()),
         ];
-        params.extend(
-            self.extra_params
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.clone())),
-        );
+        params.extend(self.extra_params.iter().map(|(key, value)| (key.as_str(), value.clone())));
         let query = params
             .into_iter()
             .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(&value)))
@@ -253,7 +249,7 @@ pub fn generate_state() -> io::Result<String> {
 #[must_use]
 pub fn code_challenge_s256(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
-    base64url_encode(&digest)
+    base64url_encode(digest.as_ref())
 }
 
 #[must_use]
@@ -298,9 +294,7 @@ pub fn clear_oauth_credentials() -> io::Result<()> {
 }
 
 pub fn parse_oauth_callback_request_target(target: &str) -> Result<OAuthCallbackParams, String> {
-    let (path, query) = target
-        .split_once('?')
-        .map_or((target, ""), |(path, query)| (path, query));
+    let (path, query) = target.split_once('?').map_or((target, ""), |(path, query)| (path, query));
     if path != "/callback" {
         return Err(format!("unexpected callback path: {path}"));
     }
@@ -310,9 +304,7 @@ pub fn parse_oauth_callback_request_target(target: &str) -> Result<OAuthCallback
 pub fn parse_oauth_callback_query(query: &str) -> Result<OAuthCallbackParams, String> {
     let mut params = BTreeMap::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair
-            .split_once('=')
-            .map_or((pair, ""), |(key, value)| (key, value));
+        let (key, value) = pair.split_once('=').map_or((pair, ""), |(key, value)| (key, value));
         params.insert(percent_decode(key)?, percent_decode(value)?);
     }
     Ok(OAuthCallbackParams {
@@ -324,8 +316,18 @@ pub fn parse_oauth_callback_query(query: &str) -> Result<OAuthCallbackParams, St
 }
 
 fn generate_random_token(bytes: usize) -> io::Result<String> {
+    // 使用 uuid crate 的 OS 安全 RNG 替代 /dev/urandom，
+    // 否则在 Windows / 非 Unix 平台无法读取随机源。
     let mut buffer = vec![0_u8; bytes];
-    File::open("/dev/urandom")?.read_exact(&mut buffer)?;
+    let mut offset = 0;
+    while offset < bytes {
+        let random = uuid::Uuid::new_v4();
+        let b = random.as_bytes();
+        let end = (offset + b.len()).min(bytes);
+        let copy_len = end - offset;
+        buffer[offset..end].copy_from_slice(&b[..copy_len]);
+        offset = end;
+    }
     Ok(base64url_encode(&buffer))
 }
 
@@ -333,9 +335,8 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("CLAW_CONFIG_HOME") {
         return Ok(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| {
+    let home =
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "HOME is not set (on Windows, set USERPROFILE or HOME, \
@@ -489,10 +490,7 @@ mod tests {
         std::env::temp_dir().join(format!(
             "runtime-oauth-test-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
+            SystemTime::now().duration_since(UNIX_EPOCH).expect("time").as_nanos()
         ))
     }
 

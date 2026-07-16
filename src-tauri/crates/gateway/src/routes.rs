@@ -15,6 +15,7 @@ use serde_json::json;
 use tower_http::cors::CorsLayer;
 
 use crate::auth::{AuthState, auth_middleware};
+use crate::handlers::mcp_proxy::{call_mcp_tool, discover_mcp_tools, list_mcp_servers};
 use crate::handlers::platform_bridge::{
     Platform, direct_message, platform_health, receive_webhook,
 };
@@ -34,9 +35,9 @@ async fn receive_webhook_with_path(
     body: Bytes,
 ) -> impl IntoResponse {
     match Platform::from_path_segment(&platform_str) {
-        Some(platform) => receive_webhook(State(state), Extension(platform), headers, body)
-            .await
-            .into_response(),
+        Some(platform) => {
+            receive_webhook(State(state), Extension(platform), headers, body).await.into_response()
+        },
         None => {
             let err_body = Json(json!({
                 "status": "unsupported_platform",
@@ -56,6 +57,7 @@ use crate::native::{
     anthropic_count_tokens, anthropic_messages, gemini_list_models, gemini_model_operation,
     openai_responses,
 };
+use crate::qr_bind_handlers::{consume_qr_token, generate_qr_token};
 use crate::realtime::{issue_realtime_ticket, realtime_handler};
 use crate::server::GatewayAppState;
 
@@ -119,6 +121,19 @@ pub fn create_router(state: GatewayAppState) -> Router {
         // SECURITY (P0-2.2): WS upgrade must not carry the long-lived API key.
         // Caller presents Bearer token, gets back a single-use short-lived ticket.
         .route("/v1/realtime-ticket", post(issue_realtime_ticket))
+        // QR 绑定路由（WebUI 生成 / 平台端消费）
+        .route("/v1/bind/qr-token", post(generate_qr_token))
+        .route("/v1/bind/qr-token/{token}", post(consume_qr_token))
+        // MCP 代理路由
+        .route("/v1/mcp/servers", get(list_mcp_servers))
+        .route(
+            "/v1/mcp/servers/{server_id}/tools/list",
+            post(discover_mcp_tools),
+        )
+        .route(
+            "/v1/mcp/servers/{server_id}/tools/call",
+            post(call_mcp_tool),
+        )
         .layer(Extension(state.ticket_store.clone()))
         .layer(middleware::from_fn_with_state(
             AuthState {
@@ -142,12 +157,7 @@ pub fn create_router(state: GatewayAppState) -> Router {
         .route("/api/platform/message", post(direct_message))
         .route("/api/webhook/{platform}", post(receive_webhook_with_path));
 
-    Router::new()
-        .merge(protected)
-        .merge(platform)
-        .merge(public)
-        .layer(cors)
-        .with_state(state)
+    Router::new().merge(protected).merge(platform).merge(public).layer(cors).with_state(state)
 }
 
 /// 构造网关 CORS 层。
@@ -184,10 +194,8 @@ fn build_cors_layer() -> CorsLayer {
     }
 
     // 启动时日志：让运维一眼能看见实际生效的白名单
-    let final_list: Vec<String> = allowed
-        .iter()
-        .map(|v| v.to_str().unwrap_or("<binary>").to_string())
-        .collect();
+    let final_list: Vec<String> =
+        allowed.iter().map(|v| v.to_str().unwrap_or("<binary>").to_string()).collect();
     tracing::info!(
         target: "axagent.gateway.cors",
         "CORS allowed origins: [{}]",
@@ -212,8 +220,17 @@ fn build_cors_layer() -> CorsLayer {
             http::Method::OPTIONS,
         ])
         .allow_headers([AUTHORIZATION, CONTENT_TYPE])
-        .allow_credentials(false)
+        .allow_credentials(allow_credentials())
         .max_age(std::time::Duration::from_secs(600))
+}
+
+/// 从环境变量读取 `AXAGENT_GATEWAY_ALLOW_CREDENTIALS` 决定是否允许 credentials。
+/// 默认 `false`（安全优先）—— 仅当存在严格的 origin 白名单时才启用。
+fn allow_credentials() -> bool {
+    std::env::var("AXAGENT_GATEWAY_ALLOW_CREDENTIALS")
+        .map(|v| v.to_lowercase())
+        .map(|v| v == "1" || v == "true" || v == "yes")
+        .unwrap_or(false)
 }
 
 /// 校验 origin 字符串：必须能解析为 `HeaderValue`，并满足以下条件之一：
@@ -262,11 +279,11 @@ fn validate_origin(raw: &str) -> Result<http::HeaderValue, &'static str> {
 mod tests {
     use super::*;
     use crate::auth::ClientIpPolicy;
-    use axagent_dao::db::create_test_pool;
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode},
     };
+    use sea_orm::Database;
     use tower::ServiceExt;
 
     fn test_state(db: sea_orm::DatabaseConnection) -> GatewayAppState {
@@ -276,6 +293,9 @@ mod tests {
             started_at: 0,
             provider_registry: axagent_harness::test_support::empty_provider_registry(),
             adapter: axagent_harness::test_support::empty_platform_adapter(),
+            marketplace_service: axagent_harness::test_support::empty_marketplace_service(),
+            mcp_store: std::sync::Arc::new(axagent_harness::test_support::NoopMcpServerStore),
+            mcp_client: std::sync::Arc::new(axagent_harness::test_support::NoopMcpClientService),
             ticket_store: crate::realtime::default_ticket_store(),
             // SECURITY (Phase 2 Task 2.3): 路由层测试用宽阈值 limiter，
             // 避免和限流本身的目的混在一起。
@@ -284,20 +304,15 @@ mod tests {
                 std::time::Duration::from_secs(60),
             )),
             client_ip_policy: std::sync::Arc::new(ClientIpPolicy::trust_all()),
+            qr_bind_store: crate::qr_bind::QrBindStore::new(),
         }
     }
 
     async fn assert_protected_route_exists(method: Method, uri: &str) {
-        let handle = create_test_pool().await.unwrap();
-        let app = create_router(test_state(handle.conn));
+        let db = Database::connect("sqlite::memory:?mode=rwc").await.unwrap();
+        let app = create_router(test_state(db));
         let response = app
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
 
@@ -345,10 +360,8 @@ mod tests {
                 allowed.push(v);
             }
         }
-        let serialized: Vec<String> = allowed
-            .iter()
-            .map(|v| v.to_str().unwrap_or("").to_string())
-            .collect();
+        let serialized: Vec<String> =
+            allowed.iter().map(|v| v.to_str().unwrap_or("").to_string()).collect();
         assert!(!serialized.iter().any(|s| s.contains("1419")));
         assert!(!serialized.iter().any(|s| s.contains("tauri://")));
         assert!(serialized.iter().any(|s| s == "https://tauri.localhost"));

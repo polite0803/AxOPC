@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Tooltip } from "@/components/layout/Tooltip";
-import { ModeSwitch } from "@/components/time-travel/ModeSwitch";
 import { FEATURE_FLAGS } from "@/constants/featureFlags";
 import { useAgentPanelStore, useOnboardingStore } from "@/stores";
 import { theme } from "antd";
@@ -11,12 +10,14 @@ import { useLocation, useNavigate } from "react-router-dom";
 
 const PAGE_LABELS: Record<string, string> = {
   "/": "nav.chat",
+  "/chat": "nav.chat",
   "/knowledge": "nav.knowledge",
   "/memory": "nav.memory",
   "/gateway": "nav.gateway",
   "/link": "nav.link",
   "/files": "nav.files",
   "/workflow": "nav.workflow",
+  "/dynamic-ui": "nav.dynamicUI",
   "/wiki": "nav.wiki",
   "/terminal": "nav.terminal",
 };
@@ -27,9 +28,6 @@ function resolvePageLabel(pathname: string): string | null {
   }
   if (pathname.startsWith("/settings")) {
     return "nav.settings";
-  }
-  if (pathname.startsWith("/skill/")) {
-    return "settings.skillsHub";
   }
   if (pathname.startsWith("/devtools/")) {
     return "nav.devTools";
@@ -62,7 +60,7 @@ export function AppHeader() {
   const isAgentPanelOpen = useAgentPanelStore((s) => s.isOpen);
   const agentInTheLoopEnabled = FEATURE_FLAGS.AGENT_IN_THE_LOOP;
 
-  const isChatPage = location.pathname === "/" || location.pathname === "";
+  const isChatPage = location.pathname === "/chat" || location.pathname === "/" || location.pathname === "";
   const labelKey = resolvePageLabel(location.pathname);
   const contextSummary = getPageContext(location.pathname, t);
 
@@ -130,14 +128,13 @@ export function AppHeader() {
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-        <ModeSwitch />
         {agentInTheLoopEnabled && (
           <Tooltip title={isAgentPanelOpen ? t("appHeader.closeAgentPanel") : t("appHeader.openAgentPanel")}>
             <button
               type="button"
               onClick={toggleAgentPanel}
               className={`titlebar-btn${isAgentPanelOpen ? " text-[var(--color-primary)]" : ""}`}
-              aria-label="Agent Panel"
+              aria-label={t("appHeader.agentPanel")}
               style={{ color: isAgentPanelOpen ? undefined : token.colorTextQuaternary, flexShrink: 0 }}
             >
               <Bot size={16} />

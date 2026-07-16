@@ -814,7 +814,6 @@ export function ProviderDetail({ providerId }: ProviderDetailProps) {
     } catch {
       message.error(t("error.saveFailed"));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     editingModel,
     editCapabilities,
@@ -828,13 +827,14 @@ export function ProviderDetail({ providerId }: ProviderDetailProps) {
     editNoSystemRole,
     editForceMaxTokens,
     editThinkingParamStyle,
+    editRequestDelayMs,
     editGroupName,
     providerId,
     updateModelParams,
     saveModels,
     provider?.models,
-    message,
     t,
+    message,
   ]);
 
   const handleApiHostChange = useCallback(
@@ -1429,6 +1429,62 @@ export function ProviderDetail({ providerId }: ProviderDetailProps) {
               {t("settings.urlPreviewLabel")}
               {resolvedUrls.chatUrl}
             </div>
+          </Form.Item>
+        </Form>
+      </Card>
+
+      {/* Tool Calling Mode */}
+      <Card title={t("settings.toolCallingMode")} size="small">
+        <Form layout="horizontal" colon={false} labelCol={{ flex: "110px" }} wrapperCol={{ flex: 1 }}>
+          <Form.Item
+            label={t("settings.toolCallingMode")}
+            style={{ marginBottom: 0 }}
+          >
+            <Select
+              value={provider?.tool_adaptation ?? "native"}
+              onChange={(val) => {
+                if (val === "native") {
+                  updateProvider(providerId, { tool_adaptation: null });
+                } else {
+                  updateProvider(providerId, { tool_adaptation: val });
+                }
+              }}
+              options={[
+                { label: t("settings.toolCallingModeNative"), value: "native" },
+                { label: t("settings.toolCallingModeManaged"), value: "managed" },
+              ]}
+            />
+            <div
+              style={{
+                marginTop: 4,
+                fontSize: 12,
+                color: token.colorTextQuaternary,
+              }}
+            >
+              {t("settings.toolCallingModeDesc")}
+            </div>
+            {provider?.tool_adaptation === "managed" && (
+              <div style={{ marginTop: 8 }}>
+                <Input
+                  size="small"
+                  placeholder={t("settings.platform.markerPrefixPlaceholder")}
+                  value={provider?.tool_adaptation_marker_prefix ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value || null;
+                    updateProvider(providerId, { tool_adaptation_marker_prefix: val });
+                  }}
+                />
+                <div
+                  style={{
+                    marginTop: 2,
+                    fontSize: 11,
+                    color: token.colorTextQuaternary,
+                  }}
+                >
+                  {t("settings.platform.markerPrefixDesc")}
+                </div>
+              </div>
+            )}
           </Form.Item>
         </Form>
       </Card>

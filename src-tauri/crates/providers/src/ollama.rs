@@ -13,11 +13,13 @@
 //! - **`validate_key`** — Ollama does not require an API key, so this
 //!   probes `/api/tags` to check if the server is reachable.
 
+use std::sync::Arc;
+
 use crate::openai::OpenAIAdapter;
 use crate::{ProviderAdapter, ProviderRequestContext};
 use async_trait::async_trait;
-use axagent_core::constants::default_url;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::constants::default_url;
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use futures::Stream;
 use serde::Deserialize;
@@ -46,23 +48,19 @@ impl Default for OllamaAdapter {
 
 impl OllamaAdapter {
     pub fn new() -> Self {
-        Self {
-            inner: OpenAIAdapter::new(),
-        }
+        Self { inner: OpenAIAdapter::new() }
     }
 
     /// Resolve the effective base URL for an Ollama instance.
     fn base_url(ctx: &ProviderRequestContext) -> String {
-        ctx.base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string())
+        ctx.base_url.clone().unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string())
     }
 
     /// Resolve the effective chat URL for Ollama.
     fn effective_chat_url(ctx: &ProviderRequestContext) -> String {
         let base = Self::base_url(ctx);
         let path = ctx.api_path.as_deref().unwrap_or(DEFAULT_OLLAMA_PATH);
-        axagent_harness::url_utils::resolve_chat_url(&base, Some(path), DEFAULT_OLLAMA_PATH)
+        crate::url_utils::resolve_chat_url(&base, Some(path), DEFAULT_OLLAMA_PATH)
     }
 
     /// Build an HTTP client, respecting proxy configuration.
@@ -96,7 +94,7 @@ impl ProviderAdapter for OllamaAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         self.inner.chat(ctx, request).await
     }
@@ -134,10 +132,8 @@ impl ProviderAdapter for OllamaAdapter {
             return Err(AxAgentError::Provider(super::diagnose_http_status("Ollama", s, &t)));
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))?;
+        let body =
+            resp.text().await.map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))?;
 
         let tags: OllamaTagsResponse = serde_json::from_str(&body).map_err(|e| {
             AxAgentError::Provider(format!(
@@ -150,7 +146,7 @@ impl ProviderAdapter for OllamaAdapter {
             .models
             .into_iter()
             .map(|m| {
-                let model_type = ModelType::detect(&m.name);
+                let model_type = axagent_harness::types::provider_model::detect_model_type(&m.name);
                 let mut caps = match model_type {
                     ModelType::Chat => vec![ModelCapability::TextChat],
                     ModelType::Embedding => vec![],
@@ -171,7 +167,7 @@ impl ProviderAdapter for OllamaAdapter {
                 }
                 let group_name = m.details.as_ref().and_then(|d| d.family.clone());
                 // get_model_context_window 已经返回 Option,保留 None 表示未知
-                let max_tokens = axagent_core::model_knowledge::get_model_context_window(&m.name);
+                let max_tokens = axagent_kit::model_knowledge::get_model_context_window(&m.name);
                 let name = m
                     .details
                     .as_ref()
@@ -208,10 +204,8 @@ impl ProviderAdapter for OllamaAdapter {
         let chat_url = Self::effective_chat_url(ctx);
 
         let client = self.get_client(ctx)?;
-        let resp = crate::apply_request_headers(client.get(&url), ctx)
-            .send()
-            .await
-            .map_err(|e| {
+        let resp =
+            crate::apply_request_headers(client.get(&url), ctx).send().await.map_err(|e| {
                 AxAgentError::Provider(format!(
                     "Ollama server not reachable at {}: {}. \
                      Make sure Ollama is running locally. You can start it with 'ollama serve'.",

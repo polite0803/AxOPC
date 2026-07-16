@@ -14,13 +14,13 @@ use sea_orm::DatabaseConnection;
 
 use std::sync::Arc;
 
-use axagent_core::error::{AxAgentError, Result};
-use axagent_core::rag::{self, ChunkStrategy, KnowledgeRAG, LlmCallFn, MemoryRAG};
-use axagent_core::vector_store::{VectorSearchResult, VectorStore};
+use axagent_harness::core_error::{AxAgentError, Result};
 use axagent_harness::types::*;
 use axagent_harness::{
     ProviderAdapter, ProviderRequestContext, url_utils::resolve_base_url_for_type,
 };
+use axagent_search::rag::{self, ChunkStrategy, KnowledgeRAG, LlmCallFn, MemoryRAG};
+use axagent_search::vector_store::{VectorSearchResult, VectorStore};
 
 // ── AsyncEmbedFn implementation ──────────────────────────────────────────────
 
@@ -69,17 +69,15 @@ impl rag::AsyncEmbedFn for ProviderEmbedFn {
 
 /// Build a `LlmCallFn` from the first enabled provider in the DB.
 /// Used by the RAG pipeline for query enhancement LLM calls.
-pub async fn build_rag_llm_fn(db: &DatabaseConnection, master_key: &[u8; 32]) -> Option<LlmCallFn> {
-    let bridge = axagent_runtime::llm_bridge::build_llm_bridge_from_db(db, master_key).await?;
+pub async fn build_rag_llm_fn(
+    _db: &DatabaseConnection,
+    master_key: &[u8; 32],
+) -> Option<LlmCallFn> {
+    let bridge = axagent_runtime::llm_bridge::build_llm_bridge_from_db(master_key).await?;
 
     Some(Arc::new(move |prompt: String| {
         let bridge = bridge.clone();
-        Box::pin(async move {
-            bridge
-                .call_llm("", &prompt)
-                .await
-                .map_err(AxAgentError::Provider)
-        })
+        Box::pin(async move { bridge.call_llm("", &prompt).await.map_err(AxAgentError::Provider) })
     }))
 }
 
@@ -103,14 +101,15 @@ pub async fn build_embed_context(
     master_key: &[u8; 32],
     provider_id: &str,
 ) -> Result<(ProviderRequestContext, ProviderConfig)> {
-    let provider = axagent_core::repo::provider::get_provider(db, provider_id).await?;
-    let key_row = axagent_core::repo::provider::get_active_key(db, provider_id).await?;
-    let decrypted_key = axagent_core::crypto::decrypt_key(&key_row.key_encrypted, master_key)?;
+    let provider = axagent_dao::repo::provider::get_provider(db, provider_id).await?;
+    let key_row = axagent_dao::repo::provider::get_active_key(db, provider_id).await?;
+    let decrypted_key = axagent_crypto::decrypt_key(&key_row.key_encrypted, master_key)?;
 
-    let global_settings = axagent_core::repo::settings::get_settings(db)
-        .await
-        .unwrap_or_default();
-    let resolved_proxy = ProviderProxyConfig::resolve(&provider.proxy_config, &global_settings);
+    let global_settings = axagent_dao::repo::settings::get_settings(db).await.unwrap_or_default();
+    let resolved_proxy = axagent_harness::types::provider_model::resolve_provider_proxy(
+        &provider.proxy_config,
+        &global_settings,
+    );
 
     let ctx = ProviderRequestContext {
         api_key: decrypted_key,
@@ -119,10 +118,7 @@ pub async fn build_embed_context(
         base_url: Some(resolve_base_url_for_type(&provider.api_host, &provider.provider_type)),
         api_path: None,
         proxy_config: resolved_proxy,
-        custom_headers: provider
-            .custom_headers
-            .as_ref()
-            .and_then(|s| serde_json::from_str(s).ok()),
+        custom_headers: provider.custom_headers.as_ref().and_then(|s| serde_json::from_str(s).ok()),
         api_mode: None,
         conversation: None,
         previous_response_id: None,
@@ -161,18 +157,16 @@ pub async fn generate_embeddings(
     let (provider_id, model_id) = parse_embedding_provider(embedding_provider)?;
     let (ctx, provider_config) = build_embed_context(db, master_key, &provider_id).await?;
 
-    let registry_key = provider_config.provider_type.registry_key();
+    let registry_key = axagent_harness::types::provider_model::provider_registry_key(
+        &provider_config.provider_type,
+    );
     let adapter = provider_registry.get(registry_key).ok_or_else(|| {
         AxAgentError::Provider(format!("Unsupported provider type: {}", registry_key))
     })?;
 
     // If texts fit in a single batch, use the simple path
     if texts.len() <= EMBED_BATCH_SIZE {
-        let request = EmbedRequest {
-            model: model_id,
-            input: texts,
-            dimensions,
-        };
+        let request = EmbedRequest { model: model_id, input: texts, dimensions };
         return embed_with_retry(&*adapter, &ctx, request).await;
     }
 
@@ -181,11 +175,7 @@ pub async fn generate_embeddings(
     let mut first_dimensions: Option<usize> = None;
 
     for batch in texts.chunks(EMBED_BATCH_SIZE) {
-        let request = EmbedRequest {
-            model: model_id.clone(),
-            input: batch.to_vec(),
-            dimensions,
-        };
+        let request = EmbedRequest { model: model_id.clone(), input: batch.to_vec(), dimensions };
         let response = embed_with_retry(&*adapter, &ctx, request).await?;
 
         if first_dimensions.is_none() {
@@ -194,10 +184,7 @@ pub async fn generate_embeddings(
         all_embeddings.extend(response.embeddings);
     }
 
-    Ok(EmbedResponse {
-        embeddings: all_embeddings,
-        dimensions: first_dimensions.unwrap_or(0),
-    })
+    Ok(EmbedResponse { embeddings: all_embeddings, dimensions: first_dimensions.unwrap_or(0) })
 }
 
 /// Execute a single embedding request with retry and exponential backoff.
@@ -257,10 +244,10 @@ pub async fn index_knowledge_document(
     chunk_overlap: Option<i32>,
     separator: Option<String>,
 ) -> Result<()> {
-    axagent_core::repo::knowledge::update_document_status(db, document_id, "indexing").await?;
+    axagent_dao::repo::knowledge::update_document_status(db, document_id, "indexing").await?;
 
     // H6: resolve embedding dimensions from knowledge base config
-    let dimensions = axagent_core::repo::knowledge::get_knowledge_base(db, knowledge_base_id)
+    let dimensions = axagent_dao::repo::knowledge::get_knowledge_base(db, knowledge_base_id)
         .await
         .ok()
         .and_then(|kb| kb.embedding_dimensions)
@@ -284,14 +271,13 @@ pub async fn index_knowledge_document(
 
     match result {
         Ok(()) => {
-            axagent_core::repo::knowledge::update_document_status(db, document_id, "ready").await?;
+            axagent_dao::repo::knowledge::update_document_status(db, document_id, "ready").await?;
             Ok(())
         },
         Err(e) => {
             // H5: set status to failed so the user can retry
-            let _ =
-                axagent_core::repo::knowledge::update_document_status(db, document_id, "failed")
-                    .await;
+            let _ = axagent_dao::repo::knowledge::update_document_status(db, document_id, "failed")
+                .await;
             Err(e)
         },
     }
@@ -317,16 +303,16 @@ async fn run_indexing(
     let strategy = if is_conversation {
         let conv_id = source_path.strip_prefix("conversation://").unwrap_or("");
         let text =
-            axagent_core::repo::conversation::get_conversation_archive_text(db, conv_id).await?;
+            axagent_dao::repo::conversation::get_conversation_archive_text(db, conv_id).await?;
 
         ChunkStrategy::FromText {
             text,
             chunk_size: chunk_size
                 .map(|v| v as usize)
-                .unwrap_or(axagent_core::text_chunker::DEFAULT_CHUNK_SIZE),
+                .unwrap_or(axagent_search::text_chunker::DEFAULT_CHUNK_SIZE),
             overlap: chunk_overlap
                 .map(|v| v as usize)
-                .unwrap_or(axagent_core::text_chunker::DEFAULT_OVERLAP),
+                .unwrap_or(axagent_search::text_chunker::DEFAULT_OVERLAP),
             separator,
         }
     } else {
@@ -335,10 +321,10 @@ async fn run_indexing(
             mime_type: mime_type.to_string(),
             chunk_size: chunk_size
                 .map(|v| v as usize)
-                .unwrap_or(axagent_core::text_chunker::DEFAULT_CHUNK_SIZE),
+                .unwrap_or(axagent_search::text_chunker::DEFAULT_CHUNK_SIZE),
             overlap: chunk_overlap
                 .map(|v| v as usize)
-                .unwrap_or(axagent_core::text_chunker::DEFAULT_OVERLAP),
+                .unwrap_or(axagent_search::text_chunker::DEFAULT_OVERLAP),
             separator,
         }
     };
@@ -430,8 +416,8 @@ pub async fn index_wiki_note(
 ) -> Result<()> {
     let strategy = ChunkStrategy::FromText {
         text: content.to_string(),
-        chunk_size: axagent_core::text_chunker::DEFAULT_CHUNK_SIZE,
-        overlap: axagent_core::text_chunker::DEFAULT_OVERLAP,
+        chunk_size: axagent_search::text_chunker::DEFAULT_CHUNK_SIZE,
+        overlap: axagent_search::text_chunker::DEFAULT_OVERLAP,
         separator: None,
     };
 
@@ -452,16 +438,8 @@ pub async fn index_wiki_note(
     )
     .await?;
 
-    rag::index(
-        vector_store,
-        "wiki",
-        wiki_id,
-        note_id,
-        content,
-        embed_response.embeddings,
-        chunks,
-    )
-    .await
+    rag::index(vector_store, "wiki", wiki_id, note_id, content, embed_response.embeddings, chunks)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -469,7 +447,7 @@ pub async fn index_source(
     db: &DatabaseConnection,
     master_key: &[u8; 32],
     vector_store: &VectorStore,
-    container: &axagent_core::rag::KnowledgeContainer,
+    container: &axagent_search::rag::KnowledgeContainer,
     item_id: &str,
     content: &str,
     source_path: Option<&str>,
@@ -479,7 +457,7 @@ pub async fn index_source(
     let embedding_provider = match &config.embedding_provider {
         Some(p) => p.clone(),
         None => {
-            return Err(axagent_core::error::AxAgentError::Provider(format!(
+            return Err(axagent_harness::core_error::AxAgentError::Provider(format!(
                 "{} '{}' has no embedding provider configured",
                 container.container_type_str(),
                 container.id
@@ -489,7 +467,7 @@ pub async fn index_source(
     let dimensions = config.embedding_dimensions.map(|d| d as usize);
 
     match container.container_type {
-        axagent_core::rag::ContainerType::KnowledgeBase => {
+        axagent_search::rag::ContainerType::KnowledgeBase => {
             let chunk_size = container.chunk_size;
             let chunk_overlap = container.chunk_overlap;
             let separator = None;
@@ -510,12 +488,12 @@ pub async fn index_source(
                 )
                 .await
             } else {
-                Err(axagent_core::error::AxAgentError::Provider(
+                Err(axagent_harness::core_error::AxAgentError::Provider(
                     "KnowledgeBase indexing requires source_path and mime_type".to_string(),
                 ))
             }
         },
-        axagent_core::rag::ContainerType::Memory => {
+        axagent_search::rag::ContainerType::Memory => {
             index_memory_item(
                 db,
                 master_key,
@@ -528,7 +506,7 @@ pub async fn index_source(
             )
             .await
         },
-        axagent_core::rag::ContainerType::WikiVault => {
+        axagent_search::rag::ContainerType::WikiVault => {
             index_wiki_note(
                 db,
                 master_key,
@@ -579,7 +557,7 @@ pub async fn search_memory(
     top_k: usize,
 ) -> Result<Vec<VectorSearchResult>> {
     // Look up namespace settings for dimensions
-    let dims = axagent_core::repo::memory::get_namespace(db, namespace_id)
+    let dims = axagent_dao::repo::memory::get_namespace(db, namespace_id)
         .await
         .ok()
         .and_then(|ns| ns.embedding_dimensions.map(|v| v as usize));
@@ -621,14 +599,11 @@ pub async fn collect_rag_context(
     top_k: usize,
 ) -> RagContextResult {
     if kb_ids.is_empty() && mem_ids.is_empty() && wiki_ids.is_empty() {
-        return RagContextResult {
-            context_parts: vec![],
-            source_results: vec![],
-        };
+        return RagContextResult { context_parts: vec![], source_results: vec![] };
     }
 
     // Read pipeline config from global settings
-    let pipeline_config = axagent_core::repo::settings::get_settings(db)
+    let pipeline_config = axagent_dao::repo::settings::get_settings(db)
         .await
         .map(|s| s.rag_pipeline_config)
         .unwrap_or_default();

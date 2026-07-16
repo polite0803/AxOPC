@@ -10,11 +10,11 @@ use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
-use crate::sandbox::{
+use axagent_runtime_core::ConfigLoader;
+use axagent_runtime_core::sandbox::{
     FilesystemIsolationMode, SandboxConfig, SandboxStatus, build_linux_sandbox_command,
     resolve_sandbox_status_for_request,
 };
-use axagent_runtime_core::ConfigLoader;
 
 /// Input schema for the built-in bash execution tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,11 +119,8 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
 
     if input.run_in_background.unwrap_or(false) {
         let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
-        let child = child
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let child =
+            child.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
 
         return Ok(BashCommandOutput {
             stdout: String::new(),
@@ -144,8 +141,14 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
         });
     }
 
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| {
+            handle.block_on(execute_bash_async(input, sandbox_status, cwd))
+        })
+    } else {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    }
 }
 
 async fn execute_bash_async(
@@ -304,8 +307,10 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::{BashCommandInput, execute_bash};
-    use crate::sandbox::FilesystemIsolationMode;
+    #[cfg(unix)]
+    use axagent_runtime_core::sandbox::FilesystemIsolationMode;
 
+    #[cfg(unix)]
     #[test]
     fn executes_simple_command() {
         let output = execute_bash(BashCommandInput {

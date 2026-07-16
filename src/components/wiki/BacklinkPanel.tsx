@@ -2,7 +2,7 @@
 
 import { useWikiStore } from "@/stores/feature/wikiStore";
 import type { BacklinkInfo } from "@/types";
-import { Empty, List, Spin, theme, Typography } from "antd";
+import { Empty, Spin, theme, Typography } from "antd";
 import { ArrowLeftRight, ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -75,8 +75,7 @@ export function BacklinkPanel({
   }, [noteId, getNoteBacklinks, getNote]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadBacklinks();
+    setTimeout(() => loadBacklinks(), 0);
   }, [loadBacklinks]);
 
   const totalCount = backlinks.reduce((sum, bl) => sum + bl.snippets.length, 0);
@@ -137,10 +136,8 @@ export function BacklinkPanel({
       </div>
 
       {!collapsed && (
-        <List
-          dataSource={backlinks}
-          split={false}
-          renderItem={(bl) => (
+        <div>
+          {backlinks.map((bl) => (
             <div
               key={bl.noteId}
               className="mb-1.5 rounded-lg transition-colors duration-150"
@@ -184,8 +181,8 @@ export function BacklinkPanel({
                 </div>
               )}
             </div>
-          )}
-        />
+          ))}
+        </div>
       )}
     </div>
   );

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::config::{McpServerConfig, ScopedMcpServerConfig};
+use axagent_runtime_core::config::{McpServerConfig, ScopedMcpServerConfig};
 
 const CLAUDEAI_SERVER_PREFIX: &str = "claude.ai ";
 const CCR_PROXY_PATH_MARKERS: [&str; 2] = ["/v2/session_ingress/shttp/mcp/", "/v2/ccr-sessions/"];
@@ -16,9 +16,7 @@ pub fn normalize_name_for_mcp(name: &str) -> String {
         .collect::<String>();
 
     if name.starts_with(CLAUDEAI_SERVER_PREFIX) {
-        normalized = collapse_underscores(&normalized)
-            .trim_matches('_')
-            .to_string();
+        normalized = collapse_underscores(&normalized).trim_matches('_').to_string();
     }
 
     normalized
@@ -36,10 +34,7 @@ pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
 
 #[must_use]
 pub fn unwrap_ccr_proxy_url(url: &str) -> String {
-    if !CCR_PROXY_PATH_MARKERS
-        .iter()
-        .any(|marker| url.contains(marker))
-    {
+    if !CCR_PROXY_PATH_MARKERS.iter().any(|marker| url.contains(marker)) {
         return url.to_string();
     }
 
@@ -129,20 +124,15 @@ fn render_command_signature(command: &[String]) -> String {
 }
 
 fn render_env_signature(map: &std::collections::BTreeMap<String, String>) -> String {
-    map.iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join(";")
+    map.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(";")
 }
 
-fn render_oauth_signature(oauth: Option<&crate::config::McpOAuthConfig>) -> String {
+fn render_oauth_signature(oauth: Option<&axagent_runtime_core::config::McpOAuthConfig>) -> String {
     oauth.map_or_else(String::new, |oauth| {
         format!(
             "{}|{}|{}|{}",
             oauth.client_id.as_deref().unwrap_or(""),
-            oauth
-                .callback_port
-                .map_or_else(String::new, |port| port.to_string()),
+            oauth.callback_port.map_or_else(String::new, |port| port.to_string()),
             oauth.auth_server_metadata_url.as_deref().unwrap_or(""),
             oauth.xaa.map_or_else(String::new, |flag| flag.to_string())
         )
@@ -179,7 +169,7 @@ fn collapse_underscores(value: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::config::{
+    use axagent_runtime_core::config::{
         ConfigSource, McpRemoteServerConfig, McpServerConfig, McpStdioServerConfig,
         McpWebSocketServerConfig, ScopedMcpServerConfig,
     };
@@ -239,14 +229,8 @@ mod tests {
             headers_helper: Some("helper.sh".to_string()),
             oauth: None,
         });
-        let user = ScopedMcpServerConfig {
-            scope: ConfigSource::User,
-            config: base_config.clone(),
-        };
-        let local = ScopedMcpServerConfig {
-            scope: ConfigSource::Local,
-            config: base_config,
-        };
+        let user = ScopedMcpServerConfig { scope: ConfigSource::User, config: base_config.clone() };
+        let local = ScopedMcpServerConfig { scope: ConfigSource::Local, config: base_config };
         assert_eq!(scoped_mcp_config_hash(&user), scoped_mcp_config_hash(&local));
 
         let changed = ScopedMcpServerConfig {

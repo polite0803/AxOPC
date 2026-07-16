@@ -3,6 +3,7 @@
 use crate::pre_validator::PreExecutionValidator;
 use crate::reasoning_state::ActionType;
 use crate::thought_chain::{Action, ThoughtStep};
+use axagent_harness::HarnessToolExecutor;
 use chrono::Utc;
 use serde_json::Value;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ pub struct ActionExecutor {
     _private: (),
     pre_validator: Option<PreExecutionValidator>,
     /// 外部传入的工具注册表（避免每次新建）
-    external_registry: Option<Arc<tokio::sync::Mutex<Box<dyn axagent_runtime_core::ToolExecutor>>>>,
+    external_registry: Option<Arc<tokio::sync::Mutex<Box<dyn HarnessToolExecutor>>>>,
 }
 
 impl Default for ActionExecutor {
@@ -23,11 +24,7 @@ impl Default for ActionExecutor {
 
 impl ActionExecutor {
     pub fn new() -> Self {
-        Self {
-            _private: (),
-            pre_validator: None,
-            external_registry: None,
-        }
+        Self { _private: (), pre_validator: None, external_registry: None }
     }
 
     pub fn with_pre_validation(mut self, validator: PreExecutionValidator) -> Self {
@@ -37,7 +34,7 @@ impl ActionExecutor {
 
     pub fn with_registry(
         mut self,
-        registry: Arc<tokio::sync::Mutex<Box<dyn axagent_runtime_core::ToolExecutor>>>,
+        registry: Arc<tokio::sync::Mutex<Box<dyn HarnessToolExecutor>>>,
     ) -> Self {
         self.external_registry = Some(registry);
         self
@@ -46,7 +43,7 @@ impl ActionExecutor {
     pub async fn execute(
         &self,
         action: Action,
-        _conversation_id: &str,
+        conversation_id: &str,
     ) -> Result<ActionResult, ActionError> {
         // 执行前校验
         if let Some(ref validator) = self.pre_validator
@@ -54,6 +51,8 @@ impl ActionExecutor {
         {
             return Err(e.into());
         }
+
+        tracing::debug!(conversation_id = %conversation_id, action_type = ?action.action_type, "Executing action");
 
         let start = Instant::now();
         match action.action_type {
@@ -65,12 +64,9 @@ impl ActionExecutor {
                 self.execute_tool(tool_name, input).await
             },
             ActionType::LlmCall => {
-                let prompt = action
-                    .llm_prompt
-                    .as_ref()
-                    .ok_or(ActionError::InvalidAction(
-                        "LlmCall action missing prompt".to_string(),
-                    ))?;
+                let prompt = action.llm_prompt.as_ref().ok_or(ActionError::InvalidAction(
+                    "LlmCall action missing prompt".to_string(),
+                ))?;
                 Ok(ActionResult::LlmResponse(prompt.to_string()))
             },
             ActionType::UserConfirm => {
@@ -105,8 +101,8 @@ impl ActionExecutor {
         let (_server_name, local_name) = parse_full_tool_name(tool_name);
 
         if let Err(e) = Self::sandbox_check(local_name, &input) {
-            return Err(ActionError::ToolExecution(axagent_core::i18n::fmt_msg(
-                axagent_core::i18n::I18nKey::AgentSandboxCheckFailed,
+            return Err(ActionError::ToolExecution(axagent_harness::i18n::fmt_msg(
+                axagent_harness::i18n::I18nKey::AgentSandboxCheckFailed,
                 &e.to_string(),
             )));
         }
@@ -129,8 +125,8 @@ impl ActionExecutor {
             }
         } else {
             Err(ActionError::InvalidAction(
-                axagent_core::i18n::msg(
-                    axagent_core::i18n::I18nKey::AgentToolRegistryNotConfigured,
+                axagent_harness::i18n::msg(
+                    axagent_harness::i18n::I18nKey::AgentToolRegistryNotConfigured,
                 )
                 .to_string(),
             ))
@@ -139,22 +135,33 @@ impl ActionExecutor {
 
     fn sandbox_check(tool_name: &str, input: &Value) -> Result<(), ActionError> {
         // 基本路径安全检查——完整沙箱由运行时层的 ToolExecutor 执行
-        if let Some(path_str) = input.get("path").and_then(|v| v.as_str()) {
-            let path = std::path::Path::new(path_str);
-            if path.is_absolute() {
-                return Err(ActionError::ToolExecution(axagent_core::i18n::fmt_msg(
-                    axagent_core::i18n::I18nKey::AgentToolAbsolutePathDenied,
-                    &format!("{tool_name}: {path_str}"),
-                )));
-            }
-            if path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(ActionError::ToolExecution(axagent_core::i18n::fmt_msg(
-                    axagent_core::i18n::I18nKey::AgentToolPathTraversalDenied,
-                    &format!("{tool_name}: {path_str}"),
-                )));
+        const PATH_KEYS: &[&str] = &[
+            "path",
+            "file_path",
+            "filePath",
+            "notebook_path",
+            "notebookPath",
+            "working_dir",
+            "output_path",
+            "outputPath",
+            "source",
+            "target",
+        ];
+        for key in PATH_KEYS {
+            if let Some(path_str) = input.get(key).and_then(|v| v.as_str()) {
+                let path = std::path::Path::new(path_str);
+                if path.is_absolute() {
+                    return Err(ActionError::ToolExecution(axagent_harness::i18n::fmt_msg(
+                        axagent_harness::i18n::I18nKey::AgentToolAbsolutePathDenied,
+                        &format!("{tool_name}[{key}]: {path_str}"),
+                    )));
+                }
+                if path.components().any(|c| c == std::path::Component::ParentDir) {
+                    return Err(ActionError::ToolExecution(axagent_harness::i18n::fmt_msg(
+                        axagent_harness::i18n::I18nKey::AgentToolPathTraversalDenied,
+                        &format!("{tool_name}[{key}]: {path_str}"),
+                    )));
+                }
             }
         }
         Ok(())
@@ -269,11 +276,7 @@ impl ThoughtStepBuilder {
         state: crate::reasoning_state::ReasoningState,
         reasoning: impl Into<String>,
     ) -> Self {
-        Self {
-            state,
-            reasoning: reasoning.into(),
-            action: None,
-        }
+        Self { state, reasoning: reasoning.into(), action: None }
     }
 
     pub fn with_action(mut self, action: Action) -> Self {

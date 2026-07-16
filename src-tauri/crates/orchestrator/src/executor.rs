@@ -13,13 +13,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tokio::sync::mpsc;
 
+use crate::decomposer::{MissionDecomposer, RuleBasedDecomposer};
 use crate::dynamic_subgraph::DynamicSubGraph;
 use crate::types::{
     DecompositionPlan, OrchestrationError, OrchestrationEvent, OrchestrationStrategy,
-    StructuredHandover, SubTask, SubTaskStatus,
+    StructuredHandover, SubTaskStatus,
 };
-use axagent_core::workflow_types::{AgentRole, SubGraph};
+use axagent_harness::orchestration_dispatch::{DispatchRequest, SubTaskDispatcher};
+use axagent_harness::streaming::{AgentStreamChunk, AgentStreamReporter, StreamChunkKind};
+use axagent_harness::workflow_types::SubGraph;
 
 // ── OrchestratorState ──────────────────────────────────────────────────
 
@@ -71,27 +75,55 @@ pub struct OrchestratorExecutor {
     /// Current orchestrator state.
     state: RwLock<OrchestratorState>,
     /// Current decomposition plan (None until decompose() called).
+    /// Contains both the plan tree, sub-task statuses, and replan round counter
+    /// within a single lock to prevent consistency issues.
     plan: RwLock<Option<DecompositionPlan>>,
     /// Dynamic subgraph builder.
     subgraph_builder: RwLock<DynamicSubGraph>,
-    /// Number of completed replan rounds.
-    replan_count: RwLock<u32>,
+    /// Mission decomposer strategy.
+    decomposer: Box<dyn MissionDecomposer>,
     /// Event listeners notified on state transitions.
     event_listeners: RwLock<Vec<OrchestrationEventHandler>>,
-    /// Historical sub-task status snapshots (sub_task_id → status).
-    sub_task_status: RwLock<HashMap<String, SubTaskStatus>>,
+    /// 可选的流式报告器 —— 用于多 Agent 实时协作场景推送流式 chunk
+    stream_reporter: Option<Arc<dyn AgentStreamReporter>>,
+    /// 可选的 SubTask 派发器 —— 注入后 execute_subgraph() 可实际派发执行
+    dispatcher: Option<Arc<dyn SubTaskDispatcher>>,
 }
 
 impl OrchestratorExecutor {
-    pub fn new() -> Self {
+    /// Create a new executor with a custom decomposer strategy.
+    pub fn with_decomposer(decomposer: Box<dyn MissionDecomposer>) -> Self {
         Self {
             state: RwLock::new(OrchestratorState::Idle),
             plan: RwLock::new(None),
             subgraph_builder: RwLock::new(DynamicSubGraph::new()),
-            replan_count: RwLock::new(0),
+            decomposer,
             event_listeners: RwLock::new(Vec::new()),
-            sub_task_status: RwLock::new(HashMap::new()),
+            stream_reporter: None,
+            dispatcher: None,
         }
+    }
+
+    /// Create a new executor with the default rule-based decomposer.
+    pub fn new() -> Self {
+        Self::with_decomposer(Box::new(RuleBasedDecomposer::new()))
+    }
+
+    /// 注入流式报告器，启用实时 chunk 推送能力。
+    ///
+    /// 注入后，`report_sub_task_completed` / `report_sub_task_failed` 会自动向
+    /// reporter 发送对应类型的 chunk；上层可通过 `subscribe_to_subtask` 订阅。
+    pub fn with_stream_reporter(mut self, reporter: Arc<dyn AgentStreamReporter>) -> Self {
+        self.stream_reporter = Some(reporter);
+        self
+    }
+
+    /// 注入 SubTask 派发器，启用 execute_subgraph() 的实际派发能力。
+    ///
+    /// 由 runtime/wiring 层在初始化时注入实现方（agent 或 work_engine）。
+    pub fn with_dispatcher(mut self, dispatcher: Arc<dyn SubTaskDispatcher>) -> Self {
+        self.dispatcher = Some(dispatcher);
+        self
     }
 
     // ── Event system ────────────────────────────────────────────────
@@ -162,14 +194,6 @@ impl OrchestratorExecutor {
         })
         .await;
 
-        // Track initial statuses
-        {
-            let mut status_map = self.sub_task_status.write().await;
-            for st in &plan.sub_tasks {
-                status_map.insert(st.id.clone(), st.status);
-            }
-        }
-
         self.transition(OrchestratorState::BuildingSubGraph).await;
         Ok(plan)
     }
@@ -201,6 +225,202 @@ impl OrchestratorExecutor {
         Ok(workflow)
     }
 
+    /// 执行阶段：把 ready 的 SubTask 派发给执行方，等待结果并自动更新状态。
+    ///
+    /// 需要先调用 `receive_mission` 和 `generate_subgraph`。
+    /// 若未注入 `SubTaskDispatcher`，返回 `OrchestrationError::InvalidConfig`。
+    ///
+    /// ## 执行流程
+    ///
+    /// 1. 遍历 plan，找出所有 `Ready` 状态的 SubTask（依赖已满足）
+    /// 2. 对每个 Ready SubTask 发出 `SubTaskDispatched` 事件（修复 G9）
+    /// 3. 调用 `dispatcher.dispatch()` 派发执行
+    /// 4. 根据 `DispatchResult.success` 调用 `report_sub_task_completed/failed`
+    /// 5. 返回最终的 plan 快照（可能已触发 replan）
+    pub async fn execute_subgraph(&self) -> Result<Option<DecompositionPlan>, OrchestrationError> {
+        let dispatcher = self.dispatcher.as_ref().ok_or_else(|| {
+            OrchestrationError::InvalidConfig(
+                "No SubTaskDispatcher injected — call with_dispatcher() first".to_string(),
+            )
+        })?;
+
+        self.transition(OrchestratorState::Executing).await;
+
+        // 循环派发：每轮收集 ready SubTask → dispatch → 处理结果
+        // 直至 plan 终态或无 ready 任务（依赖链解锁后下一轮可继续）
+        loop {
+            // 检查 plan 是否已终态
+            let is_terminal = {
+                let plan_guard = self.plan.read().await;
+                plan_guard.as_ref().map(|p| p.is_terminal()).unwrap_or(true)
+            };
+            if is_terminal {
+                break;
+            }
+
+            // 收集 ready sub_tasks（快照后释放锁，避免 dispatch 中长时间持锁）
+            let ready_tasks: Vec<DispatchRequest> = {
+                let plan_guard = self.plan.read().await;
+                let plan = plan_guard.as_ref().ok_or_else(|| {
+                    OrchestrationError::InvalidConfig(
+                        "No plan — call receive_mission first".to_string(),
+                    )
+                })?;
+
+                plan.sub_tasks
+                    .iter()
+                    .filter(|st| st.status == SubTaskStatus::Pending)
+                    .filter(|st| {
+                        // 依赖全部 Completed
+                        st.dependencies.iter().all(|dep_id| {
+                            plan.sub_tasks
+                                .iter()
+                                .find(|o| o.id == *dep_id)
+                                .map(|dep| dep.status == SubTaskStatus::Completed)
+                                .unwrap_or(false)
+                        })
+                    })
+                    .map(|st| DispatchRequest {
+                        sub_task_id: st.id.clone(),
+                        mission: st.description.clone(),
+                        role: st.role.clone(),
+                        system_prompt: st.system_prompt.clone(),
+                        tools: st.tools.clone(),
+                        output_var: st.output_var.clone(),
+                    })
+                    .collect()
+            };
+
+            if ready_tasks.is_empty() {
+                // 无 ready 任务但 plan 未终态：可能存在依赖循环或全部在 Running
+                tracing::info!("execute_subgraph: no ready sub-tasks but plan not terminal");
+                break;
+            }
+
+            // 标记为 Running 并发出 SubTaskDispatched 事件（修复 G9）
+            for req in &ready_tasks {
+                self.update_sub_task_status(&req.sub_task_id, SubTaskStatus::Running).await?;
+                self.emit(OrchestrationEvent::SubTaskDispatched {
+                    sub_task_id: req.sub_task_id.clone(),
+                    worker_node_id: req.sub_task_id.clone(),
+                })
+                .await;
+            }
+
+            // 批量派发（dispatcher 内部可并行）
+            let results = dispatcher.dispatch_batch(ready_tasks).await.map_err(|e| {
+                OrchestrationError::DispatchFailed(format!("batch dispatch failed: {e}"))
+            })?;
+
+            // 处理结果：直接更新状态，避免循环内反复触发 monitor_and_maybe_replan
+            // （monitor 会在循环结束后统一调用，完成 terminal/replan/Completed 转换）
+            for result in results {
+                if result.success {
+                    let handover = result.handover_json.as_deref().and_then(|s| {
+                        serde_json::from_str::<StructuredHandover>(s).ok().or_else(|| {
+                            // 非 StructuredHandover 格式时，包装为通用 handover
+                            Some(StructuredHandover {
+                                completed_work: s.to_string(),
+                                changes: vec![],
+                                next_steps: String::new(),
+                                remaining_issues: String::new(),
+                                dependencies: String::new(),
+                                validation_evidence: String::new(),
+                            })
+                        })
+                    });
+                    self.finalize_sub_task_completed(&result.sub_task_id, handover).await?;
+                } else {
+                    let err = result.error.unwrap_or_else(|| "unknown error".to_string());
+                    self.finalize_sub_task_failed(&result.sub_task_id, &err).await?;
+                }
+            }
+            // 下一轮：已完成的依赖会解锁后续 Pending task
+        }
+
+        // 循环结束：统一调用 monitor 完成 terminal 检查 + replan/Completed 转换
+        // 忽略 monitor 返回值（其 Ok(None) 表示无 replan；调用方仍需 plan 快照）
+        let _ = self.monitor_and_maybe_replan().await?;
+
+        // 返回最终 plan 快照（可能已被 replan 更新）
+        let plan_guard = self.plan.read().await;
+        Ok(plan_guard.clone())
+    }
+
+    /// 内部方法：完成 SubTask 的成功收尾（状态更新 + 流式推送 + 事件发射）。
+    ///
+    /// 与 `report_sub_task_completed` 的区别：不触发 `monitor_and_maybe_replan`，
+    /// 供 `execute_subgraph` 循环内调用以避免重复的状态转换。
+    async fn finalize_sub_task_completed(
+        &self,
+        sub_task_id: &str,
+        handover: Option<StructuredHandover>,
+    ) -> Result<(), OrchestrationError> {
+        self.update_sub_task_status(sub_task_id, SubTaskStatus::Completed).await?;
+
+        // 如有流式报告器，推送 Completed chunk
+        if let Some(ref reporter) = self.stream_reporter {
+            let chunk = AgentStreamChunk {
+                agent_id: sub_task_id.to_string(),
+                sub_task_id: sub_task_id.to_string(),
+                kind: StreamChunkKind::Completed,
+                payload: serde_json::json!({
+                    "handover": handover.as_ref().map(|h| format!("{:?}", h)).unwrap_or_default(),
+                }),
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            reporter.report_chunk(chunk);
+        }
+
+        self.emit(OrchestrationEvent::SubTaskCompleted {
+            sub_task_id: sub_task_id.to_string(),
+            handover,
+        })
+        .await;
+        Ok(())
+    }
+
+    /// 内部方法：完成 SubTask 的失败收尾（状态更新 + error 字段 + 流式推送 + 事件发射）。
+    ///
+    /// 与 `report_sub_task_failed` 的区别：不触发 `monitor_and_maybe_replan`，
+    /// 供 `execute_subgraph` 循环内调用以避免重复的状态转换。
+    async fn finalize_sub_task_failed(
+        &self,
+        sub_task_id: &str,
+        error: &str,
+    ) -> Result<(), OrchestrationError> {
+        self.update_sub_task_status(sub_task_id, SubTaskStatus::Failed).await?;
+
+        // Update error field in plan
+        {
+            let mut plan_guard = self.plan.write().await;
+            if let Some(ref mut plan) = *plan_guard
+                && let Some(st) = plan.sub_tasks.iter_mut().find(|s| s.id == sub_task_id)
+            {
+                st.error = Some(error.to_string());
+            }
+        }
+
+        // 如有流式报告器，推送 Failed chunk
+        if let Some(ref reporter) = self.stream_reporter {
+            let chunk = AgentStreamChunk {
+                agent_id: sub_task_id.to_string(),
+                sub_task_id: sub_task_id.to_string(),
+                kind: StreamChunkKind::Failed,
+                payload: serde_json::json!({ "error": error }),
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            reporter.report_chunk(chunk);
+        }
+
+        self.emit(OrchestrationEvent::SubTaskFailed {
+            sub_task_id: sub_task_id.to_string(),
+            error: error.to_string(),
+        })
+        .await;
+        Ok(())
+    }
+
     /// The caller reports that a sub-task has completed.
     ///
     /// If failures exist, auto-triggers replanning if within max rounds.
@@ -209,8 +429,21 @@ impl OrchestratorExecutor {
         sub_task_id: &str,
         handover: Option<StructuredHandover>,
     ) -> Result<Option<DecompositionPlan>, OrchestrationError> {
-        self.update_sub_task_status(sub_task_id, SubTaskStatus::Completed)
-            .await?;
+        self.update_sub_task_status(sub_task_id, SubTaskStatus::Completed).await?;
+
+        // 如有流式报告器，推送 Completed chunk
+        if let Some(ref reporter) = self.stream_reporter {
+            let chunk = AgentStreamChunk {
+                agent_id: sub_task_id.to_string(),
+                sub_task_id: sub_task_id.to_string(),
+                kind: StreamChunkKind::Completed,
+                payload: serde_json::json!({
+                    "handover": handover.as_ref().map(|h| format!("{:?}", h)).unwrap_or_default(),
+                }),
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            reporter.report_chunk(chunk);
+        }
 
         self.emit(OrchestrationEvent::SubTaskCompleted {
             sub_task_id: sub_task_id.to_string(),
@@ -227,8 +460,7 @@ impl OrchestratorExecutor {
         sub_task_id: &str,
         error: &str,
     ) -> Result<Option<DecompositionPlan>, OrchestrationError> {
-        self.update_sub_task_status(sub_task_id, SubTaskStatus::Failed)
-            .await?;
+        self.update_sub_task_status(sub_task_id, SubTaskStatus::Failed).await?;
 
         // Update error field in plan
         {
@@ -240,6 +472,18 @@ impl OrchestratorExecutor {
             }
         }
 
+        // 如有流式报告器，推送 Failed chunk
+        if let Some(ref reporter) = self.stream_reporter {
+            let chunk = AgentStreamChunk {
+                agent_id: sub_task_id.to_string(),
+                sub_task_id: sub_task_id.to_string(),
+                kind: StreamChunkKind::Failed,
+                payload: serde_json::json!({ "error": error }),
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            reporter.report_chunk(chunk);
+        }
+
         self.emit(OrchestrationEvent::SubTaskFailed {
             sub_task_id: sub_task_id.to_string(),
             error: error.to_string(),
@@ -247,6 +491,21 @@ impl OrchestratorExecutor {
         .await;
 
         self.monitor_and_maybe_replan().await
+    }
+
+    /// 订阅指定子任务（以 sub_task_id 作为 agent_id）的流式输出。
+    ///
+    /// 返回 `mpsc::Receiver<AgentStreamChunk>`，调用方可在异步上下文中持续接收 chunk。
+    /// 若未注入 stream_reporter，返回的 receiver 永远不会收到消息。
+    pub fn subscribe_to_subtask(&self, sub_task_id: &str) -> mpsc::Receiver<AgentStreamChunk> {
+        match &self.stream_reporter {
+            Some(reporter) => reporter.subscribe(sub_task_id),
+            None => {
+                // 无 reporter 时返回空 receiver（sender 立即丢弃，recv 会阻塞至取消）
+                let (_tx, rx) = mpsc::channel(1);
+                rx
+            },
+        }
     }
 
     /// Check plan status and trigger replan if needed.
@@ -266,7 +525,7 @@ impl OrchestratorExecutor {
             let failed = plan.failed_count();
             if failed > 0 {
                 // Trigger replan
-                let replan_count = { *self.replan_count.read().await };
+                let replan_count = plan.replan_count;
 
                 if replan_count >= plan.max_replans {
                     self.transition(OrchestratorState::Aborted(format!(
@@ -296,14 +555,22 @@ impl OrchestratorExecutor {
 
                 self.transition(OrchestratorState::Replanning).await;
 
+                // Increment replan count inside the plan lock
                 {
-                    let mut rc = self.replan_count.write().await;
-                    *rc += 1;
+                    let mut p = self.plan.write().await;
+                    if let Some(ref mut p) = *p {
+                        p.replan_count += 1;
+                    }
                 }
+
+                let current_replan_count = {
+                    let p = self.plan.read().await;
+                    p.as_ref().map(|p| p.replan_count).unwrap_or(0)
+                };
 
                 self.emit(OrchestrationEvent::ReplanTriggered {
                     failed_sub_tasks: failed_ids.clone(),
-                    replan_round: *self.replan_count.read().await,
+                    replan_round: current_replan_count,
                 })
                 .await;
 
@@ -338,172 +605,18 @@ impl OrchestratorExecutor {
 
     // ── Private methods ──────────────────────────────────────────────
 
-    /// Decompose a mission into sub-tasks.
-    ///
-    /// Currently rule-based. Future: LLM-driven decomposition.
-    /// The decomposition follows standard software engineering phases
-    /// for code tasks, and general analysis→synthesis for other tasks.
+    /// Decompose a mission into sub-tasks using the configured strategy.
     fn decompose(
         &self,
         mission: &str,
         strategy: OrchestrationStrategy,
     ) -> Result<DecompositionPlan, OrchestrationError> {
-        let mission_lower = mission.to_lowercase();
-        let mut plan = DecompositionPlan::new(mission.to_string(), strategy);
-
-        // Heuristic decomposition based on mission keywords
-        let phase_count = if mission_lower.contains("review")
-            || mission_lower.contains("audit")
-            || mission_lower.contains("inspect")
-        {
-            // Review tasks: analyze → review → report
-            plan.sub_tasks.push(SubTask::new(
-                "analyze".to_string(),
-                "Analyze".to_string(),
-                format!("Analyze the codebase/documents for: {}", mission),
-                AgentRole::Researcher,
-            ));
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "review".to_string(),
-                    "Review".to_string(),
-                    "Review findings from analysis, identify issues".to_string(),
-                    AgentRole::Reviewer,
-                )
-                .with_dependencies(vec!["analyze".to_string()]),
-            );
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "report".to_string(),
-                    "Report".to_string(),
-                    "Compile review findings into structured report".to_string(),
-                    AgentRole::Synthesizer,
-                )
-                .with_dependencies(vec!["review".to_string()]),
-            );
-
-            3
-        } else if mission_lower.contains("refactor")
-            || mission_lower.contains("rewrite")
-            || mission_lower.contains("restructure")
-        {
-            // Refactor tasks: analyze → plan → implement → verify
-            plan.sub_tasks.push(SubTask::new(
-                "analyze".to_string(),
-                "Analyze".to_string(),
-                format!("Analyze current code structure for: {}", mission),
-                AgentRole::Researcher,
-            ));
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "plan".to_string(),
-                    "Plan Refactor".to_string(),
-                    "Create refactoring plan with migration steps".to_string(),
-                    AgentRole::Planner,
-                )
-                .with_dependencies(vec!["analyze".to_string()]),
-            );
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "implement".to_string(),
-                    "Implement".to_string(),
-                    "Execute the refactoring changes".to_string(),
-                    AgentRole::Developer,
-                )
-                .with_dependencies(vec!["plan".to_string()]),
-            );
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "verify".to_string(),
-                    "Verify".to_string(),
-                    "Verify refactored code works correctly".to_string(),
-                    AgentRole::Reviewer,
-                )
-                .with_dependencies(vec!["implement".to_string()]),
-            );
-
-            4
-        } else if mission_lower.contains("design")
-            || mission_lower.contains("architect")
-            || mission_lower.contains("plan")
-        {
-            // Design tasks: research → design → review
-            plan.sub_tasks.push(SubTask::new(
-                "research".to_string(),
-                "Research".to_string(),
-                format!("Research requirements and constraints for: {}", mission),
-                AgentRole::Researcher,
-            ));
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "design".to_string(),
-                    "Design".to_string(),
-                    "Create the design/architecture".to_string(),
-                    AgentRole::Planner,
-                )
-                .with_dependencies(vec!["research".to_string()]),
-            );
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "review".to_string(),
-                    "Review Design".to_string(),
-                    "Review the design for completeness and correctness".to_string(),
-                    AgentRole::Reviewer,
-                )
-                .with_dependencies(vec!["design".to_string()]),
-            );
-
-            3
-        } else {
-            // Default: analyze → implement → review
-            plan.sub_tasks.push(SubTask::new(
-                "analyze".to_string(),
-                "Analyze Requirements".to_string(),
-                format!("Analyze and understand: {}", mission),
-                AgentRole::Researcher,
-            ));
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "implement".to_string(),
-                    "Implement".to_string(),
-                    format!("Implement the solution for: {}", mission),
-                    AgentRole::Developer,
-                )
-                .with_dependencies(vec!["analyze".to_string()]),
-            );
-
-            plan.sub_tasks.push(
-                SubTask::new(
-                    "review".to_string(),
-                    "Review".to_string(),
-                    "Review the implementation for correctness".to_string(),
-                    AgentRole::Reviewer,
-                )
-                .with_dependencies(vec!["implement".to_string()]),
-            );
-
-            3
-        };
-
-        plan.max_parallel = match strategy {
-            OrchestrationStrategy::FanOut => phase_count as u32,
-            _ => 2,
-        };
-
+        let plan = self.decomposer.decompose(mission, strategy)?;
         tracing::info!(
             sub_tasks = plan.sub_tasks.len(),
             strategy = strategy.as_str(),
             "decomposition complete"
         );
-
         Ok(plan)
     }
 
@@ -518,6 +631,8 @@ impl OrchestratorExecutor {
             DecompositionPlan::new(format!("[REPLAN] {}", old_plan.mission), old_plan.strategy);
         new_plan.max_parallel = old_plan.max_parallel;
         new_plan.max_replans = old_plan.max_replans;
+        // 保留复计划数，否则每次 replan 会新建 replan_count=0 的 plan 覆盖
+        new_plan.replan_count = old_plan.replan_count;
 
         // Collect failed and not-yet-completed tasks for replanning
         for st in &old_plan.sub_tasks {
@@ -565,37 +680,29 @@ impl OrchestratorExecutor {
         sub_task_id: &str,
         new_status: SubTaskStatus,
     ) -> Result<(), OrchestrationError> {
-        {
-            let mut plan_guard = self.plan.write().await;
-            let plan = plan_guard
-                .as_mut()
-                .ok_or_else(|| OrchestrationError::InvalidConfig("No plan".to_string()))?;
+        let mut plan_guard = self.plan.write().await;
+        let plan = plan_guard
+            .as_mut()
+            .ok_or_else(|| OrchestrationError::InvalidConfig("No plan".to_string()))?;
 
-            let sub_task = plan
-                .sub_tasks
-                .iter_mut()
-                .find(|st| st.id == sub_task_id)
-                .ok_or_else(|| OrchestrationError::SubTaskNotFound(sub_task_id.to_string()))?;
+        let sub_task = plan
+            .sub_tasks
+            .iter_mut()
+            .find(|st| st.id == sub_task_id)
+            .ok_or_else(|| OrchestrationError::SubTaskNotFound(sub_task_id.to_string()))?;
 
-            sub_task.status = new_status;
-        }
-        {
-            self.sub_task_status
-                .write()
-                .await
-                .insert(sub_task_id.to_string(), new_status);
-        }
+        sub_task.status = new_status;
         Ok(())
     }
 
     /// Get a snapshot of all sub-task statuses.
     pub async fn status_snapshot(&self) -> HashMap<String, String> {
-        self.sub_task_status
+        self.plan
             .read()
             .await
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect()
+            .as_ref()
+            .map(|p| p.sub_tasks.iter().map(|st| (st.id.clone(), st.status.to_string())).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -610,6 +717,60 @@ impl Default for OrchestratorExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axagent_harness::orchestration_dispatch::SubTaskDispatchResult;
+    use axagent_harness::workflow_types::AgentRole;
+
+    /// 测试用 Mock 派发器 — 所有任务都成功返回空 handover
+    struct MockDispatcher;
+
+    #[async_trait::async_trait]
+    impl SubTaskDispatcher for MockDispatcher {
+        async fn dispatch(
+            &self,
+            request: DispatchRequest,
+        ) -> axagent_harness::core_error::Result<SubTaskDispatchResult> {
+            Ok(SubTaskDispatchResult {
+                sub_task_id: request.sub_task_id,
+                success: true,
+                handover_json: Some(
+                    serde_json::json!({
+                        "completed_work": "mock completed",
+                        "changes": [],
+                        "next_steps": "",
+                        "remaining_issues": "",
+                        "dependencies": "",
+                        "validation_evidence": ""
+                    })
+                    .to_string(),
+                ),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_subgraph_with_mock_dispatcher() {
+        let executor = OrchestratorExecutor::new().with_dispatcher(Arc::new(MockDispatcher));
+        executor.receive_mission("Quick fix", OrchestrationStrategy::Ordered).await.unwrap();
+        executor.generate_subgraph().await.unwrap();
+
+        // 执行后所有 SubTask 应该都成功完成
+        let final_plan = executor.execute_subgraph().await.unwrap();
+        assert!(final_plan.is_some(), "execute_subgraph should return final plan");
+
+        let state = executor.current_state().await;
+        assert!(matches!(state, OrchestratorState::Completed), "Expected Completed, got {state}");
+    }
+
+    #[tokio::test]
+    async fn test_execute_subgraph_without_dispatcher_errors() {
+        let executor = OrchestratorExecutor::new();
+        executor.receive_mission("Quick fix", OrchestrationStrategy::Ordered).await.unwrap();
+
+        let result = executor.execute_subgraph().await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), OrchestrationError::InvalidConfig(_)));
+    }
 
     #[tokio::test]
     async fn test_decompose_code_mission() {
@@ -640,10 +801,7 @@ mod tests {
     #[tokio::test]
     async fn test_generate_subgraph() {
         let executor = OrchestratorExecutor::new();
-        executor
-            .receive_mission("Fix login bug", OrchestrationStrategy::Ordered)
-            .await
-            .unwrap();
+        executor.receive_mission("Fix login bug", OrchestrationStrategy::Ordered).await.unwrap();
 
         let graph = executor.generate_subgraph().await.unwrap();
         assert_eq!(graph.nodes.len(), 3);
@@ -654,29 +812,17 @@ mod tests {
     #[tokio::test]
     async fn test_report_completed_and_terminal() {
         let executor = OrchestratorExecutor::new();
-        executor
-            .receive_mission("Quick fix", OrchestrationStrategy::Ordered)
-            .await
-            .unwrap();
+        executor.receive_mission("Quick fix", OrchestrationStrategy::Ordered).await.unwrap();
 
         // Complete first two
-        let result = executor
-            .report_sub_task_completed("analyze", None)
-            .await
-            .unwrap();
+        let result = executor.report_sub_task_completed("analyze", None).await.unwrap();
         assert!(result.is_none()); // Not terminal yet
 
-        let result = executor
-            .report_sub_task_completed("implement", None)
-            .await
-            .unwrap();
+        let result = executor.report_sub_task_completed("implement", None).await.unwrap();
         assert!(result.is_none()); // Still not terminal
 
         // Complete last
-        let result = executor
-            .report_sub_task_completed("review", None)
-            .await
-            .unwrap();
+        let result = executor.report_sub_task_completed("review", None).await.unwrap();
         assert!(result.is_none()); // Terminal but no failures
 
         let state = executor.current_state().await;
@@ -686,20 +832,15 @@ mod tests {
     #[tokio::test]
     async fn test_replan_on_failure() {
         let executor = OrchestratorExecutor::new();
-        let plan = executor
-            .receive_mission("Quick fix", OrchestrationStrategy::Ordered)
-            .await
-            .unwrap();
+        let plan =
+            executor.receive_mission("Quick fix", OrchestrationStrategy::Ordered).await.unwrap();
 
         // Collect actual sub-task IDs from the plan
         let all_ids: Vec<String> = plan.sub_tasks.iter().map(|st| st.id.clone()).collect();
 
         // Fail ALL sub-tasks so the plan becomes terminal
         for id in &all_ids {
-            executor
-                .update_sub_task_status(id, SubTaskStatus::Failed)
-                .await
-                .unwrap();
+            executor.update_sub_task_status(id, SubTaskStatus::Failed).await.unwrap();
         }
 
         // Trigger replan — plan is terminal with failures
@@ -709,11 +850,7 @@ mod tests {
         assert!(result.is_some());
         let new_plan = result.unwrap();
         // Failed analyze should be reset to pending
-        let retried = new_plan
-            .sub_tasks
-            .iter()
-            .find(|st| st.id == "analyze")
-            .unwrap();
+        let retried = new_plan.sub_tasks.iter().find(|st| st.id == "analyze").unwrap();
         assert_eq!(retried.status, SubTaskStatus::Pending);
         assert_eq!(retried.attempts, 1);
 
@@ -738,10 +875,7 @@ mod tests {
         for _round in 0..=max_replans {
             // Fail all sub-tasks to make the plan terminal
             for id in &all_ids {
-                executor
-                    .update_sub_task_status(id, SubTaskStatus::Failed)
-                    .await
-                    .unwrap();
+                executor.update_sub_task_status(id, SubTaskStatus::Failed).await.unwrap();
             }
 
             // Trigger replan check. The first max_replans rounds succeed

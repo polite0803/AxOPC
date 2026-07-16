@@ -32,6 +32,24 @@ export type KnowledgeDocument = {
   docType: string;
   indexError?: string;
   sourceConversationId?: string;
+  // 后端 KnowledgeDocumentDto 实际返回（repo_dtos.rs），此前缺失
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+export type ImportDirectoryError = {
+  path: string;
+  error: string;
+};
+
+export type ImportDirectoryResult = {
+  baseId: string;
+  importedCount: number;
+  skippedCount: number;
+  errorCount: number;
+  imported: KnowledgeDocument[];
+  skipped: string[];
+  errors: ImportDirectoryError[];
 };
 
 export type RetrievalHit = {

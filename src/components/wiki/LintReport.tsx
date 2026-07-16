@@ -2,6 +2,7 @@
 
 import { Tooltip } from "@/components/layout/Tooltip";
 import { invoke } from "@/lib/invoke";
+import { message } from "@/lib/toast";
 import { LintResult, useLlmWikiStore } from "@/stores/feature/llmWikiStore";
 import { useWikiStore } from "@/stores/feature/wikiStore";
 import {
@@ -11,7 +12,7 @@ import {
   ReloadOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { Button, Card, Empty, message, Modal, Progress, Select, Space, Table, Tag, theme, Typography } from "antd";
+import { Button, Card, Empty, Modal, Progress, Select, Space, Table, Tag, theme, Typography } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -47,8 +48,7 @@ export function LintReport({ wikiId }: LintReportProps) {
   }, [wikiId, t]);
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadLintResults();
+    setTimeout(() => loadLintResults(), 0);
   }, [loadLintResults]);
 
   const handleLintNote = async (noteId: string) => {

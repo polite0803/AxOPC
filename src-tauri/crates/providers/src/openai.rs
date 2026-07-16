@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// 1.97 起 clippy::items_after_test_module 升级为 warn(在 `-D warnings` 下变 deny),
+// 历史上把测试模块放在文件中间以贴近被测代码,这里显式 allow 保留现有排版。
+#![allow(clippy::items_after_test_module)]
+
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use axagent_core::constants::default_url;
-use axagent_core::error::{AxAgentError, Result};
+use axagent_harness::constants::default_url;
+use axagent_harness::core_error::{AxAgentError, Result};
+use axagent_harness::speech::{AudioChunkStream, SpeakRequest, SpeechCapabilities, SpeechInput};
 use axagent_harness::types::*;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::pin::Pin;
 
+use crate::url_utils::resolve_chat_url;
 use crate::{ProviderAdapter, ProviderRequestContext, build_http_client};
-use axagent_harness::url_utils::resolve_chat_url;
 
 const DEFAULT_BASE_URL: &str = default_url::OPENAI_BASE;
 
@@ -35,9 +42,7 @@ impl OpenAIAdapter {
     }
 
     fn base_url(ctx: &ProviderRequestContext) -> String {
-        ctx.base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        ctx.base_url.clone().unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
     fn chat_url(ctx: &ProviderRequestContext) -> String {
@@ -80,6 +85,9 @@ struct OpenAIRequest {
     /// SiliconFlow-style thinking token budget
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking_budget: Option<u32>,
+    /// Structured Output 强制契约（OpenAI response_format）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -164,10 +172,7 @@ fn extract_thinking(
     if reasoning.is_some() {
         return reasoning.clone();
     }
-    reasoning_details
-        .as_ref()
-        .and_then(|details| details.first())
-        .and_then(|d| d.text.clone())
+    reasoning_details.as_ref().and_then(|details| details.first()).and_then(|d| d.text.clone())
 }
 
 fn deserialize_optional_text<'de, D>(
@@ -203,15 +208,7 @@ fn extract_text_from_json(value: &serde_json::Value) -> Option<String> {
                 }
             },
             serde_json::Value::Object(map) => {
-                for key in [
-                    "text",
-                    "content",
-                    "delta",
-                    "parts",
-                    "part",
-                    "value",
-                    "output_text",
-                ] {
+                for key in ["text", "content", "delta", "parts", "part", "value", "output_text"] {
                     if let Some(child) = map.get(key) {
                         let before = out.len();
                         collect_text(child, out);
@@ -257,22 +254,16 @@ fn extract_gemini_compat_chunk(data: &str) -> Option<ChatStreamChunk> {
         .and_then(|candidates| candidates.first())
         .and_then(|candidate| candidate.content.as_ref())
         .map(|content| {
-            content
-                .parts
-                .iter()
-                .filter_map(|part| part.text.as_ref())
-                .cloned()
-                .collect::<String>()
+            content.parts.iter().filter_map(|part| part.text.as_ref()).cloned().collect::<String>()
         })
         .filter(|text| !text.is_empty());
 
     let usage = parsed.usage_metadata.map(|usage| TokenUsage {
-        prompt_tokens: usage.prompt_token_count.unwrap_or(0),
-        completion_tokens: usage.candidates_token_count.unwrap_or(0),
-        total_tokens: usage.total_token_count.unwrap_or(0),
-        cache_creation_tokens: None,
-        cache_read_tokens: usage.cached_content_token_count,
-        ..Default::default()
+        input_tokens: usage.prompt_token_count.unwrap_or(0),
+        output_tokens: usage.candidates_token_count.unwrap_or(0),
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: usage.cached_content_token_count.unwrap_or(0),
+        cache_miss_input_tokens: None,
     });
 
     if content.is_none() && usage.is_none() {
@@ -296,12 +287,12 @@ struct OpenAIUsage {
     #[serde(default)]
     completion_tokens: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     total_tokens: u32,
     // DeepSeek 风格: 顶层 prompt_cache_*_tokens
     #[serde(default)]
     prompt_cache_hit_tokens: Option<u32>,
     // P1/P2 使用: DeepSeek 缓存未命中计数, 用于命中率埋点
-    #[allow(dead_code)]
     #[serde(default)]
     prompt_cache_miss_tokens: Option<u32>,
     // Kimi 风格: 顶层 cached_tokens (与 prompt_tokens_details.cached_tokens 不同位置)
@@ -310,10 +301,6 @@ struct OpenAIUsage {
     // OpenAI / MiMo 风格: 嵌套 prompt_tokens_details.cached_tokens
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
-    // P2 使用: 推理 token / 音频 token 等细节
-    #[allow(dead_code)]
-    #[serde(default)]
-    completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Deserialize, Default)]
@@ -321,41 +308,13 @@ struct OpenAIUsage {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u32>,
-    // 预留: 音频输入 token, P2 审计使用
-    #[allow(dead_code)]
-    #[serde(default)]
-    audio_tokens: Option<u32>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-struct CompletionTokensDetails {
-    // 预留: 推理 token, P2 思考/输出分离计费
-    #[allow(dead_code)]
-    #[serde(default)]
-    reasoning_tokens: Option<u32>,
-    // 预留: 音频输出 token
-    #[allow(dead_code)]
-    #[serde(default)]
-    audio_tokens: Option<u32>,
-    // 预留: 投机解码接受/拒绝 token
-    #[allow(dead_code)]
-    #[serde(default)]
-    accepted_prediction_tokens: Option<u32>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    rejected_prediction_tokens: Option<u32>,
 }
 
 impl OpenAIUsage {
     /// 归一化缓存命中 token 数: 优先取 OpenAI 嵌套 cached_tokens,
     /// 回退到 DeepSeek 顶层 prompt_cache_hit_tokens, 都没有则 None.
     fn cache_read_tokens(&self) -> Option<u32> {
-        if let Some(cached) = self
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.cached_tokens)
-        {
+        if let Some(cached) = self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens) {
             return Some(cached);
         }
         if let Some(cached) = self.cached_tokens {
@@ -364,28 +323,13 @@ impl OpenAIUsage {
         self.prompt_cache_hit_tokens
     }
 
-    /// 归一化缓存未命中 token 数: 优先取 DeepSeek 顶层 miss,
-    /// 否则用 prompt_tokens - cache_read_tokens 推算 (reasonix 模式),
-    /// 都没有则 None. P2 命中率埋点会用到.
-    #[allow(dead_code)]
-    fn cache_miss_tokens(&self) -> Option<u32> {
-        if let Some(miss) = self.prompt_cache_miss_tokens {
-            return Some(miss);
-        }
-        match (self.prompt_tokens, self.cache_read_tokens()) {
-            (prompt, Some(hit)) if prompt > 0 => Some(prompt.saturating_sub(hit)),
-            _ => None,
-        }
-    }
-
     fn to_token_usage(&self) -> TokenUsage {
         TokenUsage {
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            total_tokens: self.total_tokens,
-            cache_creation_tokens: None,
-            cache_read_tokens: self.cache_read_tokens(),
-            cache_miss_tokens: self.prompt_cache_miss_tokens,
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: self.cache_read_tokens().unwrap_or(0),
+            cache_miss_input_tokens: self.prompt_cache_miss_tokens,
         }
     }
 }
@@ -450,14 +394,11 @@ struct GeminiCompatPart {
 struct GeminiCompatUsageMetadata {
     prompt_token_count: Option<u32>,
     candidates_token_count: Option<u32>,
+    #[allow(dead_code)]
     total_token_count: Option<u32>,
     /// Gemini 上下文缓存命中 token 数 (cachedContentTokenCount).
     #[serde(default)]
     cached_content_token_count: Option<u32>,
-    /// 推理模型思考 token 数 (thoughtsTokenCount). P2 计费用.
-    #[allow(dead_code)]
-    #[serde(default)]
-    thoughts_token_count: Option<u32>,
 }
 
 // --- Embedding types ---
@@ -586,11 +527,66 @@ fn convert_messages(messages: &[ChatMessage]) -> Vec<OpenAIMessage> {
         .collect()
 }
 
-fn build_request(request: &ChatRequest, messages: &[ChatMessage], stream: bool) -> OpenAIRequest {
-    let thinking_style = request
-        .thinking_param_style
-        .as_deref()
-        .unwrap_or("reasoning_effort");
+/// 将 provider-中性的 ResponseFormat 转换为 OpenAI API 的 response_format 格式。
+fn convert_response_format(fmt: &ResponseFormat) -> serde_json::Value {
+    match fmt {
+        ResponseFormat::JsonObject => serde_json::json!({ "type": "json_object" }),
+        ResponseFormat::JsonSchema { name, schema, strict } => {
+            let mut json_schema = serde_json::json!({ "name": name, "schema": schema });
+            if let Some(s) = strict {
+                json_schema["strict"] = serde_json::Value::Bool(*s);
+            }
+            serde_json::json!({ "type": "json_schema", "json_schema": json_schema })
+        },
+    }
+}
+
+fn build_request(
+    ctx: &ProviderRequestContext,
+    request: &ChatRequest,
+    messages: &[ChatMessage],
+    stream: bool,
+) -> OpenAIRequest {
+    let base_url = ctx.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
+    let is_siliconflow = base_url.contains("siliconflow.cn");
+    let mut thinking_style = request.thinking_param_style.as_deref().unwrap_or("reasoning_effort");
+
+    // 兼容性降级:非 SiliconFlow 端点不识别 enable_thinking / thinking_budget
+    if thinking_style == "enable_thinking" && !is_siliconflow {
+        tracing::warn!(
+            target: "axagent.providers",
+            provider_id = %ctx.provider_id,
+            base_url = %base_url,
+            "thinking_param_style='enable_thinking' 非 SiliconFlow, 降级为 reasoning_effort"
+        );
+        thinking_style = "reasoning_effort";
+    }
+
+    // Structured Output 兼容性降级：
+    // DeepSeek / Kimi / MiniMax 等不支持 json_schema 严格模式，
+    // 降级为 json_object + system prompt 注入 schema 约束。
+    let (response_format, final_messages) = if let Some(fmt) = request.response_format.as_ref() {
+        if matches!(fmt, ResponseFormat::JsonSchema { .. })
+            && !crate::structured_output::supports_json_schema_strict(base_url)
+        {
+            tracing::warn!(
+                target: "axagent.providers",
+                provider_id = %ctx.provider_id,
+                base_url = %base_url,
+                "response_format=JsonSchema 降级为 JsonObject + prompt 注入（provider 不支持严格模式）"
+            );
+            let constraint = crate::structured_output::build_schema_constraint(fmt);
+            let new_messages = crate::structured_output::inject_constraint_into_messages(
+                messages.to_vec(),
+                &constraint,
+            );
+            (Some(serde_json::json!({ "type": "json_object" })), new_messages)
+        } else {
+            (Some(crate::openai::convert_response_format(fmt)), messages.to_vec())
+        }
+    } else {
+        (None, messages.to_vec())
+    };
 
     // "none" style: never send any thinking-related params
     // "enable_thinking" style (SiliconFlow): enable_thinking + thinking_budget fields
@@ -605,7 +601,6 @@ fn build_request(request: &ChatRequest, messages: &[ChatMessage], stream: bool) 
     };
 
     // "reasoning_effort" style (OpenAI): reasoning_effort field
-    // Clamp to "high" max — "xhigh" is not supported by most OpenAI-compatible providers (e.g. NVIDIA)
     let reasoning_effort = if thinking_style == "reasoning_effort" {
         request.thinking_budget.map(|b| match b {
             0 => "none".to_string(),
@@ -634,9 +629,18 @@ fn build_request(request: &ChatRequest, messages: &[ChatMessage], stream: bool) 
         (request.max_tokens.filter(|&v| v > 0), None)
     };
 
-    OpenAIRequest {
+    // 始终发送 include_usage，确保流式响应中返回 token 用量。
+    // 标准 OpenAI / DeepSeek / SiliconFlow 原生支持；
+    // 其他兼容提供商(含 CC Switch 等自定义网关)通常忽略未知字段，不会报错。
+    let stream_options = if stream {
+        Some(StreamOptions { include_usage: true })
+    } else {
+        None
+    };
+
+    let body = OpenAIRequest {
         model: request.model.clone(),
-        messages: convert_messages(messages),
+        messages: convert_messages(&final_messages),
         temperature: if has_thinking {
             None
         } else {
@@ -646,18 +650,30 @@ fn build_request(request: &ChatRequest, messages: &[ChatMessage], stream: bool) 
         max_tokens,
         max_completion_tokens,
         stream,
-        stream_options: if stream {
-            Some(StreamOptions {
-                include_usage: true,
-            })
-        } else {
-            None
-        },
+        stream_options,
         tools: request.tools.clone(),
         reasoning_effort,
         enable_thinking,
         thinking_budget: sf_thinking_budget,
-    }
+        response_format,
+    };
+
+    tracing::debug!(
+        target: "axagent.providers",
+        model = %body.model,
+        base_url = %base_url,
+        thinking_style = %thinking_style,
+        has_thinking = has_thinking,
+        enable_thinking = ?body.enable_thinking,
+        thinking_budget = ?body.thinking_budget,
+        reasoning_effort = ?body.reasoning_effort,
+        max_tokens = ?body.max_tokens,
+        max_completion_tokens = ?body.max_completion_tokens,
+        tools_count = body.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+        "openai build_request"
+    );
+
+    body
 }
 
 #[cfg(test)]
@@ -678,9 +694,7 @@ mod tests {
                 ContentPart {
                     r#type: "image_url".to_string(),
                     text: None,
-                    image_url: Some(ImageUrl {
-                        url: "data:image/png;base64,YWJj".to_string(),
-                    }),
+                    image_url: Some(ImageUrl { url: "data:image/png;base64,YWJj".to_string() }),
                 },
             ]),
             tool_calls: None,
@@ -706,10 +720,10 @@ impl ProviderAdapter for OpenAIAdapter {
     async fn chat(
         &self,
         ctx: &ProviderRequestContext,
-        request: ChatRequest,
+        request: Arc<ChatRequest>,
     ) -> Result<ChatResponse> {
         let url = Self::chat_url(ctx);
-        let body = build_request(&request, &request.messages, false);
+        let body = build_request(ctx, &request, &request.messages, false);
 
         let resp = crate::apply_request_headers(
             self.get_client(ctx)?
@@ -728,10 +742,8 @@ impl ProviderAdapter for OpenAIAdapter {
             return Err(AxAgentError::Provider(format!("OpenAI API error {status}: {text}")));
         }
 
-        let oai: OpenAIResponse = resp
-            .json()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
+        let oai: OpenAIResponse =
+            resp.json().await.map_err(|e| AxAgentError::Provider(format!("Parse error: {e}")))?;
 
         let choice = oai
             .choices
@@ -742,14 +754,7 @@ impl ProviderAdapter for OpenAIAdapter {
             .as_ref()
             .ok_or_else(|| AxAgentError::Provider("No message in choice".into()))?;
 
-        let usage = oai.usage.map(|u| u.to_token_usage()).unwrap_or(TokenUsage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            ..Default::default()
-        });
+        let usage = oai.usage.map(|u| u.to_token_usage()).unwrap_or_default();
 
         let tool_calls = msg.tool_calls.as_ref().map(|tcs| {
             tcs.iter()
@@ -757,11 +762,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     id: tc.id.clone().unwrap_or_default(),
                     call_type: tc.call_type.clone().unwrap_or_else(|| "function".into()),
                     function: axagent_harness::types::ToolCallFunction {
-                        name: tc
-                            .function
-                            .as_ref()
-                            .and_then(|f| f.name.clone())
-                            .unwrap_or_default(),
+                        name: tc.function.as_ref().and_then(|f| f.name.clone()).unwrap_or_default(),
                         arguments: tc
                             .function
                             .as_ref()
@@ -799,7 +800,7 @@ impl ProviderAdapter for OpenAIAdapter {
         let api_key = ctx.api_key.clone();
         let custom_headers = ctx.custom_headers.clone();
         let url = Self::chat_url(ctx);
-        let body = build_request(&request, &request.messages, true);
+        let body = build_request(ctx, &request, &request.messages, true);
 
         let (mut tx, rx) = futures::channel::mpsc::channel(256);
 
@@ -883,13 +884,19 @@ impl ProviderAdapter for OpenAIAdapter {
                         .as_ref()
                         .and_then(|delta| delta.tool_calls.as_ref())
                         .or_else(|| {
-                            choice
-                                .message
-                                .as_ref()
-                                .and_then(|message| message.tool_calls.as_ref())
+                            choice.message.as_ref().and_then(|message| message.tool_calls.as_ref())
                         });
                     if let Some(tc_deltas) = tool_call_deltas {
                         for tc in tc_deltas {
+                            tracing::info!(
+                                target: "axagent.providers.toolcall",
+                                index = tc.index,
+                                id = ?tc.id,
+                                call_type = ?tc.call_type,
+                                name = ?tc.function.as_ref().and_then(|f| f.name.as_ref()),
+                                args_preview = ?tc.function.as_ref().and_then(|f| f.arguments.as_ref()).map(|a| &a[..a.len().min(100)]),
+                                "tool_call delta received"
+                            );
                             // 上限保护:防止恶意/异常上游把 index 推到很大,
                             // 导致 vector grow 吃掉内存
                             const MAX_PENDING_TOOL_CALLS: usize = 256;
@@ -903,14 +910,20 @@ impl ProviderAdapter for OpenAIAdapter {
                                     String::new(),
                                 ));
                             }
-                            if let Some(ref id) = tc.id {
+                            if let Some(ref id) = tc.id
+                                && !id.is_empty()
+                            {
                                 pending_tool_calls[idx].0 = id.clone();
                             }
-                            if let Some(ref ct) = tc.call_type {
+                            if let Some(ref ct) = tc.call_type
+                                && !ct.is_empty()
+                            {
                                 pending_tool_calls[idx].1 = ct.clone();
                             }
                             if let Some(ref f) = tc.function {
-                                if let Some(ref name) = f.name {
+                                if let Some(ref name) = f.name
+                                    && !name.is_empty()
+                                {
                                     pending_tool_calls[idx].2 = name.clone();
                                 }
                                 if let Some(ref args) = f.arguments {
@@ -921,7 +934,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     }
 
                     let usage = parsed.usage.map(|u| u.to_token_usage());
-                    if let Some(u) = usage.clone() {
+                    if let Some(u) = usage {
                         last_usage = Some(u);
                     }
                     let content = choice
@@ -1074,16 +1087,15 @@ impl ProviderAdapter for OpenAIAdapter {
             return Err(AxAgentError::Provider(format!("OpenAI API error {s}: {t}")));
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))?;
+        let body =
+            resp.text().await.map_err(|e| AxAgentError::Provider(format!("Read error: {e}")))?;
 
         let convert = |models: Vec<OpenAIModel>| -> Vec<Model> {
             models
                 .into_iter()
                 .map(|m| {
-                    let model_type = ModelType::detect(&m.id);
+                    let model_type =
+                        axagent_harness::types::provider_model::detect_model_type(&m.id);
                     let mut caps = match model_type {
                         ModelType::Chat => vec![ModelCapability::TextChat],
                         ModelType::Embedding => vec![],
@@ -1201,9 +1213,141 @@ impl ProviderAdapter for OpenAIAdapter {
         let dimensions = result.data.first().map(|d| d.embedding.len()).unwrap_or(0);
         let embeddings: Vec<Vec<f32>> = result.data.into_iter().map(|d| d.embedding).collect();
 
-        Ok(EmbedResponse {
-            embeddings,
-            dimensions,
+        Ok(EmbedResponse { embeddings, dimensions })
+    }
+
+    async fn realtime_config(
+        &self,
+        ctx: &ProviderRequestContext,
+        model: &str,
+    ) -> Result<axagent_harness::RealtimeProviderConfig> {
+        // OpenAI Realtime API 的 WebSocket 端点
+        let base = Self::base_url(ctx).replace("https://", "wss://").replace("http://", "ws://");
+        let ws_url = format!("{base}/realtime?model={model}");
+        Ok(axagent_harness::RealtimeProviderConfig {
+            ws_url,
+            api_key: ctx.api_key.clone(),
+            headers: None,
+            provider_type: "openai".to_string(),
         })
     }
+
+    // ── Speech: STT / TTS ──
+
+    fn supports_speech(&self) -> SpeechCapabilities {
+        SpeechCapabilities::all()
+    }
+
+    async fn transcribe(&self, ctx: &ProviderRequestContext, input: SpeechInput) -> Result<String> {
+        let base = Self::base_url(ctx);
+        let url = format!("{}/audio/transcriptions", base.trim_end_matches('/'));
+
+        // Whisper 需要带容器的音频（wav/mp3/...），把前端上传的裸 PCM16 包成 WAV。
+        let wav = pcm_to_wav(&input.data, input.format.sample_rate, input.format.channels as u16);
+
+        let part = reqwest::multipart::Part::bytes(wav)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| AxAgentError::Provider(format!("STT audio part error: {e}")))?;
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("model", "whisper-1")
+            .text("response_format", "json");
+
+        let resp = crate::apply_request_headers(
+            self.get_client(ctx)?
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", ctx.api_key))
+                .multipart(form),
+            ctx,
+        )
+        .send()
+        .await
+        .map_err(|e| AxAgentError::Provider(format!("STT request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let s = resp.status();
+            let t = resp.text().await.unwrap_or_default();
+            return Err(AxAgentError::Provider(format!("OpenAI STT API error {s}: {t}")));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct SttResp {
+            text: String,
+        }
+
+        let result: SttResp = resp
+            .json()
+            .await
+            .map_err(|e| AxAgentError::Provider(format!("STT parse error: {e}")))?;
+        Ok(result.text)
+    }
+
+    async fn speech(
+        &self,
+        ctx: &ProviderRequestContext,
+        req: SpeakRequest,
+    ) -> Result<AudioChunkStream> {
+        let base = Self::base_url(ctx);
+        let url = format!("{}/audio/speech", base.trim_end_matches('/'));
+        let model = req.model.clone().unwrap_or_else(|| "tts-1".to_string());
+        let voice = req.voice.clone().unwrap_or_else(|| "alloy".to_string());
+
+        let body = serde_json::json!({
+            "model": model,
+            "input": req.text,
+            "voice": voice,
+            // OpenAI `pcm` 返回 24kHz 16-bit 小端 PCM，正好匹配前端 24kHz PCM16 解码。
+            "response_format": "pcm",
+        });
+
+        let resp = crate::apply_request_headers(
+            self.get_client(ctx)?
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", ctx.api_key))
+                .json(&body),
+            ctx,
+        )
+        .send()
+        .await
+        .map_err(|e| AxAgentError::Provider(format!("TTS request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let s = resp.status();
+            let t = resp.text().await.unwrap_or_default();
+            return Err(AxAgentError::Provider(format!("OpenAI TTS API error {s}: {t}")));
+        }
+
+        // 直接以传输层流的方式转发音频字节，实现「边合成边播」。
+        let stream = resp.bytes_stream().map(|r| {
+            r.map(|b| b.to_vec())
+                .map_err(|e| AxAgentError::Provider(format!("TTS stream error: {e}")))
+        });
+        Ok(Box::pin(stream))
+    }
+}
+
+/// 把裸 PCM16 字节包成标准 WAV 文件头（44 字节），供 Whisper 等 API 使用。
+fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * channels as u32 * bits_per_sample as u32 / 8;
+    let block_align = channels * bits_per_sample / 8;
+    let data_len = pcm.len() as u32;
+
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk 大小（PCM）
+    wav.extend_from_slice(&1u16.to_le_bytes()); // audio format = PCM
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
 }

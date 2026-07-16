@@ -83,14 +83,7 @@ impl SessionMemoryCompactConfig {
             self.usage_history.iter().copied().sum::<f64>() / self.usage_history.len() as f64;
 
         // 趋势：最近 3 次 vs 全部历史
-        let recent: f64 = self
-            .usage_history
-            .iter()
-            .rev()
-            .take(3)
-            .copied()
-            .sum::<f64>()
-            / 3.0;
+        let recent: f64 = self.usage_history.iter().rev().take(3).copied().sum::<f64>() / 3.0;
         let trend = recent - avg_usage; // 正值 = 使用率在上升
 
         // 基础压缩比例：基于平均使用率
@@ -249,18 +242,13 @@ fn build_session_memory_content(memories: &[StructuredMemory], max_tokens: u64) 
     let mut by_type: std::collections::BTreeMap<&str, Vec<&StructuredMemory>> =
         std::collections::BTreeMap::new();
     for mem in memories {
-        by_type
-            .entry(mem.memory_type.as_str())
-            .or_default()
-            .push(mem);
+        by_type.entry(mem.memory_type.as_str()).or_default().push(mem);
     }
 
     // 高置信度记忆优先
     for memories_list in by_type.values_mut() {
         memories_list.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal)
         });
     }
 
@@ -343,11 +331,7 @@ fn compute_compact_start_index(
         accumulated_tokens += msg_tokens;
 
         // 检查文本块
-        if msg
-            .blocks
-            .iter()
-            .any(|b| matches!(b, ContentBlock::Text { .. }))
-        {
+        if msg.blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. })) {
             text_block_messages += 1;
         }
 
@@ -381,20 +365,16 @@ fn adjust_index_to_preserve_pairs(messages: &[ConversationMessage], start_index:
         }
 
         let first_kept = &messages[adjusted];
-        let starts_with_tool_result = first_kept
-            .blocks
-            .first()
-            .is_some_and(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        let starts_with_tool_result =
+            first_kept.blocks.first().is_some_and(|b| matches!(b, ContentBlock::ToolResult { .. }));
 
         if !starts_with_tool_result {
             break;
         }
 
         let preceding = &messages[adjusted - 1];
-        let preceding_has_tool_use = preceding
-            .blocks
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        let preceding_has_tool_use =
+            preceding.blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }));
 
         if preceding_has_tool_use {
             // 配对完整 — 再向前一步以包含 assistant 轮次
@@ -426,9 +406,7 @@ pub fn to_compaction_result(
 
     let mut compacted_messages = vec![ConversationMessage {
         role: MessageRole::System,
-        blocks: vec![ContentBlock::Text {
-            text: continuation_message,
-        }],
+        blocks: vec![ContentBlock::Text { text: continuation_message }],
         usage: None,
     }];
     compacted_messages.extend(sm_result.messages_to_keep.clone());
@@ -447,7 +425,7 @@ pub fn to_compaction_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{ContentBlock, ConversationMessage, Session};
+    use crate::session::{ContentBlock, ConversationMessageExt, Session};
 
     fn make_test_memories() -> Vec<StructuredMemory> {
         vec![
@@ -480,12 +458,12 @@ mod tests {
             // 创建足够大的消息以确保 token 估算值超过压缩阈值
             let text = format!("message {} {}", i, "x".repeat(10_000));
             if i % 2 == 0 {
-                session
-                    .push_message(ConversationMessage::user_text(&text))
-                    .unwrap();
+                session.push_message(ConversationMessageExt::user_text(&text)).unwrap();
             } else {
                 session
-                    .push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text }]))
+                    .push_message(ConversationMessageExt::assistant(vec![ContentBlock::Text {
+                        text,
+                    }]))
                     .unwrap();
             }
         }
@@ -495,10 +473,7 @@ mod tests {
     #[test]
     fn test_disabled_returns_none() {
         let session = make_test_session(20);
-        let config = SessionMemoryCompactConfig {
-            enabled: false,
-            ..Default::default()
-        };
+        let config = SessionMemoryCompactConfig { enabled: false, ..Default::default() };
         let result = try_session_memory_compact(
             &session,
             &make_test_memories(),
@@ -564,7 +539,7 @@ mod tests {
         let tool_id = "call_001";
         // Assistant with ToolUse
         session
-            .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            .push_message(ConversationMessageExt::assistant(vec![ContentBlock::ToolUse {
                 id: tool_id.to_string(),
                 name: "read_file".to_string(),
                 input: "main.rs".to_string(),
@@ -572,7 +547,7 @@ mod tests {
             .unwrap();
         // Tool result
         session
-            .push_message(ConversationMessage::tool_result(
+            .push_message(ConversationMessageExt::tool_result(
                 tool_id,
                 "read_file",
                 "contents here",
@@ -581,9 +556,7 @@ mod tests {
             .unwrap();
         // More messages
         for i in 0..5 {
-            session
-                .push_message(ConversationMessage::user_text(&format!("msg {}", i)))
-                .unwrap();
+            session.push_message(ConversationMessageExt::user_text(format!("msg {}", i))).unwrap();
         }
 
         // 尝试在 tool_result 处切割
@@ -608,10 +581,7 @@ mod tests {
             &session,
             &make_test_memories(),
             &config,
-            CompactionConfig {
-                max_estimated_tokens: 500_000,
-                ..CompactionConfig::default()
-            },
+            CompactionConfig { max_estimated_tokens: 500_000, ..CompactionConfig::default() },
         )
         .unwrap();
 
@@ -633,10 +603,12 @@ mod tests {
 
     #[test]
     fn test_record_usage_and_effective() {
-        let mut config = SessionMemoryCompactConfig::default();
-        config.adaptive = true;
-        config.max_tokens = 100_000;
-        config.min_tokens = 10_000;
+        let mut config = SessionMemoryCompactConfig {
+            adaptive: true,
+            max_tokens: 100_000,
+            min_tokens: 10_000,
+            ..Default::default()
+        };
 
         // 记录低使用率
         config.record_usage(10_000, 128_000); // ~8%
@@ -659,10 +631,12 @@ mod tests {
 
     #[test]
     fn test_high_usage_causes_more_compression() {
-        let mut config = SessionMemoryCompactConfig::default();
-        config.adaptive = true;
-        config.max_tokens = 100_000;
-        config.min_tokens = 10_000;
+        let mut config = SessionMemoryCompactConfig {
+            adaptive: true,
+            max_tokens: 100_000,
+            min_tokens: 10_000,
+            ..Default::default()
+        };
 
         // 模拟高使用率
         config.record_usage(100_000, 128_000); // ~78%
@@ -677,10 +651,12 @@ mod tests {
 
     #[test]
     fn test_rising_trend_triggers_tighter_compression() {
-        let mut config = SessionMemoryCompactConfig::default();
-        config.adaptive = true;
-        config.max_tokens = 100_000;
-        config.min_tokens = 10_000;
+        let mut config = SessionMemoryCompactConfig {
+            adaptive: true,
+            max_tokens: 100_000,
+            min_tokens: 10_000,
+            ..Default::default()
+        };
 
         // 模拟使用率快速上升趋势
         config.record_usage(10_000, 128_000);
@@ -695,10 +671,12 @@ mod tests {
 
     #[test]
     fn test_adaptive_disabled_uses_base_values() {
-        let mut config = SessionMemoryCompactConfig::default();
-        config.adaptive = false; // 显式禁用
-        config.max_tokens = 100_000;
-        config.min_tokens = 10_000;
+        let mut config = SessionMemoryCompactConfig {
+            adaptive: false, // 显式禁用
+            max_tokens: 100_000,
+            min_tokens: 10_000,
+            ..Default::default()
+        };
 
         // 即使有历史数据也不影响
         config.record_usage(110_000, 128_000);
@@ -711,9 +689,8 @@ mod tests {
 
     #[test]
     fn test_effective_min_tokens_scaling() {
-        let mut config = SessionMemoryCompactConfig::default();
-        config.adaptive = true;
-        config.min_tokens = 10_000;
+        let mut config =
+            SessionMemoryCompactConfig { adaptive: true, min_tokens: 10_000, ..Default::default() };
 
         // 高使用率 → min_tokens 上浮
         config.record_usage(100_000, 128_000);
@@ -724,18 +701,14 @@ mod tests {
         assert!(eff_min > 10_000, "expected higher min_tokens under high usage, got {eff_min}");
 
         // 低使用率 → min_tokens 下降
-        let mut config2 = SessionMemoryCompactConfig::default();
-        config2.adaptive = true;
-        config2.min_tokens = 10_000;
+        let mut config2 =
+            SessionMemoryCompactConfig { adaptive: true, min_tokens: 10_000, ..Default::default() };
         config2.record_usage(10_000, 128_000);
         config2.record_usage(12_000, 128_000);
         config2.record_usage(8_000, 128_000);
 
         let eff_min2 = config2.effective_min_tokens();
-        assert!(
-            eff_min2 <= 15_000,
-            "expected moderate min_tokens under low usage, got {eff_min2}"
-        );
+        assert!(eff_min2 <= 15_000, "expected moderate min_tokens under low usage, got {eff_min2}");
     }
 
     #[test]

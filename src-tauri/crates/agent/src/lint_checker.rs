@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axagent_core::entity::{notes, wiki_pages, wikis};
-use axagent_core::markdown_parser::MarkdownParser;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
-    Set,
+use axagent_harness::kit_bridge::KitMarkdownParser;
+use axagent_harness::note_dtos::{Note, UpdateNoteInput};
+use axagent_harness::wiki_dtos::{
+    NoteBacklinkRepository, NoteRepository, WikiPageRepository, WikiRepository,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,26 +42,31 @@ pub enum LintIssueType {
 }
 
 pub struct LintChecker {
-    db: Arc<DatabaseConnection>,
-    parser: MarkdownParser,
+    note_repo: Arc<dyn NoteRepository>,
+    wiki_repo: Arc<dyn WikiRepository>,
+    wiki_page_repo: Arc<dyn WikiPageRepository>,
+    backlink_repo: Arc<dyn NoteBacklinkRepository>,
+    parser: Box<dyn KitMarkdownParser>,
 }
 
 impl LintChecker {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self {
-            db,
-            parser: MarkdownParser::new(),
-        }
+    pub fn new(
+        note_repo: Arc<dyn NoteRepository>,
+        wiki_repo: Arc<dyn WikiRepository>,
+        wiki_page_repo: Arc<dyn WikiPageRepository>,
+        backlink_repo: Arc<dyn NoteBacklinkRepository>,
+        parser: Box<dyn KitMarkdownParser>,
+    ) -> Self {
+        Self { note_repo, wiki_repo, wiki_page_repo, backlink_repo, parser }
     }
 
     pub async fn lint_note(&self, note_id: &str) -> Result<LintResult, String> {
-        let note_model = notes::Entity::find_by_id(note_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
+        let note = self
+            .note_repo
+            .find_by_id(note_id)
+            .await?
             .ok_or_else(|| format!("Note {} not found", note_id))?;
 
-        let note = axagent_core::repo::note::model_to_note(note_model);
         let mut issues = Vec::new();
 
         self.check_frontmatter(&note, &mut issues);
@@ -72,40 +76,29 @@ impl LintChecker {
 
         let score = Self::calculate_score(&issues);
 
-        Ok(LintResult {
-            note_id: note_id.to_string(),
-            issues,
-            score,
-        })
+        Ok(LintResult { note_id: note_id.to_string(), issues, score })
     }
 
     pub async fn lint_vault(&self, wiki_id: &str) -> Result<Vec<LintResult>, String> {
-        let db_notes = notes::Entity::find()
-            .filter(notes::Column::VaultId.eq(wiki_id))
-            .filter(notes::Column::IsDeleted.eq(0))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let db_notes = self.note_repo.find_by_vault(wiki_id, false).await?;
 
         let mut results = Vec::new();
         let mut all_titles: HashSet<String> = HashSet::new();
         let mut linked_titles: HashSet<String> = HashSet::new();
         let mut note_ids: Vec<String> = Vec::new();
 
-        for n in &db_notes {
-            let note = axagent_core::repo::note::model_to_note(n.clone());
+        for note in &db_notes {
             all_titles.insert(note.title.clone());
             note_ids.push(note.id.clone());
         }
 
-        for n in &db_notes {
-            let note = axagent_core::repo::note::model_to_note(n.clone());
+        for note in &db_notes {
             let mut issues = Vec::new();
 
-            self.check_frontmatter(&note, &mut issues);
-            self.check_links(&note, &mut issues).await?;
-            self.check_structure(&note, &mut issues);
-            self.check_content_quality(&note, &mut issues);
+            self.check_frontmatter(note, &mut issues);
+            self.check_links(note, &mut issues).await?;
+            self.check_structure(note, &mut issues);
+            self.check_content_quality(note, &mut issues);
 
             let parsed = self.parser.parse(&note.content);
             for link in &parsed.links {
@@ -115,26 +108,16 @@ impl LintChecker {
             }
 
             let score = Self::calculate_score(&issues);
-            results.push(LintResult {
-                note_id: note.id.clone(),
-                issues,
-                score,
-            });
+            results.push(LintResult { note_id: note.id.clone(), issues, score });
         }
 
-        self.check_index_completeness(wiki_id, &all_titles, &mut results)
-            .await?;
-        self.check_orphan_pages(&note_ids, &linked_titles, &mut results)
-            .await?;
+        self.check_index_completeness(wiki_id, &all_titles, &mut results).await?;
+        self.check_orphan_pages(&note_ids, &linked_titles, &mut results).await?;
 
         Ok(results)
     }
 
-    fn check_frontmatter(
-        &self,
-        note: &axagent_core::repo::note::Note,
-        issues: &mut Vec<LintIssue>,
-    ) {
+    fn check_frontmatter(&self, note: &Note, issues: &mut Vec<LintIssue>) {
         if note.title.is_empty() {
             issues.push(LintIssue {
                 severity: IssueSeverity::Error,
@@ -164,11 +147,7 @@ impl LintChecker {
         }
     }
 
-    async fn check_links(
-        &self,
-        note: &axagent_core::repo::note::Note,
-        issues: &mut Vec<LintIssue>,
-    ) -> Result<(), String> {
+    async fn check_links(&self, note: &Note, issues: &mut Vec<LintIssue>) -> Result<(), String> {
         let parsed = self.parser.parse(&note.content);
 
         for link in &parsed.links {
@@ -176,14 +155,9 @@ impl LintChecker {
                 continue;
             }
 
-            let target_exists = notes::Entity::find()
-                .filter(notes::Column::VaultId.eq(&note.vault_id))
-                .filter(notes::Column::Title.eq(&link.target))
-                .filter(notes::Column::IsDeleted.eq(0))
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some();
+            let target_result =
+                self.note_repo.find_by_vault_and_title(&note.vault_id, &link.target, false).await?;
+            let target_exists = !target_result.is_empty();
 
             if !target_exists {
                 issues.push(LintIssue {
@@ -195,12 +169,7 @@ impl LintChecker {
             }
         }
 
-        let backlink_count = axagent_core::entity::note_backlinks::Entity::find()
-            .filter(axagent_core::entity::note_backlinks::Column::TargetNoteId.eq(&note.id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-            .len();
+        let backlink_count = self.backlink_repo.count_by_target_note_id(&note.id).await?;
 
         if backlink_count == 0 && note.author == "llm" {
             issues.push(LintIssue {
@@ -214,7 +183,7 @@ impl LintChecker {
         Ok(())
     }
 
-    fn check_structure(&self, note: &axagent_core::repo::note::Note, issues: &mut Vec<LintIssue>) {
+    fn check_structure(&self, note: &Note, issues: &mut Vec<LintIssue>) {
         if note.content.len() < 100 {
             issues.push(LintIssue {
                 severity: IssueSeverity::Warning,
@@ -244,20 +213,10 @@ impl LintChecker {
         }
     }
 
-    fn check_content_quality(
-        &self,
-        note: &axagent_core::repo::note::Note,
-        issues: &mut Vec<LintIssue>,
-    ) {
+    fn check_content_quality(&self, note: &Note, issues: &mut Vec<LintIssue>) {
         let lower = note.content.to_lowercase();
 
-        for phrase in &[
-            "unknown",
-            "not sure",
-            "cannot determine",
-            "i don't know",
-            "todo",
-        ] {
+        for phrase in &["unknown", "not sure", "cannot determine", "i don't know", "todo"] {
             if lower.contains(phrase) {
                 issues.push(LintIssue {
                     severity: IssueSeverity::Warning,
@@ -284,15 +243,13 @@ impl LintChecker {
         all_titles: &HashSet<String>,
         results: &mut Vec<LintResult>,
     ) -> Result<(), String> {
-        let wiki = wikis::Entity::find_by_id(wiki_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
+        let wiki = self
+            .wiki_repo
+            .find_by_id(wiki_id)
+            .await?
             .ok_or_else(|| format!("Wiki {} not found", wiki_id))?;
 
-        let index_path = std::path::Path::new(&wiki.root_path)
-            .join("notes")
-            .join("index.md");
+        let index_path = std::path::Path::new(&wiki.root_path).join("notes").join("index.md");
 
         if !index_path.exists() {
             results.push(LintResult {
@@ -308,9 +265,8 @@ impl LintChecker {
             return Ok(());
         }
 
-        let index_content = tokio::fs::read_to_string(&index_path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let index_content =
+            tokio::fs::read_to_string(&index_path).await.map_err(|e| e.to_string())?;
 
         let mut indexed_titles: HashSet<String> = HashSet::new();
         let wiki_link_re = regex::Regex::new(r"\[\[([^\]|]+)").ok();
@@ -355,13 +311,9 @@ impl LintChecker {
         results: &mut Vec<LintResult>,
     ) -> Result<(), String> {
         for note_id in note_ids {
-            let note = notes::Entity::find_by_id(note_id.as_str())
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let note_ref = self.note_repo.find_by_id(note_id).await?;
 
-            if let Some(n) = note {
-                let note_ref = axagent_core::repo::note::model_to_note(n);
+            if let Some(note_ref) = note_ref {
                 if note_ref.title == "Index"
                     || note_ref.title == "Operation Log"
                     || note_ref.title == "Overview"
@@ -370,15 +322,7 @@ impl LintChecker {
                 }
 
                 if note_ref.author == "llm" && !linked_titles.contains(&note_ref.title) {
-                    let backlinks = axagent_core::entity::note_backlinks::Entity::find()
-                        .filter(
-                            axagent_core::entity::note_backlinks::Column::TargetNoteId
-                                .eq(note_id.as_str()),
-                        )
-                        .all(self.db.as_ref())
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .len();
+                    let backlinks = self.backlink_repo.count_by_target_note_id(note_id).await?;
 
                     if backlinks == 0 {
                         results.push(LintResult {
@@ -419,20 +363,9 @@ impl LintChecker {
     pub async fn update_quality_score(&self, note_id: &str) -> Result<f64, String> {
         let result = self.lint_note(note_id).await?;
 
-        let wiki_page = wiki_pages::Entity::find()
-            .filter(wiki_pages::Column::NoteId.eq(note_id))
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if let Some(wp) = wiki_page {
-            let mut am = wp.into_active_model();
-            am.quality_score = Set(Some(result.score));
-            am.last_linted_at = Set(Some(chrono::Utc::now().timestamp()));
-            am.update(self.db.as_ref())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        self.wiki_page_repo
+            .update_lint_result(note_id, Some(result.score), Some(chrono::Utc::now().timestamp()))
+            .await?;
 
         Ok(result.score)
     }
@@ -450,21 +383,17 @@ impl LintChecker {
                 regex::Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]").map_err(|e| e.to_string())?;
             for issue in &result.issues {
                 if issue.code == "broken-link" {
-                    let note = axagent_core::repo::note::get_note(self.db.as_ref(), nid)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let note = self
+                        .note_repo
+                        .find_by_id(nid)
+                        .await?
+                        .ok_or_else(|| format!("Note {} not found", nid))?;
 
                     let mut content = note.content.clone();
 
-                    let valid_titles: HashSet<String> = notes::Entity::find()
-                        .filter(notes::Column::VaultId.eq(&note.vault_id))
-                        .filter(notes::Column::IsDeleted.eq(0))
-                        .all(self.db.as_ref())
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .map(|n| n.title.clone())
-                        .collect();
+                    let all_notes = self.note_repo.find_by_vault(&note.vault_id, false).await?;
+                    let valid_titles: HashSet<String> =
+                        all_notes.iter().map(|n| n.title.clone()).collect();
 
                     content = link_re
                         .replace_all(&content, |caps: &regex::Captures| {
@@ -484,15 +413,13 @@ impl LintChecker {
                         .to_string();
 
                     if content != note.content {
-                        let input = axagent_core::repo::note::UpdateNoteInput {
+                        let input = UpdateNoteInput {
                             title: None,
                             content: Some(content),
                             page_type: None,
                             related_pages: None,
                         };
-                        axagent_core::repo::note::update_note(self.db.as_ref(), nid, input)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        self.note_repo.update_note(nid, input).await?;
                         fixed.push(format!("Fixed broken links in {}", nid));
                     }
                 }
@@ -503,11 +430,7 @@ impl LintChecker {
                 if result.issues.iter().any(|i| i.code == "missing-index") {
                     fixed.push("Index is missing. Run compile to regenerate it.".to_string());
                 }
-                if result
-                    .issues
-                    .iter()
-                    .any(|i| i.code == "missing-index-entry")
-                {
+                if result.issues.iter().any(|i| i.code == "missing-index-entry") {
                     fixed.push(
                         "Index has missing entries. Run compile to regenerate it.".to_string(),
                     );
@@ -522,7 +445,7 @@ impl LintChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axagent_core::repo::note::Note;
+    use axagent_harness::note_dtos::Note;
 
     fn make_note(title: &str, author: &str, content: &str) -> Note {
         Note {
@@ -549,8 +472,13 @@ mod tests {
     }
 
     async fn make_lint_checker() -> LintChecker {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        LintChecker::new(Arc::new(db))
+        LintChecker::new(
+            axagent_harness::test_support::empty_note_repo(),
+            axagent_harness::test_support::empty_wiki_repo(),
+            axagent_harness::test_support::empty_wiki_page_repo(),
+            axagent_harness::test_support::empty_note_backlink_repo(),
+            Box::new(crate::noop_kit::NoopMarkdownParser),
+        )
     }
 
     #[test]
@@ -647,20 +575,11 @@ mod tests {
     #[test]
     fn test_lint_issue_type_variants() {
         let types = [
-            LintIssueType::BrokenLink {
-                page: "p".to_string(),
-                link: "l".to_string(),
-            },
-            LintIssueType::MissingIndexEntry {
-                page: "p".to_string(),
-            },
-            LintIssueType::OrphanPage {
-                page: "p".to_string(),
-            },
+            LintIssueType::BrokenLink { page: "p".to_string(), link: "l".to_string() },
+            LintIssueType::MissingIndexEntry { page: "p".to_string() },
+            LintIssueType::OrphanPage { page: "p".to_string() },
             LintIssueType::StaleOverview,
-            LintIssueType::IncompleteSourceSummary {
-                source: "s".to_string(),
-            },
+            LintIssueType::IncompleteSourceSummary { source: "s".to_string() },
         ];
         assert_eq!(types.len(), 5);
     }
@@ -842,16 +761,10 @@ mod tests {
         );
         let mut issues = Vec::new();
         checker.check_content_quality(&note, &mut issues);
-        let low_quality_issues: Vec<&LintIssue> = issues
-            .iter()
-            .filter(|i| i.code == "low-quality-phrase")
-            .collect();
+        let low_quality_issues: Vec<&LintIssue> =
+            issues.iter().filter(|i| i.code == "low-quality-phrase").collect();
         assert!(!low_quality_issues.is_empty());
-        assert!(
-            low_quality_issues
-                .iter()
-                .all(|i| i.severity == IssueSeverity::Warning)
-        );
+        assert!(low_quality_issues.iter().all(|i| i.severity == IssueSeverity::Warning));
     }
 
     #[tokio::test]
@@ -896,10 +809,8 @@ mod tests {
 
     #[test]
     fn test_lint_issue_type_debug_format() {
-        let issue_type = LintIssueType::BrokenLink {
-            page: "test".to_string(),
-            link: "link".to_string(),
-        };
+        let issue_type =
+            LintIssueType::BrokenLink { page: "test".to_string(), link: "link".to_string() };
         let debug_str = format!("{:?}", issue_type);
         assert!(debug_str.contains("BrokenLink"));
     }
@@ -1028,18 +939,14 @@ mod tests {
         let mut issues = Vec::new();
         checker.check_content_quality(&note_unknown, &mut issues);
         assert!(
-            issues
-                .iter()
-                .any(|i| i.code == "low-quality-phrase" && i.message.contains("unknown"))
+            issues.iter().any(|i| i.code == "low-quality-phrase" && i.message.contains("unknown"))
         );
 
         let note_todo = make_note("T", "llm", "TODO: implement this feature later.");
         let mut issues2 = Vec::new();
         checker.check_content_quality(&note_todo, &mut issues2);
         assert!(
-            issues2
-                .iter()
-                .any(|i| i.code == "low-quality-phrase" && i.message.contains("todo"))
+            issues2.iter().any(|i| i.code == "low-quality-phrase" && i.message.contains("todo"))
         );
     }
 

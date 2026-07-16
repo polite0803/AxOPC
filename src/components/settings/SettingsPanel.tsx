@@ -12,7 +12,6 @@ import {
   Divider,
   Empty,
   InputNumber,
-  List,
   message,
   Popconfirm,
   Radio,
@@ -296,7 +295,7 @@ function GeneralTab() {
   return (
     <div className="p-6 pb-12">
       <SettingsGroup title={t("settings.agent.agentConfig")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="agent:maxIterations">
           <span className="flex items-center gap-2">
             <Gauge size={14} /> {t("settings.agent.maxIterations")}
           </span>
@@ -313,7 +312,7 @@ function GeneralTab() {
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.agent.permissionControl")}>
-        <div style={rowStyle} className="flex items-center justify-between">
+        <div style={rowStyle} className="flex items-center justify-between" data-search-key="agent:permissionMode">
           <span className="flex items-center gap-2">
             <Shield size={14} /> {t("settings.agent.permissionMode")}
           </span>
@@ -375,13 +374,14 @@ function FeaturesTab() {
 
   return (
     <div className="p-6 pb-12">
-      <SettingsGroup title="Feature Flags">
+      <SettingsGroup title={t("settingsPanel.featureFlags")}>
         {FEATURE_FLAG_META.map((item, idx) => (
           <div key={item.key}>
             {idx > 0 && <Divider style={{ margin: "2px 0" }} />}
             <div
               style={{ padding: "8px 0" }}
               className="flex items-center justify-between"
+              data-search-key={`agent:${item.key}`}
             >
               <div className="flex flex-col" style={{ flex: 1 }}>
                 <span
@@ -738,39 +738,35 @@ function HooksTab() {
                       </Text>
                     )
                     : (
-                      <List
-                        size="small"
-                        dataSource={hook.commands}
-                        renderItem={(cmd) => (
-                          <List.Item
-                            actions={[
-                              <Popconfirm
-                                key="del"
-                                title={t("settings.agent.confirmRemove")}
-                                onConfirm={() => removeCommand(hook.event, cmd.id)}
-                                okText={t("common.confirm")}
-                                cancelText={t("common.cancel")}
-                              >
-                                <Button
-                                  size="small"
-                                  type="text"
-                                  danger
-                                  icon={<Trash2 size={13} />}
-                                />
-                              </Popconfirm>,
-                            ]}
-                          >
-                            <Code
-                              size={12}
-                              style={{ marginRight: 8, opacity: 0.5 }}
-                            />
-                            <Text code style={{ fontSize: 12 }}>
-                              {cmd.command}
-                            </Text>
-                          </List.Item>
-                        )}
-                        style={{ marginTop: 4 }}
-                      />
+                      <div className="divide-y divide-gray-100" style={{ marginTop: 4 }}>
+                        {hook.commands.map((cmd, i) => (
+                          <div key={cmd.id ?? i} className="py-2 flex items-center justify-between">
+                            <div className="flex items-center">
+                              <Code
+                                size={12}
+                                style={{ marginRight: 8, opacity: 0.5 }}
+                              />
+                              <Text code style={{ fontSize: 12 }}>
+                                {cmd.command}
+                              </Text>
+                            </div>
+                            <Popconfirm
+                              title={t("settings.agent.confirmRemove")}
+                              onConfirm={() =>
+                                removeCommand(hook.event, cmd.id)}
+                              okText={t("common.confirm")}
+                              cancelText={t("common.cancel")}
+                            >
+                              <Button
+                                size="small"
+                                type="text"
+                                danger
+                                icon={<Trash2 size={13} />}
+                              />
+                            </Popconfirm>
+                          </div>
+                        ))}
+                      </div>
                     )}
 
                   <Button
