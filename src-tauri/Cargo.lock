@@ -1489,10 +1489,14 @@ name = "axagent-tools"
 version = "2.8.5"
 dependencies = [
  "async-trait",
+ "axagent-agent",
  "axagent-document-parser",
+ "axagent-entities",
  "axagent-harness",
  "axagent-kit",
  "axagent-mcp",
+ "axagent-opc-dao",
+ "axagent-opc-types",
  "axagent-providers",
  "axagent-search",
  "base64 0.22.1",

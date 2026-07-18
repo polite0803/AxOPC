@@ -2761,7 +2761,9 @@
     "finance": "المالية",
     "general": "عام",
     "security": "الأمان",
-    "writing": "كتابة"
+    "writing": "كتابة",
+    "opc-company": "OPC أدوار الشركة",
+    "opc-experts": "OPC الخبراء"
   },
   "expertSelector": {
     "added": "تمت الإضافة",

@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! m7: agent_roles.yaml 基本结构校验。
+//! m7: agent_roles.yaml 基本结构校验 & 角色种子。
 //!
-//! 在启动时对 config/agent_roles.yaml 执行基本语义校验，包括：
-//! - 必需的顶层字段 (schema_version, roles)
-//! - 每个 role 的必填字段 (name, system_prompt)
-//! - 字段类型与合法值范围
-//!
-//! 校验失败时记录 warning 而非 panic，避免因配置错误导致启动中断。
+//! 在启动时对 config/agent_roles.yaml 执行基本语义校验，
+//! 并提供加载函数供 lib.rs 将角色 upsert 到 agent_roles 表。
 
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-struct AgentRolesConfig {
-    schema_version: Option<u32>,
-    roles: Option<Vec<RoleConfig>>,
+pub struct AgentRolesConfig {
+    pub schema_version: Option<u32>,
+    pub roles: Option<Vec<RoleConfig>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RoleConfig {
-    name: Option<String>,
-    enabled: Option<bool>,
-    system_prompt: Option<String>,
-    allowed_tools: Option<Vec<String>>,
-    max_concurrent: Option<u32>,
-    timeout_seconds: Option<u64>,
+#[derive(Debug, Deserialize, Clone)]
+pub struct RoleConfig {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub system_prompt: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_concurrent: Option<u32>,
+    pub timeout_seconds: Option<u64>,
 }
 
 /// 校验 agent_roles.yaml 的基本结构，返回是否通过校验。
@@ -133,4 +129,20 @@ pub fn validate_agent_roles(path: &str) -> bool {
     }
 
     valid
+}
+
+/// 从 YAML 内容解析并返回启用的角色配置列表。
+/// 用于 lib.rs 启动时将角色 upsert 到 agent_roles 表。
+pub fn parse_enabled_roles(content: &str) -> Vec<RoleConfig> {
+    match serde_yaml::from_str::<AgentRolesConfig>(content) {
+        Ok(config) => config.roles.unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.enabled != Some(false))
+            .filter(|r| r.name.as_ref().is_some_and(|n| !n.trim().is_empty()))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("[config-validator] parse_enabled_roles failed: {e}");
+            Vec::new()
+        },
+    }
 }

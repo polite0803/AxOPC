@@ -26,10 +26,12 @@ function resolvePreset(
   } as AgentProfile;
 }
 
-// 默认仅载入通用助手。
+// 默认仅载入通用助手 + OPC 业务角色。
 // resolvePreset 调用 i18n.t()，必须在运行时延迟调用，不能在模块顶层执行。
 function getMinimalBuiltin(): AgentProfile[] {
-  return BUILTIN_EXPERT_PRESETS.flatMap((p) => p.id === "general-assistant" ? [resolvePreset(p)] : []);
+  return BUILTIN_EXPERT_PRESETS.flatMap((p) =>
+    p.id === "general-assistant" || p.id.startsWith("opc-") ? [resolvePreset(p)] : []
+  );
 }
 
 function loadCustomRoles(): AgentProfile[] {

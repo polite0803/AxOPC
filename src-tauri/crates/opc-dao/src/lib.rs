@@ -8,8 +8,14 @@
 pub mod invoice_service;
 pub mod customer_service;
 pub mod project_service;
+pub mod site_service;
+pub mod analytics_service;
+pub mod finance_service;
 pub mod rules;
 
 pub use invoice_service::DefaultInvoiceService;
 pub use customer_service::DefaultCustomerService;
 pub use project_service::DefaultProjectService;
+pub use site_service::DefaultSiteService;
+pub use analytics_service::DefaultAnalyticsService;
+pub use finance_service::DefaultFinanceService;

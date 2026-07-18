@@ -2761,7 +2761,9 @@
     "finance": "Финансы",
     "general": "Общие",
     "security": "Безопасность",
-    "writing": "Написание"
+    "writing": "Написание",
+    "opc-company": "OPC Корпоративные роли",
+    "opc-experts": "OPC Эксперты"
   },
   "expertSelector": {
     "added": "Добавлено",

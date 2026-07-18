@@ -2761,7 +2761,9 @@
     "finance": "Finance",
     "general": "全般",
     "security": "セキュリティ",
-    "writing": "執筆"
+    "writing": "執筆",
+    "opc-company": "OPC 会社役割",
+    "opc-experts": "OPC エキスパート"
   },
   "expertSelector": {
     "added": "追加しました",

@@ -2736,7 +2736,9 @@
     "finance": "Finanzen",
     "general": "Allgemein",
     "security": "Sicherheit",
-    "writing": "Schreiben"
+    "writing": "Schreiben",
+    "opc-company": "OPC Unternehmensrollen",
+    "opc-experts": "OPC Experten"
   },
   "expertSelector": {
     "added": "Hinzugefügt",

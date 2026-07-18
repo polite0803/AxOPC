@@ -55,7 +55,7 @@ pub struct RecommendedWorkflow {
     pub expert_role_id: String,
 }
 
-fn map_directory_to_category(dir: &str) -> &str {
+pub(crate) fn map_directory_to_category(dir: &str) -> &str {
     match dir {
         "engineering" => "development",
         "security" => "security",
@@ -82,7 +82,7 @@ fn map_color_to_category(color: &str) -> Option<&str> {
     }
 }
 
-fn parse_frontmatter(content: &str) -> (String, String, String, String) {
+pub(crate) fn parse_frontmatter(content: &str) -> (String, String, String, String) {
     let mut name = String::new();
     let mut description = String::new();
     let mut color = String::new();
@@ -295,12 +295,18 @@ pub async fn import_agency_experts(
     request: ImportAgencyExpertsRequest,
 ) -> Result<ImportResult, String> {
     let db = state.harness.db();
-    let path = Path::new(&request.path);
+    import_agency_experts_from_dir(db, &request.path).await
+}
 
-    if !path.exists() || !path.is_dir() {
-        return Err(ErrorResponse::new(expert_err::READ_DIR_FAILED)
-            .with_detail(format!("路径不存在或不是目录: {}", request.path))
-            .to_string());
+/// DB-only 版本，无需 State，用于启动时种子化
+pub(crate) async fn import_agency_experts_from_dir(
+    db: &sea_orm::DatabaseConnection,
+    path: &str,
+) -> Result<ImportResult, String> {
+    let base_path = std::path::Path::new(path);
+
+    if !base_path.exists() || !base_path.is_dir() {
+        return Err(format!("路径不存在或不是目录: {}", path));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -309,15 +315,10 @@ pub async fn import_agency_experts(
     let mut tools_matched: u32 = 0;
     let mut errors: Vec<String> = Vec::new();
 
-    let entries = fs::read_dir(path).map_err(|e| {
-        ErrorResponse::new(expert_err::READ_DIR_FAILED).with_detail(format!("读取目录失败: {}", e))
-    })?;
+    let entries = std::fs::read_dir(base_path).map_err(|e| format!("读取目录失败: {}", e))?;
 
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            ErrorResponse::new(expert_err::READ_ENTRY_FAILED)
-                .with_detail(format!("读取条目失败: {}", e))
-        })?;
+        let entry = entry.map_err(|e| format!("读取条目失败: {}", e))?;
         let entry_path = entry.path();
         if !entry_path.is_dir() {
             continue;
@@ -333,33 +334,22 @@ pub async fn import_agency_experts(
         }
 
         let category = map_directory_to_category(&dir_name);
-        let md_files = fs::read_dir(&entry_path).map_err(|e| {
-            ErrorResponse::new(expert_err::READ_DIR_FAILED)
-                .with_detail(format!("读取目录失败: {}", e))
-        })?;
+        let md_files = std::fs::read_dir(&entry_path).map_err(|e| format!("读取目录失败: {}", e))?;
 
         for md_entry in md_files {
-            let md_entry = md_entry.map_err(|e| {
-                ErrorResponse::new(expert_err::READ_ENTRY_FAILED)
-                    .with_detail(format!("读取文件条目失败: {}", e))
-            })?;
+            let md_entry = md_entry.map_err(|e| format!("读取文件失败: {}", e))?;
             let md_path = md_entry.path();
             if md_path.extension().is_none_or(|ext| ext != "md") {
                 continue;
             }
 
             let file_stem = md_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            let content = match fs::read_to_string(&md_path) {
+            let content = match std::fs::read_to_string(&md_path) {
                 Ok(c) => c,
                 Err(e) => {
-                    errors.push(format!(
-                        "{}: 读取文件失败 {}: {}",
-                        expert_err::READ_FILE_FAILED,
-                        md_path.display(),
-                        e
-                    ));
+                    errors.push(format!("读取文件失败 {}: {}", md_path.display(), e));
                     continue;
-                },
+                }
             };
 
             let (name, description, color, body) = parse_frontmatter(&content);
@@ -379,12 +369,11 @@ pub async fn import_agency_experts(
             let id = format!("agency-{}-{}", dir_name, file_stem);
             let final_category = map_color_to_category(&color).unwrap_or(category).to_string();
 
-            // Parse workflows and tools
+            // 解析推荐工作流与工具
             let parsed_workflows = parse_workflow_from_prompt(&body, &id);
             let created_wf_ids = generate_workflow_ids(&id, &parsed_workflows);
             workflows_created += created_wf_ids.len() as u32;
 
-            // Parse and match tools
             let parsed_tools = parse_tools_from_prompt(&body);
             tools_matched += parsed_tools.len() as u32;
 
@@ -402,11 +391,7 @@ pub async fn import_agency_experts(
             let model = agency_experts::ActiveModel {
                 id: Set(id.clone()),
                 name: Set(display_name),
-                description: Set(if description.is_empty() {
-                    None
-                } else {
-                    Some(description)
-                }),
+                description: Set(if description.is_empty() { None } else { Some(description) }),
                 category: Set(final_category),
                 system_prompt: Set(body),
                 color: Set(if color.is_empty() { None } else { Some(color) }),
@@ -418,7 +403,7 @@ pub async fn import_agency_experts(
                 active_domains: Set(None),
             };
 
-            // 使用 UPSERT 支持重复导入：已存在的记录会被更新
+            use sea_orm::ActiveModelBehavior as _;
             match agency_experts::Entity::insert(model)
                 .on_conflict(
                     sea_orm::sea_query::OnConflict::column(agency_experts::Column::Id)
@@ -439,9 +424,7 @@ pub async fn import_agency_experts(
                 .await
             {
                 Ok(_) => count += 1,
-                Err(e) => {
-                    errors.push(format!("{}: 保存失败 {}: {}", expert_err::SAVE_FAILED, id, e));
-                },
+                Err(e) => errors.push(format!("插入失败 {}: {}", id, e)),
             }
         }
     }

@@ -956,6 +956,23 @@ macro_rules! register_all_commands {
             commands::opc::opc_list_projects,
             commands::opc::opc_update_project,
             commands::opc::opc_delete_project,
+            // OPC site commands
+            commands::opc::opc_create_landing_page,
+            commands::opc::opc_list_landing_pages,
+            commands::opc::opc_publish_landing_page,
+            commands::opc::opc_create_blog_post,
+            commands::opc::opc_list_blog_posts,
+            commands::opc::opc_publish_blog_post,
+            commands::opc::opc_list_contacts,
+            commands::opc::opc_mark_contact_read,
+            // OPC analytics commands
+            commands::opc::opc_record_kpi,
+            commands::opc::opc_list_kpis,
+            commands::opc::opc_list_revenue,
+            commands::opc::opc_get_dashboard_summary,
+            // OPC finance commands
+            commands::opc::opc_get_financial_report,
+            commands::opc::opc_get_investment_advice,
             commands::orchestrator::subscribe_orchestrator_stream,
         ]
     };

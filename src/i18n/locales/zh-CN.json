@@ -2762,7 +2762,9 @@
     "finance": "金融",
     "general": "通用",
     "security": "安全",
-    "writing": "写作"
+    "writing": "写作",
+    "opc-company": "OPC 公司角色",
+    "opc-experts": "OPC 专家"
   },
   "expertSelector": {
     "added": "已添加",

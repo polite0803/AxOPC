@@ -110,5 +110,7 @@ pub mod workflow_ai_apply;
 pub mod workflow_ai_diagnose;
 pub mod workflow_template;
 pub mod opc;
+pub mod opc_setup;
+pub mod opc_workflows;
 pub mod workflow_yaml;
 pub mod workflows;

@@ -116,14 +116,14 @@ export const AgentPropertyPanel: React.FC<AgentPropertyPanelProps> = ({
 
   const openExpertPromptEditor = async (expertId: string, expertName: string) => {
     try {
-      const experts: { id: string; system_prompt: string }[] = await invoke("list_agency_experts");
+      const experts: { id: string; systemPrompt: string }[] = await invoke("list_agency_experts");
       const expert = experts.find((e) => e.id === expertId);
       setPromptEditor({
         open: true,
         type: "expert",
         id: expertId,
         name: expertName,
-        prompt: expert?.system_prompt || "",
+        prompt: expert?.systemPrompt || "",
         saving: false,
       });
     } catch {

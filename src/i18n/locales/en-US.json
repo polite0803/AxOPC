@@ -8055,7 +8055,9 @@
     "design": "Design",
     "writing": "Writing",
     "business": "Business",
-    "finance": "Finance"
+    "finance": "Finance",
+    "opc-company": "OPC Company Roles",
+    "opc-experts": "OPC Experts"
   },
   "planStore": {
     "rejectFailed": "Failed to reject plan: {{error}}",

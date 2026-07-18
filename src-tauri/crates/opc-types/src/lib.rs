@@ -14,6 +14,7 @@ pub mod project;
 pub mod site;
 pub mod analytics;
 pub mod automation;
+pub mod finance;
 
 // Re-export key types at crate level
 pub use error::*;
@@ -23,3 +24,4 @@ pub use project::*;
 pub use site::*;
 pub use analytics::*;
 pub use automation::*;
+pub use finance::*;

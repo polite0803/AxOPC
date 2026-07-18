@@ -648,6 +648,283 @@ function initProviders(): Record<string, unknown>[] {
   return existing;
 }
 
+// ── Preset Workflow Templates（与后端 opc_workflows 同步） ─────────────
+//
+// 共 86 个预设工作流，对应后端：
+//   - seed_industries.rs: 9 个（workflow-* 前缀，9 大行业）
+//   - seed_production.rs: 2 个（prod-* 前缀，生产级复杂工作流）
+//   - seed_extended.rs: 75 个（wf-* 前缀，17 个领域）
+//
+// 浏览器模式下 nodes/edges 留空，仅用于列表展示和路由占位。
+// 桌面模式下由 ensure_opc_workflows_seeded 写入完整节点定义。
+
+interface PresetWorkflowTemplate {
+  id: string;
+  name: string;
+  description: string;
+  icon: string;
+  tags: string[];
+  version: number;
+  is_preset: boolean;
+  is_editable: boolean;
+  is_public: boolean;
+  trigger_config: { trigger_type: string; config: Record<string, unknown> };
+  nodes: unknown[];
+  edges: unknown[];
+  input_schema: unknown;
+  output_schema: unknown;
+  variables: unknown[];
+  error_config: unknown;
+  created_at: number;
+  updated_at: number;
+}
+
+function makePresetTemplate(
+  id: string,
+  name: string,
+  description: string,
+  icon: string,
+  tags: string[],
+): PresetWorkflowTemplate {
+  const ts = nowTs();
+  return {
+    id,
+    name,
+    description,
+    icon,
+    tags,
+    version: 1,
+    is_preset: true,
+    is_editable: true,
+    is_public: false,
+    trigger_config: { trigger_type: "manual", config: {} },
+    nodes: [],
+    edges: [],
+    input_schema: null,
+    output_schema: null,
+    variables: [],
+    error_config: null,
+    created_at: ts,
+    updated_at: ts,
+  };
+}
+
+function makePresetWorkflowTemplates(): PresetWorkflowTemplate[] {
+  const templates: PresetWorkflowTemplate[] = [];
+
+  // ═══ seed_industries.rs: 9 个行业工作流（CEO/CFO/CMO/CPO/COO 视角） ═══
+  templates.push(makePresetTemplate("workflow-ai-research", "AI 科技研究报告", "AI 技术调研、原型验证与报告", "🤖", ["ai", "research", "opc"]));
+  templates.push(makePresetTemplate("workflow-software-dev", "软件开发流程", "需求→架构→编码→测试→部署", "💻", ["dev", "software", "opc"]));
+  templates.push(makePresetTemplate("workflow-finance-invest", "金融投资分析", "市场调研与投资决策分析", "💰", ["finance", "investment", "opc"]));
+  templates.push(makePresetTemplate("workflow-sales-growth", "销售增长流程", "客户开发→签约→交付", "📈", ["sales", "growth", "opc"]));
+  templates.push(makePresetTemplate("workflow-content-media", "内容营销流程", "内容策划、创作与分发", "📝", ["content", "media", "opc"]));
+  templates.push(makePresetTemplate("workflow-industry-consulting", "行业咨询流程", "行业研究→方案设计→交付报告", "💼", ["consulting", "industry", "opc"]));
+  templates.push(makePresetTemplate("workflow-accounting", "会计财务流程", "发票创建→审批→通知→KPI 记录", "🧾", ["finance", "accounting", "opc"]));
+  templates.push(makePresetTemplate("workflow-ecommerce", "电商运营流程", "选品→店铺→营销→订单", "🛍️", ["ecommerce", "brand", "opc"]));
+  templates.push(makePresetTemplate("workflow-education", "教育培训流程", "课程设计→内容制作→学员管理→评估", "🎓", ["education", "training", "opc"]));
+
+  // ═══ seed_production.rs: 2 个生产级复杂工作流 ═══
+  templates.push(makePresetTemplate("prod-landing-page", "Landing Page 生产流水线", "Copy+UI 并行→前端开发→Growth 审查→条件回环", "🚀", ["production", "landing-page", "opc"]));
+  templates.push(makePresetTemplate("prod-startup-mvp", "Startup MVP 流水线", "从想法到 MVP 的完整生产流程", "🌱", ["production", "startup", "mvp", "opc"]));
+
+  // ═══ seed_extended.rs: 75 个工作流（17 个领域） ═══
+  // 1. Engineering (12)
+  const eng: [string, string, string, string][] = [
+    ["wf-eng-code-review", "代码审查流水线", "AI 工程师审查代码质量、安全、性能", "👀"],
+    ["wf-eng-arch-review", "架构评审", "后端架构师评审系统设计方案的可行性", "🏗️"],
+    ["wf-eng-deploy", "DevOps 部署流水线", "自动化构建、测试、部署到生产环境", "🚀"],
+    ["wf-eng-refactor", "代码重构", "系统性地重构遗留代码提高可维护性", "🔧"],
+    ["wf-eng-api-design", "API 设计", "设计 REST/GraphQL API 并生成文档", "🔌"],
+    ["wf-eng-db-migrate", "数据库迁移", "设计并安全执行数据库模型变更", "🗄️"],
+    ["wf-eng-perf-opt", "性能优化", "分析和优化系统性能瓶颈", "⚡"],
+    ["wf-eng-ci-setup", "CI/CD 配置", "搭建持续集成/持续部署流水线", "🔄"],
+    ["wf-eng-monitor-setup", "监控告警配置", "搭建应用监控、日志和告警系统", "📊"],
+    ["wf-eng-security-review", "安全审查", "代码安全审计: 漏洞扫描、依赖检查", "🛡️"],
+    ["wf-eng-onboarding", "开发入职", "新项目环境搭建和开发指南", "📖"],
+    ["wf-eng-tech-debt", "技术债管理", "识别、评估和消除代码库中的技术债务", "📉"],
+  ];
+  for (const [id, name, desc, icon] of eng) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["engineering", "cto", "opc"]));
+  }
+
+  // 2. Marketing (10)
+  const mkt: [string, string, string, string][] = [
+    ["wf-mkt-email-campaign", "邮件营销活动", "策划、设计、发送邮件营销活动并分析效果", "📧"],
+    ["wf-mkt-seo-audit", "SEO 审计", "网站 SEO 全面审计并优化", "🔍"],
+    ["wf-mkt-social-plan", "社交媒体策略", "制定社交媒体运营和内容日历", "📱"],
+    ["wf-mkt-brand-guide", "品牌指南", "制定品牌视觉和文案规范", "🎨"],
+    ["wf-mkt-pr-plan", "公关传播计划", "策划新闻稿和媒体传播方案", "📰"],
+    ["wf-mkt-ab-test", "A/B 测试", "设计、执行和分析 A/B 测试", "🧪"],
+    ["wf-mkt-influencer", "红人营销", "寻找和对接行业 KOL 合作", "🤳"],
+    ["wf-mkt-analytics", "营销数据分析", "整合多渠道数据生成营销洞察", "📈"],
+    ["wf-mkt-competitive-intel", "竞争情报", "持续监控竞争对手动态", "🕵️"],
+    ["wf-mkt-webinar", "线上研讨会", "策划和执行线上研讨会活动", "🎥"],
+  ];
+  for (const [id, name, desc, icon] of mkt) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["marketing", "cmo", "opc"]));
+  }
+
+  // 3. Specialized (10)
+  const spc: [string, string, string, string][] = [
+    ["wf-spc-change-mgmt", "变更管理", "企业变革管理: 评估影响、制定沟通、执行", "🔄"],
+    ["wf-spc-m-a", "并购整合", "并购后业务、团队、系统整合", "🤝"],
+    ["wf-spc-legal-review", "合同审查", "审查法律合同条款和风险", "⚖️"],
+    ["wf-spc-hire", "招聘流程", "从职位描述到 Offer 的完整招聘", "🎯"],
+    ["wf-spc-onboard", "员工入职", "新员工入职流程: 账号、文档、培训", "📋"],
+    ["wf-spc-data-privacy", "数据隐私合规", "GDPR/个保法合规审计和整改", "🔒"],
+    ["wf-spc-grant", "项目申请", "撰写和提交项目申请", "📝"],
+    ["wf-spc-supply-chain", "供应链优化", "分析和优化供应链效率", "📦"],
+    ["wf-spc-esg", "ESG 报告", "环境、社会和治理报告编制", "🌱"],
+    ["wf-spc-localization", "本地化", "产品和服务本地化适配", "🌍"],
+  ];
+  for (const [id, name, desc, icon] of spc) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["specialized", "opc"]));
+  }
+
+  // 4. Sales (5)
+  const sal: [string, string, string, string][] = [
+    ["wf-sal-outbound", "外呼获客", "制定和执行主动外呼获客策略", "📞"],
+    ["wf-sal-deal-strategy", "交易策略", "制定大客户交易赢单策略", "🏆"],
+    ["wf-sal-pipeline-review", "商机复盘", "销售商机管道的全面复盘", "📊"],
+    ["wf-sal-proposal", "方案建议书", "为客户撰写定制化方案建议书", "📄"],
+    ["wf-sal-account-plan", "客户规划", "制定关键客户年度合作计划", "🤝"],
+  ];
+  for (const [id, name, desc, icon] of sal) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["sales", "cmo", "opc"]));
+  }
+
+  // 5. Design (4)
+  const des: [string, string, string, string][] = [
+    ["wf-des-ux-research", "用户研究", "用户访谈、可用性测试和洞察", "👥"],
+    ["wf-des-prototype", "原型设计", "从线框图到交互原型", "🎨"],
+    ["wf-des-design-system", "设计系统", "搭建和维护统一的设计系统", "📐"],
+    ["wf-des-accessibility", "无障碍审计", "审计和修复产品无障碍问题", "♿"],
+  ];
+  for (const [id, name, desc, icon] of des) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["design", "cpo", "opc"]));
+  }
+
+  // 6. Testing (3)
+  const tst: [string, string, string, string][] = [
+    ["wf-tst-plan", "测试计划", "制定完整测试策略和计划", "📋"],
+    ["wf-tst-automation", "自动化测试", "编写和维护自动化测试脚本", "🤖"],
+    ["wf-tst-perf", "性能测试", "负载测试和性能基准", "⚡"],
+  ];
+  for (const [id, name, desc, icon] of tst) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["testing", "cto", "opc"]));
+  }
+
+  // 7. Finance (3)
+  const fin: [string, string, string, string][] = [
+    ["wf-fin-budget", "预算编制", "编制年度预算和滚动预测", "💰"],
+    ["wf-fin-tax", "税务申报", "准备和提交税务申报材料", "🧾"],
+    ["wf-fin-cost-analysis", "成本分析", "全面分析运营成本和优化空间", "📉"],
+  ];
+  for (const [id, name, desc, icon] of fin) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["finance", "cfo", "opc"]));
+  }
+
+  // 8. Security (4)
+  const sec: [string, string, string, string][] = [
+    ["wf-sec-pentest", "渗透测试", "对应用和基础设施进行渗透测试", "🔓"],
+    ["wf-sec-compliance", "合规审计", "检查安全合规标准和差距", "✅"],
+    ["wf-sec-incident", "安全事件响应", "检测、分析和响应安全事件", "🚨"],
+    ["wf-sec-threat-intel", "威胁情报", "收集和分析最新安全威胁情报", "🕵️"],
+  ];
+  for (const [id, name, desc, icon] of sec) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["security", "cto", "opc"]));
+  }
+
+  // 9. Support (3)
+  const sup: [string, string, string, string][] = [
+    ["wf-sup-ticket", "客户工单处理", "接收、分类、处理和关闭客户工单", "🎫"],
+    ["wf-sup-faq", "FAQ 知识库", "从客户问题提取和更新知识库", "📚"],
+    ["wf-sup-satisfaction", "客户满意度调查", "设计、发放和分析满意度调查", "📊"],
+  ];
+  for (const [id, name, desc, icon] of sup) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["support", "coo", "opc"]));
+  }
+
+  // 10. Product (3)
+  const prod: [string, string, string, string][] = [
+    ["wf-prod-roadmap", "产品路线图", "制定季度产品路线图", "🗺️"],
+    ["wf-prod-spec", "产品规格书", "编写功能规格和验收标准", "📄"],
+    ["wf-prod-launch", "产品发布", "新产品/功能发布流程", "🚀"],
+  ];
+  for (const [id, name, desc, icon] of prod) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["product", "cpo", "opc"]));
+  }
+
+  // 11. Project Management (3)
+  const pm: [string, string, string, string][] = [
+    ["wf-pm-sprint", "Sprint 规划", "迭代冲刺规划和任务分配", "📋"],
+    ["wf-pm-risk", "风险管理", "识别、评估和应对项目风险", "⚠️"],
+    ["wf-pm-status", "项目状态报告", "生成项目周报和状态更新", "📊"],
+  ];
+  for (const [id, name, desc, icon] of pm) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["pm", "coo", "opc"]));
+  }
+
+  // 12. Academic (2)
+  const acd: [string, string, string, string][] = [
+    ["wf-acd-literature", "文献综述", "系统性地综述学术文献", "📚"],
+    ["wf-acd-research", "研究方案", "设计学术研究方案和方法论", "🔬"],
+  ];
+  for (const [id, name, desc, icon] of acd) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["academic", "ceo", "opc"]));
+  }
+
+  // 13. GIS (4)
+  const gis: [string, string, string, string][] = [
+    ["wf-gis-analysis", "空间分析", "地理空间数据分析和可视化", "🗺️"],
+    ["wf-gis-mapping", "地图制作", "专业地图制图和符号设计", "🗺️"],
+    ["wf-gis-3d-scene", "三维场景", "构建三维地理场景和可视化", "🏔️"],
+    ["wf-gis-drone", "无人机测绘", "无人机航拍数据处理和分析", "🛸"],
+  ];
+  for (const [id, name, desc, icon] of gis) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["gis", "ceo", "opc"]));
+  }
+
+  // 14. Game Dev (3)
+  const gd: [string, string, string, string][] = [
+    ["wf-gd-concept", "游戏概念设计", "从想法到完整的游戏设计文档", "🎮"],
+    ["wf-gd-prototype", "游戏原型", "快速搭建可玩原型验证核心机制", "🎮"],
+    ["wf-gd-qa", "游戏测试", "全面测试游戏功能和体验", "🎮"],
+  ];
+  for (const [id, name, desc, icon] of gd) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["gamedev", "cto", "opc"]));
+  }
+
+  // 15. Paid Media (2)
+  const paid: [string, string, string, string][] = [
+    ["wf-pm-campaign", "广告活动管理", "规划、执行和优化付费广告活动", "📺"],
+    ["wf-pm-roi", "广告 ROI 分析", "分析各渠道广告投入产出比", "📊"],
+  ];
+  for (const [id, name, desc, icon] of paid) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["paid-media", "opc"]));
+  }
+
+  // 16. Spatial Computing (2)
+  const spatial: [string, string, string, string][] = [
+    ["wf-spatial-ar", "AR 应用设计", "增强现实应用概念和交互设计", "🥽"],
+    ["wf-spatial-scene", "空间场景", "构建沉浸式 3D 空间场景", "🏠"],
+  ];
+  for (const [id, name, desc, icon] of spatial) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["spatial", "cto", "opc"]));
+  }
+
+  // 17. Strategy (2)
+  const strat: [string, string, string, string][] = [
+    ["wf-strat-market-entry", "市场进入策略", "制定新市场进入策略和计划", "🎯"],
+    ["wf-strat-biz-plan", "商业计划书", "编写完整商业计划书", "📄"],
+  ];
+  for (const [id, name, desc, icon] of strat) {
+    templates.push(makePresetTemplate(id, name, desc, icon, ["strategy", "ceo", "opc"]));
+  }
+
+  return templates;
+}
+
 // ── Default Settings ────────────────────────────────────────────────────
 
 const DEFAULT_SETTINGS = {
@@ -2672,228 +2949,9 @@ export async function handleCommand<T>(
       if (existingTemplates.length > 0) {
         return existingTemplates.length as T;
       }
-      const presetTemplates = [
-        {
-          id: "docs",
-          name: "Documentation",
-          description: "Generate comprehensive documentation",
-          icon: "BookOpen",
-          tags: ["docs", "api", "readme"],
-          version: 1,
-          is_preset: true,
-          is_editable: false,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "test-gen",
-          name: "Test Generation",
-          description: "Generate comprehensive test suites",
-          icon: "TestTube",
-          tags: ["testing", "tdd", "coverage"],
-          version: 1,
-          is_preset: true,
-          is_editable: false,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "refactor",
-          name: "Code Refactor",
-          description: "Systematic code refactoring with behavior preservation",
-          icon: "GitBranch",
-          tags: ["refactor", "clean-code", "patterns"],
-          version: 1,
-          is_preset: true,
-          is_editable: false,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "perf-opt",
-          name: "Performance Optimization",
-          description: "Identify and optimize performance bottlenecks",
-          icon: "Zap",
-          tags: ["performance", "optimization", "profiling"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "migration",
-          name: "Migration",
-          description: "Framework and language migration workflows",
-          icon: "Ship",
-          tags: ["migration", "upgrade", "compatibility"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "api-design",
-          name: "API Design",
-          description: "Design and document RESTful APIs",
-          icon: "Cloud",
-          tags: ["api", "rest", "design"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "env-debug",
-          name: "Environment Debug",
-          description: "Debug and diagnose environment issues",
-          icon: "Bug",
-          tags: ["debug", "troubleshoot", "environment"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "feature-impl",
-          name: "Feature Implementation",
-          description: "Implement new features with AI assistance",
-          icon: "Sparkles",
-          tags: ["feature", "ai", "implementation"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "knowledge-extract",
-          name: "Knowledge Extraction",
-          description: "Extract structured knowledge from documents",
-          icon: "Brain",
-          tags: ["knowledge", "extraction", "nlp"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "knowledge-to-code",
-          name: "Knowledge to Code",
-          description: "Convert knowledge into executable code",
-          icon: "Code",
-          tags: ["knowledge", "code", "generation"],
-          version: 1,
-          is_preset: true,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-        {
-          id: "custom-1",
-          name: "My Custom Workflow",
-          description: "A custom workflow created by user",
-          icon: "Star",
-          tags: ["custom", "user"],
-          version: 1,
-          is_preset: false,
-          is_editable: true,
-          is_public: false,
-          trigger_config: { trigger_type: "manual", config: {} },
-          nodes: [],
-          edges: [],
-          input_schema: null,
-          output_schema: null,
-          variables: [],
-          error_config: null,
-          created_at: nowTs(),
-          updated_at: nowTs(),
-        },
-      ];
+      // 与后端 opc_workflows 种子化保持同步（共 86 个预设工作流）
+      // 字段命名遵循后端 DTO（snake_case），nodes/edges 留空仅用于展示
+      const presetTemplates = makePresetWorkflowTemplates();
       setStore("workflow_templates", presetTemplates);
       return presetTemplates.length as T;
     }

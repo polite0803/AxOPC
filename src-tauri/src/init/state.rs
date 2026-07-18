@@ -15,7 +15,9 @@ use crate::semantic_cache::{CacheConfig, SemanticCache};
 use crate::state::{BrowserClientField, LearningEngineState, SandboxExecutorField, ToolState};
 use axagent_dao::repo::agent_session_repo::DaoAgentSessionRepository;
 use axagent_harness::AgentSessionRepository;
+use axagent_opc_dao::rules::opc_business_rules;
 use axagent_plugins::{PluginManager, PluginManagerConfig};
+use axagent_rt_workflow::business_rules::BusinessRuleEngine;
 use axagent_runtime_core::prompt_cache::PromptCache;
 use axagent_storage::cloud_storage::{CloudStorageConfig, SyncEngine};
 use tokio_util::sync::CancellationToken;
@@ -357,6 +359,14 @@ pub async fn create_app_state(db_result: DatabaseInitResult) -> Result<AppState,
             // 及 pending 中的 Llm/Condition/LlmClassifier。缺此调用会导致 dispatch 时
             // panic("FallbackExecutor must be registered")。
             engine.init_dispatcher().await;
+            // 注册 OPC 业务规则（金额阈值审批）
+            {
+                let rules = opc_business_rules();
+                let count = rules.len();
+                let br_engine = Arc::new(BusinessRuleEngine::new(rules));
+                engine.set_business_rule_engine(br_engine).await;
+                tracing::info!("[opc] Registered {} business rules", count);
+            }
             // ApprovalNode HITL: 注入数据库连接供 ApprovalOps 回调使用
             engine.set_db(sea_db.clone());
             engine

@@ -2761,7 +2761,9 @@
     "finance": "वित्त",
     "general": "सामान्य",
     "security": "सुरक्षा",
-    "writing": "लेखन"
+    "writing": "लेखन",
+    "opc-company": "OPC कंपनी भूमिकाएँ",
+    "opc-experts": "OPC विशेषज्ञ"
   },
   "expertSelector": {
     "added": "जोड़ा गया",

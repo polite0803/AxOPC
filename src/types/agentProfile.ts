@@ -20,7 +20,15 @@ export interface AgentProfile {
   icon: string;
   /** AgentRole 类型字符串, null 表示自动推断 */
   agentRole: string | null;
-  source: "builtin" | "agency" | "custom";
+  /**
+   * 来源标识：
+   * - builtin: 前端内置预设（expertPresets.ts）
+   * - agency: 从 agency-agents-src 导入的专家
+   * - custom: 用户自定义
+   * - opc-builtin: OPC 公司核心角色（opc_setup 种子化）
+   * - opc-bulk: OPC 批量为 agency_experts 生成的 profile
+   */
+  source: "builtin" | "agency" | "custom" | "opc-builtin" | "opc-bulk";
   tags: string[];
   suggestedProviderId?: string;
   suggestedModelId?: string;
@@ -49,7 +57,7 @@ export interface CreateAgentProfileInput {
   category?: ExpertCategory;
   icon?: string;
   agentRole?: string;
-  source?: "builtin" | "agency" | "custom";
+  source?: "builtin" | "agency" | "custom" | "opc-builtin" | "opc-bulk";
   tags?: string[];
   suggestedProviderId?: string;
   suggestedModelId?: string;

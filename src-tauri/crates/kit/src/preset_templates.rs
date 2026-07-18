@@ -105,6 +105,11 @@ pub fn get_output_schema_for_template(preset: &PresetTemplate) -> Option<JsonSch
 }
 
 pub fn get_preset_templates() -> Vec<PresetTemplate> {
+    // 历史遗留：原 9 个 OPC 工作流（opc-invoice-approval 等）已迁移至
+    // `src-tauri/src/commands/opc_workflows/seed_industries.rs`，由 `ensure_opc_workflows_seeded`
+    // 在启动时自动种子化。这里返回空数组，保留 API 以兼容 `seed_preset_templates` 命令。
+    //
+    // 若需新增用户手动导入的预设模板，请在下方添加。
     vec![]
 }
 
@@ -309,177 +314,6 @@ fn build_workflow_nodes(
     nodes
 }
 
-fn build_stock_analysis_nodes(_steps: &[PresetStep], start_y: f64) -> Vec<WorkflowNode> {
-    let mut nodes: Vec<WorkflowNode> = Vec::new();
-    let mut y = start_y;
-
-    nodes.push(WorkflowNode::Parallel(ParallelNode {
-        base: WorkflowNodeBase {
-            id: "p-analysts".to_string(),
-            title: "9 Analyst Agents".to_string(),
-            description: Some("9 parallel branches for comprehensive stock analysis".to_string()),
-            position: Position { x: 400.0, y },
-            retry: RetryConfig::default(),
-            timeout: Some(600),
-            enabled: true,
-            parent_id: None,
-            compensation: None,
-            continue_on_fail: false,
-        },
-        config: ParallelNodeConfig {
-            branches: vec![
-                Branch {
-                    id: "branch_fundamental".to_string(),
-                    title: "Fundamental".to_string(),
-                    steps: vec!["fundamental-tool".to_string(), "fundamental-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_technical".to_string(),
-                    title: "Technical".to_string(),
-                    steps: vec!["technical-tool".to_string(), "technical-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_sentiment".to_string(),
-                    title: "Sentiment".to_string(),
-                    steps: vec!["news-tool".to_string(), "sentiment-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_peer".to_string(),
-                    title: "Peer".to_string(),
-                    steps: vec!["peer-tool".to_string(), "peer-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_macro".to_string(),
-                    title: "Macro".to_string(),
-                    steps: vec!["macro-tool".to_string(), "macro-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_risk".to_string(),
-                    title: "Risk".to_string(),
-                    steps: vec!["risk-tool".to_string(), "risk-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_insider".to_string(),
-                    title: "Insider".to_string(),
-                    steps: vec!["insider-tool".to_string(), "insider-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_dividend".to_string(),
-                    title: "Dividend".to_string(),
-                    steps: vec!["dividend-tool".to_string(), "dividend-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-                Branch {
-                    id: "branch_forecast".to_string(),
-                    title: "Forecast".to_string(),
-                    steps: vec!["forecast-tool".to_string(), "forecast-analyst".to_string()],
-                    branch_timeout_ms: None,
-                    degrade_strategy: DegradeStrategy::default(),
-                },
-            ],
-            wait_for_all: true,
-            timeout: Some(600),
-            aggregation: Some(MergeStrategy::All),
-            auto_input_from_parent: true,
-            sub_graph: None,
-        },
-    }));
-
-    y += 250.0;
-
-    nodes.push(WorkflowNode::Merge(MergeNode {
-        base: WorkflowNodeBase {
-            id: "m-analysts".to_string(),
-            title: "Merge Analysts".to_string(),
-            description: Some("Merges outputs from all 9 analyst branches".to_string()),
-            position: Position { x: 250.0, y },
-            retry: RetryConfig::default(),
-            timeout: None,
-            enabled: true,
-            parent_id: None,
-            compensation: None,
-            continue_on_fail: false,
-        },
-        config: MergeNodeConfig {
-            merge_type: MergeStrategy::All,
-            inputs: vec![
-                "fundamental-analyst".to_string(),
-                "technical-analyst".to_string(),
-                "sentiment-analyst".to_string(),
-                "peer-analyst".to_string(),
-                "macro-analyst".to_string(),
-                "risk-analyst".to_string(),
-                "insider-analyst".to_string(),
-                "dividend-analyst".to_string(),
-                "forecast-analyst".to_string(),
-            ],
-            auto_inputs_from_branches: true,
-        },
-    }));
-
-    y += 250.0;
-
-    nodes.push(WorkflowNode::Condition(ConditionNode {
-        base: WorkflowNodeBase {
-            id: "c-need-debate".to_string(),
-            title: "Need Debate?".to_string(),
-            description: Some("Determines if further debate is needed".to_string()),
-            position: Position { x: 250.0, y },
-            retry: RetryConfig::default(),
-            timeout: Some(60),
-            enabled: true,
-                parent_id: None,
-                compensation: None,
-                continue_on_fail: false,
-        },
-        config: ConditionNodeConfig {
-            conditions: vec![],
-            logical_op: LogicalOperator::And,
-            judge_by_llm: Some(true),
-            routing_prompt: Some(
-                "Based on the analysis results, determine if there are conflicting opinions that require debate. Consider: 1) Significant disagreement between analysts, 2) High uncertainty in key metrics, 3) Material differences in risk assessment. Return true if debate is needed, false otherwise.".to_string(),
-            ),
-            routing_model: None,
-            confidence_threshold: None,
-        },
-    }));
-
-    y += 250.0;
-
-    nodes.push(WorkflowNode::End(EndNode {
-        base: WorkflowNodeBase {
-            id: "end".to_string(),
-            title: "End".to_string(),
-            description: Some("Workflow completed".to_string()),
-            position: Position { x: 250.0, y },
-            retry: RetryConfig::default(),
-            timeout: None,
-            enabled: true,
-            parent_id: None,
-            compensation: None,
-            continue_on_fail: false,
-        },
-        config: EndNodeConfig { output_var: None },
-    }));
-
-    nodes
-}
-
 pub fn convert_preset_to_workflow_template(preset: &PresetTemplate) -> WorkflowTemplateData {
     let now = Utc::now().timestamp_millis();
 
@@ -502,60 +336,7 @@ pub fn convert_preset_to_workflow_template(preset: &PresetTemplate) -> WorkflowT
         config: TriggerConfig { trigger_type: TriggerType::Manual, config: serde_json::json!({}) },
     }));
 
-    if preset.id == "stock-analysis" {
-        let stock_nodes = build_stock_analysis_nodes(&preset.steps, 100.0);
-        nodes.extend(stock_nodes);
-
-        edges.push(WorkflowEdge {
-            id: "edge_trigger_to_p_analysts".to_string(),
-            source: "trigger".to_string(),
-            source_handle: None,
-            target: "p-analysts".to_string(),
-            target_handle: None,
-            edge_type: EdgeType::Direct,
-            label: None,
-        });
-
-        edges.push(WorkflowEdge {
-            id: "edge_p_analysts_to_m_analysts".to_string(),
-            source: "p-analysts".to_string(),
-            source_handle: None,
-            target: "m-analysts".to_string(),
-            target_handle: None,
-            edge_type: EdgeType::Direct,
-            label: None,
-        });
-
-        edges.push(WorkflowEdge {
-            id: "edge_m_analysts_to_c_need_debate".to_string(),
-            source: "m-analysts".to_string(),
-            source_handle: None,
-            target: "c-need-debate".to_string(),
-            target_handle: None,
-            edge_type: EdgeType::Direct,
-            label: None,
-        });
-
-        edges.push(WorkflowEdge {
-            id: "edge_c_need_debate_true_to_end".to_string(),
-            source: "c-need-debate".to_string(),
-            source_handle: Some("true".to_string()),
-            target: "end".to_string(),
-            target_handle: None,
-            edge_type: EdgeType::ConditionTrue,
-            label: None,
-        });
-
-        edges.push(WorkflowEdge {
-            id: "edge_c_need_debate_false_to_end".to_string(),
-            source: "c-need-debate".to_string(),
-            source_handle: Some("false".to_string()),
-            target: "end".to_string(),
-            target_handle: None,
-            edge_type: EdgeType::ConditionFalse,
-            label: None,
-        });
-    } else {
+    {
         let step_nodes = build_workflow_nodes(&preset.steps, 100.0, preset.system_prompt);
         nodes.extend(step_nodes);
 

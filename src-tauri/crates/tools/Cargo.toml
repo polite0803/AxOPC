@@ -6,10 +6,14 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
+axagent-agent = { path = "../agent" }
 axagent-document-parser = { path = "../document-parser" }
+axagent-entities = { path = "../entities" }
 axagent-harness = { path = "../harness" }
 axagent-kit = { path = "../kit" }
 axagent-mcp = { path = "../mcp" }
+axagent-opc-dao = { path = "../opc-dao" }
+axagent-opc-types = { path = "../opc-types" }
 axagent-providers = { path = "../providers" }
 axagent-search = { path = "../search" }
 base64 = "0.22"

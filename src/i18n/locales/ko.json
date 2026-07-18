@@ -2736,7 +2736,9 @@
     "finance": "금융",
     "general": "일반",
     "security": "보안",
-    "writing": "작성"
+    "writing": "작성",
+    "opc-company": "OPC 회사 역할",
+    "opc-experts": "OPC 전문가"
   },
   "expertSelector": {
     "added": "추가됨",
