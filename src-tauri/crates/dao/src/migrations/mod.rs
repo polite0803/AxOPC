@@ -24,10 +24,13 @@ use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
 
 pub mod pg_ddl;
 pub mod v100_consolidated;
-// OPC 业务迁移从 v200 起编号，给上游（v100 之后可能继续 v101/v102…）预留充足缓冲，
-// 避免上游新增迁移文件时与 AxOPC 的自定义迁移发生版本号碰撞。
+// OPC 业务迁移从 v200 起编号，给上游预留充足缓冲
 pub mod v200_opc_tables;
 pub mod v201_opc_ext;
+// 上游新增的业务岗位等迁移
+pub mod v101_business_roles;
+pub mod v102_mission_hash;
+pub mod v103_workflow_reflections;
 
 /// 当前 schema 版本号。每次新增 migration 时必须累加此常量。
 pub const CURRENT_VERSION: i32 = 201;
@@ -61,6 +64,21 @@ const MIGRATIONS: &[Migration] = &[
         version: 100,
         description: "v100_consolidated: consolidated DDL snapshot with all ALTER passes (REAL→DOUBLE PRECISION + INTEGER→BOOLEAN) and route_history + active_domains columns",
         up: |db| Box::pin(v100_consolidated::up(db)),
+    },
+    Migration {
+        version: 101,
+        description: "v101_business_roles: business_roles table + workflow_execution_stats table + agency_experts/agent_profiles new columns (business_role_id, seniority, specialties, parent_role_id, performance)",
+        up: |db| Box::pin(v101_business_roles::up(db)),
+    },
+    Migration {
+        version: 102,
+        description: "v102_mission_hash: workflow_templates.mission_hash column for compile_mission_to_template deduplication cache",
+        up: |db| Box::pin(v102_mission_hash::up(db)),
+    },
+    Migration {
+        version: 103,
+        description: "v103_workflow_reflections: trajectory_workflow_reflections table for persisting workflow reflection history (优化 3: 跨会话反思查询 / 模式聚合 / 进化决策)",
+        up: |db| Box::pin(v103_workflow_reflections::up(db)),
     },
     Migration {
         version: 200,
@@ -213,7 +231,7 @@ mod tests {
         let max: i32 = read_max_version(&db).await.unwrap();
         assert_eq!(max, CURRENT_VERSION, "version should be {}", CURRENT_VERSION);
 
-        // schema_version 表行数应等于已注册迁移数量（v100 + OPC 自定义迁移）
+        // schema_version 表应包含所有已注册的 migration 行
         let count_row = db
             .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,

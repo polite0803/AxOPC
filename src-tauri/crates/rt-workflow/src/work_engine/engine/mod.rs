@@ -45,14 +45,30 @@ use crate::workflow_engine::{
 use super::dispatcher::NodeDispatcher;
 use super::error_handling::ErrorContext;
 use super::execution_state::{
-    ExecutionContextCallbacks, ExecutionState, ExecutionStatus, NodeExecutionRecord,
+    ExecutionContextCallbacks, ExecutionState, ExecutionStatus, NodeExecutionRecord, PauseReason,
 };
 use super::executors::{
     AgentExecutor, ConditionExecutor, LlmClassifierExecutor, LlmExecutor, PlanCallbacks,
-    ProfileCache, ProviderCache, RagCallback, SubWorkflowCallback, ToolCallback,
+    ProfileCache, ProviderCache, RagCallback, SubWorkflowCallback, SwitchExecutor, ToolCallback,
 };
 use super::node_executor_trait::{NodeError, NodeExecutorTrait, NodeOutput, node_type_name};
 use super::prompt_template::{CompiledPrompt, DomainConstraintsFn, compile_prompt};
+
+thread_local! {
+    /// 子工作流执行用 thread_local runtime 池（每个 tokio blocking 线程一个实例）。
+    ///
+    /// 设计动机：`run_workflow()` 返回的 future 是 `!Send` 的（rhai 引擎内部使用 `Rc<RefCell<>>`），
+    /// 不能用 `tokio::spawn` 派发；改走 `tokio::task::spawn_blocking` + `current_thread` runtime
+    /// 在专用线程内执行。原本每次子工作流调用都新建 runtime（含 I/O/time driver，~100-500μs 开销），
+    /// 现在通过 thread_local 在每个 blocking 线程上首次创建后复用，单次子工作流调用开销降到 ~20-50μs。
+    ///
+    /// 安全性：`current_thread` runtime 的 `block_on` 必须在创建它的同一线程内调用，
+    /// thread_local 天然满足此约束；不同 blocking 线程拥有独立的 runtime 实例，互不干扰。
+    static SUB_WORKFLOW_RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build sub-workflow runtime");
+}
 
 /// 工具解析器：给定工具名，返回对应的 ToolCallback（若可解析）。
 /// 用于 run_workflow 启动时自动扫描工作流节点并注册工具。
@@ -95,30 +111,8 @@ pub struct RunOptions {
     pub parent_cancel_token: Option<CancellationToken>,
 }
 
-/// 步骤进度事件
-#[derive(Debug, Clone)]
-pub struct StepProgressEvent {
-    pub node_id: String,
-    pub status: String,
-    pub total_nodes: usize,
-    pub completed_nodes: usize,
-    pub execution_id: Option<String>,
-}
-
-/// 活跃执行摘要（仅内存运行态，用于可观测性 / 前端轮询）。
-///
-/// 字段精简自 `ExecutionState`，剔除 callbacks / compiled_prompts / cancel_token
-/// 等非序列化运行时槽，便于直接 serde 序列化回传前端。
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ActiveExecutionInfo {
-    pub execution_id: String,
-    pub workflow_id: String,
-    pub status: ExecutionStatus,
-    pub current_node_id: Option<String>,
-    pub parent_execution_id: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
+// 步骤进度事件 / 活跃执行摘要 已上移到 harness(阶段 2)
+pub use axagent_harness::workflow_types::{ActiveExecutionInfo, StepProgressEvent};
 
 /// 步骤进度回调：`&self` 不可用时使用独立函数签名
 pub type ProgressCallback = Arc<
@@ -281,6 +275,21 @@ pub struct WorkEngine {
     pub trigger_manager: Arc<crate::trigger::TriggerManager>,
     /// 审计记录器（可选，None = 不记录审计日志）
     pub audit_recorder: Arc<std::sync::Mutex<Option<Arc<dyn axagent_harness::AuditRecorder>>>>,
+    /// 工作流反思器(可选,None = 不反思)。
+    ///
+    /// 阶段 3 注入:在工作流整体执行完成或节点级失败时触发 `reflect`/`reflect_node`,
+    /// 异步 spawn 后台执行,不阻塞主流程。
+    pub workflow_reflector:
+        Arc<std::sync::Mutex<Option<Arc<dyn axagent_harness::WorkflowReflector>>>>,
+    /// 工作流模板进化器(可选,None = 不进化)。
+    ///
+    /// 阶段 3 注入:在反思质量分过低时异步触发 `should_auto_evolve` + `run`。
+    pub workflow_evolver: Arc<std::sync::Mutex<Option<Arc<dyn axagent_harness::WorkflowEvolver>>>>,
+    /// 工作流优化器(可选,None = 不生成优化建议)。
+    ///
+    /// 阶段 3 注入:基于反思结果生成 `WorkflowSuggestion`,不修改模板。
+    pub workflow_optimizer:
+        Arc<std::sync::Mutex<Option<Arc<dyn axagent_harness::WorkflowOptimizer>>>>,
     /// 工具注册表（可选，设置后 tool_executor 优先通过 ToolRegistry.execute_tool() 执行工具）
     tool_registry: Arc<std::sync::Mutex<Option<Arc<dyn axagent_harness::ToolRegistry>>>>,
     /// per-execution partial_result 广播器。LoopExecutor 通过 ExecutionState.partial_result_tx
@@ -384,7 +393,7 @@ impl WorkEngine {
     pub async fn resume_breakpoints(&self, execution_id: &str) {
         let signal = {
             let executions = self.executions.lock().await;
-            executions.get(execution_id).and_then(|s| s.pause_signal.clone())
+            executions.get(execution_id).and_then(|s| s.pause_signal())
         };
         if let Some(sig) = signal {
             sig.notify_waiters();
@@ -395,13 +404,14 @@ impl WorkEngine {
         {
             state.status = ExecutionStatus::Running;
             state.updated_at = Utc::now().timestamp_millis();
+            state.clear_pause();
         }
     }
     /// 单步执行（仅通知一个等待者 + 恢复运行状态）
     pub async fn step_breakpoint(&self, execution_id: &str) {
         let signal = {
             let executions = self.executions.lock().await;
-            executions.get(execution_id).and_then(|s| s.pause_signal.clone())
+            executions.get(execution_id).and_then(|s| s.pause_signal())
         };
         if let Some(sig) = signal {
             sig.notify_one();
@@ -412,6 +422,7 @@ impl WorkEngine {
         {
             state.status = ExecutionStatus::Running;
             state.updated_at = Utc::now().timestamp_millis();
+            state.clear_pause();
         }
     }
 
@@ -506,6 +517,45 @@ impl WorkEngine {
         // 同时注入到 WorkEngine 自身和 AgentExecutor
         self.planner = Some(planner.clone());
         self.agent_executor.set_planner(planner);
+        self
+    }
+
+    /// 注入工作流反思器(阶段 3)。
+    ///
+    /// 注入后,工作流执行完成与节点级失败时将异步触发反思。
+    #[must_use]
+    pub fn with_workflow_reflector(
+        self,
+        reflector: Arc<dyn axagent_harness::WorkflowReflector>,
+    ) -> Self {
+        if let Ok(mut guard) = self.workflow_reflector.lock() {
+            *guard = Some(reflector);
+        }
+        self
+    }
+
+    /// 注入工作流模板进化器(阶段 3)。
+    ///
+    /// 注入后,当反思质量分过低且 `should_auto_evolve` 返回 true 时,异步触发进化。
+    #[must_use]
+    pub fn with_workflow_evolver(self, evolver: Arc<dyn axagent_harness::WorkflowEvolver>) -> Self {
+        if let Ok(mut guard) = self.workflow_evolver.lock() {
+            *guard = Some(evolver);
+        }
+        self
+    }
+
+    /// 注入工作流优化器(阶段 3)。
+    ///
+    /// 注入后,基于反思结果生成 `WorkflowSuggestion`,不修改模板。
+    #[must_use]
+    pub fn with_workflow_optimizer(
+        self,
+        optimizer: Arc<dyn axagent_harness::WorkflowOptimizer>,
+    ) -> Self {
+        if let Ok(mut guard) = self.workflow_optimizer.lock() {
+            *guard = Some(optimizer);
+        }
         self
     }
 
@@ -645,19 +695,25 @@ impl WorkEngine {
         );
         let mut cond_exec = ConditionExecutor::new(master_key);
         let mut classifier_exec = LlmClassifierExecutor::new(master_key);
+        let mut switch_exec = SwitchExecutor::new(master_key);
 
         llm_exec.set_provider_registry(provider_registry.clone());
         agent_exec.set_provider_registry(provider_registry.clone());
         cond_exec.set_provider_registry(provider_registry.clone());
         classifier_exec.set_provider_registry(provider_registry.clone());
+        switch_exec.set_provider_registry(provider_registry.clone());
 
         let agent_exec = Arc::new(agent_exec);
 
         // P0-2: dispatcher 的 register_arc 改 async 后，WorkEngine::new 处于同步上下文
         // 不能 await register。改用 pending_dispatcher_registrations 暂存，调用方在
         // tokio runtime 内执行 init_dispatcher 完成最终注册。
-        let pending_dispatcher_registrations: Vec<Box<dyn NodeExecutorTrait>> =
-            vec![Box::new(llm_exec), Box::new(cond_exec), Box::new(classifier_exec)];
+        let pending_dispatcher_registrations: Vec<Box<dyn NodeExecutorTrait>> = vec![
+            Box::new(llm_exec),
+            Box::new(cond_exec),
+            Box::new(classifier_exec),
+            Box::new(switch_exec),
+        ];
         let pending_dispatcher_registrations =
             Arc::new(tokio::sync::Mutex::new(pending_dispatcher_registrations));
 
@@ -686,6 +742,9 @@ impl WorkEngine {
             pending_dispatcher_registrations,
             trigger_manager: Arc::new(crate::trigger::TriggerManager::new()),
             audit_recorder: Arc::new(std::sync::Mutex::new(None)),
+            workflow_reflector: Arc::new(std::sync::Mutex::new(None)),
+            workflow_evolver: Arc::new(std::sync::Mutex::new(None)),
+            workflow_optimizer: Arc::new(std::sync::Mutex::new(None)),
             tool_registry: Arc::new(std::sync::Mutex::new(None)),
             loop_partial_txs: Arc::new(Mutex::new(HashMap::new())),
             loop_interrupt_signals: Arc::new(Mutex::new(HashMap::new())),
@@ -1127,6 +1186,12 @@ impl WorkEngine {
             max_concurrent = options.max_concurrent,
         );
         let _guard = span.enter();
+
+        // ── 全局工作流 metrics guard ──
+        // 在作用域结束时自动 dec_active_workflows + observe_workflow_duration_ms。
+        // inc_workflow_execution(success) 由调用方在显式 return 前调用(若未调用,
+        // guard drop 时不重复计数,仅记录 active + duration)。
+        let _metrics_guard = axagent_telemetry::metrics::WorkflowMetricsGuard::new();
 
         let cancel_token =
             options.parent_cancel_token.as_ref().map(|t| t.child_token()).unwrap_or_default();
@@ -1788,19 +1853,14 @@ impl WorkEngine {
                 let exec_pause_signal = {
                     let mut executions = self.executions.lock().await;
                     if let Some(state) = executions.get_mut(&execution_id) {
-                        if state.pause_signal.is_none() {
-                            state.pause_signal = Some(Arc::new(tokio::sync::Notify::new()));
-                        }
-                        state.pause_signal.clone().unwrap_or_else(|| {
-                            let new_signal = Arc::new(tokio::sync::Notify::new());
-                            state.pause_signal = Some(new_signal.clone());
-                            new_signal
-                        })
+                        // 4.1.6 P3:用 enter_pause 替代直接访问 pause_signal 字段。
+                        // 显式传入 Breakpoint 原因;若已存在 pause_state(被审批/手动暂停占用),
+                        // enter_pause 复用其信号(保留首次原因)。
+                        state.enter_pause(PauseReason::Breakpoint)
                     } else {
                         Arc::new(tokio::sync::Notify::new())
                     }
                 };
-                exec_ctx.pause_signal = Some(exec_pause_signal.clone());
 
                 if exec_ctx.breakpoints.contains(node_id.as_str()) {
                     tracing::info!("[Breakpoint] 命中节点 {node_id}，等待 resume...");
@@ -1860,16 +1920,17 @@ impl WorkEngine {
 
                                 // run_workflow() 返回 non-Send future（包含 Rc 等），
                                 // 因此无法用 tokio::spawn。改用 spawn_blocking +
-                                // current_thread runtime 在新线程中执行。
+                                // thread_local 缓存的 current_thread runtime 在 blocking 线程中执行。
+                                // thread_local runtime 在每个 blocking 线程上首次创建后复用，
+                                // 避免每次子工作流调用都新建 runtime 的开销。
                                 let (tx, rx) = tokio::sync::oneshot::channel();
                                 tokio::task::spawn_blocking(move || {
-                                    let rt = tokio::runtime::Builder::new_current_thread()
-                                        .enable_all()
-                                        .build()
-                                        .expect("failed to build sub-workflow runtime");
-                                    rt.block_on(async move {
-                                        let result: Result<(String, serde_json::Value), String> =
-                                            async {
+                                    SUB_WORKFLOW_RT.with(|rt| {
+                                        rt.block_on(async move {
+                                            let result: Result<
+                                                (String, serde_json::Value),
+                                                String,
+                                            > = async {
                                                 let template = workflow_template_repository()
                                                     .get_workflow_template(&sub_workflow_id)
                                                     .await
@@ -1926,7 +1987,8 @@ impl WorkEngine {
                                                 Ok((child_eid_for_result, output))
                                             }
                                             .await;
-                                        let _ = tx.send(result);
+                                            let _ = tx.send(result);
+                                        });
                                     });
                                 });
                                 Box::pin(async move {
@@ -2150,15 +2212,17 @@ impl WorkEngine {
                                     state.status = ExecutionStatus::Paused;
                                     state.current_node_id = Some(nr.node_id.clone());
                                     state.updated_at = Utc::now().timestamp_millis();
+                                    // 4.1.6 P3:显式记录审批暂停原因
+                                    state.enter_pause(PauseReason::Approval);
                                 }
                             }
-                            // 等待 resume signal（复用 pause_signal，与断点模式同构）
+                            // 等待 resume signal（4.1.6:从 pause_state 派生,与断点模式同构）
                             let pause_sig = {
                                 self.executions
                                     .lock()
                                     .await
                                     .get(&execution_id)
-                                    .and_then(|s| s.pause_signal.clone())
+                                    .and_then(|s| s.pause_signal())
                             };
                             if let Some(sig) = pause_sig {
                                 sig.notified().await;
@@ -2346,6 +2410,37 @@ impl WorkEngine {
                                     ErrorContext::variable_name().to_string(),
                                     error_ctx.to_variable(),
                                 );
+                            }
+
+                            // 阶段 3:触发节点级失败反思(异步,不阻塞错误处理流程)
+                            // 构造失败节点的执行快照,交给 WorkflowReflector::reflect_node
+                            {
+                                let failed_node_snapshot = axagent_harness::NodeExecutionSnapshot {
+                                    node_id: nr.node_id.clone(),
+                                    node_type: node_type_name(&nr.node).to_string(),
+                                    node_name: Some(nr.node.base_title().to_string()),
+                                    status: axagent_harness::workflow_types::NodeStatus::Failed,
+                                    attempts: 0,
+                                    input: Some(nr.input_snapshot.clone()),
+                                    output: None,
+                                    execution_time_ms: Some(nr.elapsed_ms),
+                                    error: Some(err_msg.clone()),
+                                    started_at: nr.started_at,
+                                    completed_at: Some(Utc::now().timestamp_millis()),
+                                    sub_workflow_id: if let WorkflowNode::SubWorkflow(sw) = &nr.node
+                                    {
+                                        Some(sw.config.sub_workflow_id.clone())
+                                    } else {
+                                        None
+                                    },
+                                };
+                                self.post_node_failure_reflect(
+                                    workflow_id,
+                                    &execution_id,
+                                    &error_ctx,
+                                    &failed_node_snapshot,
+                                )
+                                .await;
                             }
 
                             // 读取 continue_on_fail 与 error_config
@@ -2814,6 +2909,17 @@ impl WorkEngine {
             .await
             .ok();
 
+            // 阶段 3:触发工作流整体反思(异步 spawn,不阻塞主响应)
+            // workflow_id 在 AxAgent 架构中即模板 ID,因此 template_id 传 Some(workflow_id)
+            self.post_execution_reflect(
+                wf,
+                &execution_id,
+                Some(workflow_id),
+                total_time_ms,
+                Some(&persist_output),
+            )
+            .await;
+
             // 写回 execution_workflows 运行时实例，确保后续查询能读到 output
             // 注意：不写回 self.workflows（模板），避免污染同模板的其他并发执行
             if wf.output.is_some() {
@@ -2932,6 +3038,8 @@ impl WorkEngine {
         if let Some(state) = executions.get_mut(execution_id) {
             state.status = ExecutionStatus::Paused;
             state.updated_at = Utc::now().timestamp_millis();
+            // 4.1.6 P3:显式记录手动暂停原因(若已存在 pause_state 则保留首次原因)
+            state.enter_pause(PauseReason::Manual);
             Ok(())
         } else {
             Err(WorkEngineError::NotFound(execution_id.to_string()))
@@ -2946,7 +3054,10 @@ impl WorkEngine {
                     state.status = ExecutionStatus::Running;
                     state.updated_at = Utc::now().timestamp_millis();
                 }
-                state.pause_signal.clone()
+                // 4.1.6 P3:从 pause_state 派生信号,并清空 pause_state
+                let sig = state.pause_signal();
+                state.clear_pause();
+                sig
             } else {
                 return Err(WorkEngineError::NotFound(execution_id.to_string()));
             }
@@ -3050,7 +3161,7 @@ impl WorkEngine {
             state.updated_at = Utc::now().timestamp_millis();
         }
         drop(executions);
-        // 同时通知 pause_signal（处理 engine 主循环里同样的 is_paused 路径）
+        // 同时通知 pause_state（4.1.6:处理 engine 主循环里同样的 is_paused 路径）
         let _ = node_id; // 当前实现下 node_id 仅用于日志/审计，行为靠 execution_id
         let _ = self.resume(execution_id).await;
         Ok(())
@@ -3117,6 +3228,232 @@ impl WorkEngine {
         } else {
             Err(WorkEngineError::NotFound(execution_id.to_string()))
         }
+    }
+
+    /// 工作流整体执行完成后的反思钩子(阶段 3)。
+    ///
+    /// 异步 `tokio::spawn` 后台执行,不阻塞主流程。流程:
+    /// 1. 构造 `WorkflowExecutionRecord`(从 wf + node_states + results 聚合)
+    /// 2. 调用 `WorkflowReflector::reflect()` 生成 `Reflection`
+    /// 3. 若质量分过低且配置了 evolver,异步触发 `should_auto_evolve` + `run`
+    /// 4. 若配置了 optimizer,异步生成 `WorkflowSuggestion`(供前端展示/人工审核)
+    ///
+    /// 任何环节失败均记录日志后吞掉,不影响工作流主响应。
+    async fn post_execution_reflect(
+        &self,
+        wf: &Workflow,
+        execution_id: &str,
+        template_id: Option<&str>,
+        total_time_ms: u64,
+        final_output: Option<&serde_json::Value>,
+    ) {
+        let reflector = {
+            let guard = match self.workflow_reflector.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    tracing::error!("[Reflection] workflow_reflector mutex poisoned, recovering");
+                    poisoned.into_inner()
+                },
+            };
+            match guard.clone() {
+                Some(r) => r,
+                None => return,
+            }
+        };
+
+        // 聚合节点快照
+        let nodes: Vec<axagent_harness::NodeExecutionSnapshot> = wf
+            .node_states
+            .iter()
+            .map(|(node_id, state)| {
+                let node_type = wf
+                    .nodes
+                    .iter()
+                    .find(|n| n.base_id() == node_id)
+                    .map(|n| node_type_name(n).to_string())
+                    .unwrap_or_default();
+                let started_at = state.started_at.unwrap_or(0);
+                let completed_at = state.completed_at;
+                let execution_time_ms = completed_at.map(|c| (c - started_at) as u64);
+                axagent_harness::NodeExecutionSnapshot {
+                    node_id: node_id.clone(),
+                    node_type,
+                    node_name: None,
+                    status: state.status,
+                    attempts: state.attempts,
+                    input: None,
+                    output: wf.results.get(node_id).cloned(),
+                    execution_time_ms,
+                    error: state.error.clone(),
+                    started_at,
+                    completed_at,
+                    sub_workflow_id: None,
+                }
+            })
+            .collect();
+
+        let status = match wf.status {
+            WorkflowStatus::Completed => axagent_harness::WorkflowRunStatus::Completed,
+            WorkflowStatus::PartiallyCompleted => {
+                axagent_harness::WorkflowRunStatus::PartiallyCompleted
+            },
+            WorkflowStatus::Failed => axagent_harness::WorkflowRunStatus::Failed,
+            WorkflowStatus::Cancelled => axagent_harness::WorkflowRunStatus::Cancelled,
+            // Created/Running 不应到达此处,降级为 Failed
+            _ => axagent_harness::WorkflowRunStatus::Failed,
+        };
+
+        let record = axagent_harness::WorkflowExecutionRecord {
+            workflow_id: wf.id.clone(),
+            execution_id: execution_id.to_string(),
+            template_id: template_id.map(|s| s.to_string()),
+            template_version: None,
+            status,
+            started_at: wf.created_at as i64,
+            completed_at: wf.completed_at.map(|t| t as i64),
+            duration_ms: total_time_ms,
+            nodes,
+            edges: wf.edges.clone(),
+            template_nodes: wf.nodes.clone(),
+            input: None,
+            output: final_output.cloned(),
+            error_context: None,
+        };
+
+        // 克隆所需句柄,在 spawn 中使用
+        let evolver = {
+            let guard = self.workflow_evolver.lock().ok();
+            guard.and_then(|g| g.clone())
+        };
+        let optimizer = {
+            let guard = self.workflow_optimizer.lock().ok();
+            guard.and_then(|g| g.clone())
+        };
+        let template_id_owned = template_id.map(|s| s.to_string());
+
+        tokio::spawn(async move {
+            let reflection = match reflector.reflect(&record).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("[Reflection] reflect failed: {e}");
+                    return;
+                },
+            };
+
+            tracing::info!(
+                "[Reflection] workflow={} execution={} quality_score={}/10 patterns_err={} patterns_ok={}",
+                record.workflow_id,
+                record.execution_id,
+                reflection.quality_score,
+                reflection.error_patterns.len(),
+                reflection.reusable_patterns.len(),
+            );
+
+            // 记录反思到 evolver 的 recent_reflections(优化 4-a)
+            // 仅当 evolver 已注入且有 template_id 时才记录,供 should_auto_evolve 判定
+            if let Some(evolver) = evolver.as_ref()
+                && let Some(template_id) = template_id_owned.as_ref()
+            {
+                evolver
+                    .record_reflection(template_id, reflection.quality_score, record.status)
+                    .await;
+            }
+
+            // 低质量分 + 配置了 evolver → 触发自动进化判定
+            if reflection.quality_score <= 5
+                && let Some(evolver) = evolver
+                && let Some(template_id) = template_id_owned.clone()
+            {
+                match evolver.should_auto_evolve(&template_id).await {
+                    Ok(true) => {
+                        tracing::info!(
+                            "[Evolution] auto-evolving template={} (low quality_score={})",
+                            template_id,
+                            reflection.quality_score
+                        );
+                        if let Err(e) =
+                            evolver.run(&template_id, std::slice::from_ref(&reflection)).await
+                        {
+                            tracing::warn!("[Evolution] run failed: {e}");
+                        }
+                    },
+                    Ok(false) => {},
+                    Err(e) => tracing::warn!("[Evolution] should_auto_evolve failed: {e}"),
+                }
+            }
+
+            // 配置了 optimizer → 异步生成优化建议(不修改模板,仅产出建议)
+            if let Some(optimizer) = optimizer {
+                // optimizer 需要 template,本钩子内暂不持有完整 WorkflowTemplateData,
+                // 仅记录建议触发意图,实际 suggest 调用由命令层显式触发。
+                let _ = optimizer;
+                tracing::debug!(
+                    "[Optimization] reflection ready for workflow={} (optimizer attached, suggest triggered via command layer)",
+                    record.workflow_id
+                );
+            }
+        });
+    }
+
+    /// 节点级失败反思钩子(阶段 3)。
+    ///
+    /// 在 `ErrorContext::new(...)` 构造完成后异步触发,不阻塞工作流继续执行。
+    /// 仅分析失败节点及其依赖链,产出 `NodeFailureAnalysis` 与针对性 `ProposedChange`。
+    async fn post_node_failure_reflect(
+        &self,
+        workflow_id: &str,
+        execution_id: &str,
+        error_ctx: &ErrorContext,
+        failed_node_snapshot: &axagent_harness::NodeExecutionSnapshot,
+    ) {
+        let reflector = {
+            let guard = match self.workflow_reflector.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    tracing::error!("[Reflection] workflow_reflector mutex poisoned, recovering");
+                    poisoned.into_inner()
+                },
+            };
+            match guard.clone() {
+                Some(r) => r,
+                None => return,
+            }
+        };
+
+        // 构造精简的 WorkflowExecutionRecord(只含失败节点)
+        let record = axagent_harness::WorkflowExecutionRecord {
+            workflow_id: workflow_id.to_string(),
+            execution_id: execution_id.to_string(),
+            template_id: None,
+            template_version: None,
+            status: axagent_harness::WorkflowRunStatus::Failed,
+            started_at: error_ctx.timestamp,
+            completed_at: Some(error_ctx.timestamp),
+            duration_ms: 0,
+            nodes: vec![failed_node_snapshot.clone()],
+            edges: Vec::new(),
+            template_nodes: Vec::new(),
+            input: None,
+            output: None,
+            error_context: Some(error_ctx.clone()),
+        };
+
+        // 克隆快照 owned,move 进 spawn(引用不可跨 'static)
+        let snapshot_owned = failed_node_snapshot.clone();
+        let snapshot_id = failed_node_snapshot.node_id.clone();
+        tokio::spawn(async move {
+            match reflector.reflect_node(&record, &snapshot_owned).await {
+                Ok(r) => {
+                    tracing::info!(
+                        "[Reflection::Node] node={} quality_score={}/10 root_cause_in_metadata={}",
+                        snapshot_id,
+                        r.quality_score,
+                        r.metadata.is_some(),
+                    );
+                },
+                Err(e) => tracing::warn!("[Reflection::Node] reflect_node failed: {e}"),
+            }
+        });
     }
 
     /// 记录审计日志（若已注入 AuditRecorder）

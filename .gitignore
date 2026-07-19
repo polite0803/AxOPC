@@ -126,5 +126,9 @@ agency-agents-src/
 # Temp debug output (Rust)
 /src-tauri/temp/
 
+# Python
+__pycache__/
+*.pyc
+
 # Generated output files
 output/
