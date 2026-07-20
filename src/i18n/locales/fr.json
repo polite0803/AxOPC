@@ -2089,7 +2089,16 @@
     "WORKFLOW_REFLECTION_REFLECT_FAILED": "Échec de la réflexion du workflow",
     "WORKFLOW_REFLECTION_SUGGEST_FAILED": "Échec de la suggestion de réflexion du workflow",
     "WORKFLOW_REFLECTION_TEMPLATE_INVALID": "Modèle de réflexion de workflow invalide",
-    "WORKFLOW_VERSION_NOT_FOUND": "Version de workflow introuvable"
+    "WORKFLOW_VERSION_NOT_FOUND": "Version de workflow introuvable",
+    "VOICE_TICKET_INVALID": "Le ticket de session vocale est invalide ou expiré",
+    "VOICE_MODEL_NOT_FOUND": "Modèle vocal introuvable ou non pris en charge",
+    "VOICE_PROVIDER_NOT_FOUND": "Fournisseur vocal introuvable",
+    "VOICE_PROVIDER_NO_SPEECH": "Le fournisseur ne prend pas en charge la capacité vocale",
+    "VOICE_DECRYPT_KEY_FAILED": "Échec du déchiffrement de la clé passerelle",
+    "VOICE_STT_FAILED": "Échec de la reconnaissance vocale",
+    "VOICE_TTS_FAILED": "Échec de la synthèse vocale",
+    "VOICE_INVALID_MESSAGE": "Format de message vocal invalide",
+    "VOICE_SESSION_CREATE_REQUIRED": "Veuillez d'abord envoyer session.create"
   },
   "errorBoundary": {
     "copied": "Copié",
@@ -3559,7 +3568,8 @@
       "promptPlaceholder": "Générer un résumé quotidien de ma boîte de réception",
       "schedule": "Planification (expression cron)",
       "schedulePlaceholder": "0 9 * * *",
-      "validationRequired": "Le nom, la planification et le prompt sont requis"
+      "validationRequired": "Le nom, la planification et le prompt sont requis",
+      "title": "Scheduled Tasks"
     },
     "customHeaders": "En-têtes personnalisés",
     "customHeadersPlaceholder": "Un par ligne, format : clé=valeur\nex. X-Custom-Header=ma-valeur",
@@ -3673,7 +3683,8 @@
       "stats": "Stats",
       "stop": "Stop",
       "stopAll": "Stop All",
-      "stopped": "Stopped"
+      "stopped": "Stopped",
+      "title": "Evolution"
     },
     "exitFullscreen": "Quitter le plein écran",
     "expandAll": "Tout développer",
@@ -4064,7 +4075,8 @@
       "openFolderFailed": "Échec de l'ouverture du dossier : {{error}}",
       "refreshFailed": "Échec de l'actualisation : {{error}}",
       "toggleFailed": "Échec du basculement : {{error}}",
-      "unloadFailed": "Échec du déchargement : {{error}}"
+      "unloadFailed": "Échec du déchargement : {{error}}",
+      "title": "Plugins"
     },
     "pressShortcut": "Appuyer sur une combinaison de raccourci…",
     "primaryColor": "Couleur principale",
@@ -4547,7 +4559,46 @@
       "wechatModeCustomer": "Mode service client (réception par polling, expérimental)",
       "wechatModeOfficial": "Mode compte officiel (réception Webhook)"
     },
-    "toolAccess": "Tool Access"
+    "toolAccess": "Tool Access",
+    "providers": {
+      "title": "Providers"
+    },
+    "defaultModel": {
+      "title": "Default Model"
+    },
+    "display": {
+      "title": "Display"
+    },
+    "appConfig": {
+      "title": "App Config"
+    },
+    "proxy": {
+      "title": "Proxy"
+    },
+    "notificationCenter": {
+      "title": "Notifications"
+    },
+    "about": {
+      "title": "About"
+    },
+    "promptTemplates": {
+      "title": "Prompt Templates"
+    },
+    "shortcuts": {
+      "title": "Shortcuts"
+    },
+    "imageGen": {
+      "title": "Image Generation"
+    },
+    "acp": {
+      "title": "ACP Connection"
+    },
+    "cloudWorkspace": {
+      "title": "Cloud Workspace"
+    },
+    "advanced": {
+      "title": "Advanced"
+    }
   },
   "settingsPage": {
     "refreshPage": "Actualiser la page"
@@ -5211,7 +5262,18 @@
     "voiceType": "Type de voix",
     "sttProvider": "Fournisseur STT",
     "ttsProvider": "Fournisseur TTS",
-    "providerAuto": "Auto (même fournisseur LLM)"
+    "providerAuto": "Auto (même fournisseur LLM)",
+    "wakeup": "Réveil vocal",
+    "wakeupActive": "Écoute de réveil (cliquez pour arrêter)",
+    "startCall": "Démarrer l'appel vocal",
+    "micNotFound": "Aucun microphone trouvé",
+    "micInUse": "Le microphone est utilisé par une autre application",
+    "micOverconstrained": "Le microphone ne satisfait pas les contraintes",
+    "micSecurity": "Le contexte de sécurité actuel ne prend pas en charge l'accès au microphone",
+    "ticketFailed": "Échec de l'obtention du ticket de session vocale",
+    "decryptKeyFailed": "Échec du déchiffrement de la clé passerelle, impossible de démarrer l'appel vocal",
+    "sessionError": "Erreur de session vocale",
+    "stateError": "Session vocale déconnectée anormalement"
   },
   "wiki": {
     "backlinks": "Rétroliens",
@@ -7167,9 +7229,6 @@
     },
     "workflowSavedAsNew": "Workflow enregistré comme nouveau",
     "workflowUpdated": "Workflow mis à jour",
-    "voiceChat": {
-      "noTicket": "No ticket available. Please start again."
-    },
     "app": {
       "quickBar": "QuickBar"
     },

@@ -2090,7 +2090,16 @@
     "WORKFLOW_REFLECTION_REFLECT_FAILED": "工作流反思失败",
     "WORKFLOW_REFLECTION_SUGGEST_FAILED": "工作流反思建议失败",
     "WORKFLOW_REFLECTION_TEMPLATE_INVALID": "无效的工作流反思模板",
-    "WORKFLOW_VERSION_NOT_FOUND": "工作流版本未找到"
+    "WORKFLOW_VERSION_NOT_FOUND": "工作流版本未找到",
+    "VOICE_TICKET_INVALID": "语音会话票据无效或已过期",
+    "VOICE_MODEL_NOT_FOUND": "语音模型未找到或不支持",
+    "VOICE_PROVIDER_NOT_FOUND": "语音提供商未找到",
+    "VOICE_PROVIDER_NO_SPEECH": "提供商不支持语音能力",
+    "VOICE_DECRYPT_KEY_FAILED": "网关密钥解密失败",
+    "VOICE_STT_FAILED": "语音识别失败",
+    "VOICE_TTS_FAILED": "语音合成失败",
+    "VOICE_INVALID_MESSAGE": "无效的语音消息格式",
+    "VOICE_SESSION_CREATE_REQUIRED": "请先发送 session.create 消息"
   },
   "errorBoundary": {
     "copied": "已复制",
@@ -3560,7 +3569,8 @@
       "promptPlaceholder": "生成每日收件箱摘要",
       "schedule": "计划（cron 表达式）",
       "schedulePlaceholder": "0 9 * * *",
-      "validationRequired": "名称、计划、提示词为必填项"
+      "validationRequired": "名称、计划、提示词为必填项",
+      "title": "计划任务"
     },
     "customHeaders": "自定义请求头",
     "customHeadersPlaceholder": "每行一个，格式：key=value\n例如：X-Custom-Header=my-value",
@@ -3674,7 +3684,8 @@
       "stats": "统计",
       "stop": "停止",
       "stopAll": "全部停止",
-      "stopped": "已停止"
+      "stopped": "已停止",
+      "title": "自我进化"
     },
     "exitFullscreen": "退出全屏",
     "expandAll": "展开所有",
@@ -4065,7 +4076,8 @@
       "openFolderFailed": "打开文件夹失败：{{error}}",
       "refreshFailed": "刷新失败：{{error}}",
       "toggleFailed": "切换状态失败：{{error}}",
-      "unloadFailed": "卸载失败：{{error}}"
+      "unloadFailed": "卸载失败：{{error}}",
+      "title": "插件"
     },
     "pressShortcut": "请按下快捷键组合...",
     "primaryColor": "主题色",
@@ -4548,7 +4560,46 @@
       "wechatModeCustomer": "客服模式(轮询接收，实验性)",
       "wechatModeOfficial": "公众号模式(Webhook 接收)"
     },
-    "toolAccess": "工具访问权限"
+    "toolAccess": "工具访问权限",
+    "providers": {
+      "title": "服务商"
+    },
+    "defaultModel": {
+      "title": "默认模型"
+    },
+    "display": {
+      "title": "显示"
+    },
+    "appConfig": {
+      "title": "应用配置"
+    },
+    "proxy": {
+      "title": "代理"
+    },
+    "notificationCenter": {
+      "title": "通知"
+    },
+    "about": {
+      "title": "关于"
+    },
+    "promptTemplates": {
+      "title": "提示词模板"
+    },
+    "shortcuts": {
+      "title": "快捷键"
+    },
+    "imageGen": {
+      "title": "图像生成"
+    },
+    "acp": {
+      "title": "ACP 连接"
+    },
+    "cloudWorkspace": {
+      "title": "云工作区"
+    },
+    "advanced": {
+      "title": "高级"
+    }
   },
   "settingsPage": {
     "refreshPage": "刷新页面"
@@ -5212,7 +5263,18 @@
     "voiceType": "语音类型",
     "sttProvider": "语音识别提供商",
     "ttsProvider": "语音合成提供商",
-    "providerAuto": "自动（使用 LLM 同一家）"
+    "providerAuto": "自动（使用 LLM 同一家）",
+    "wakeup": "语音唤醒",
+    "wakeupActive": "唤醒监听中（点击关闭）",
+    "startCall": "开始语音通话",
+    "micNotFound": "未找到麦克风设备",
+    "micInUse": "麦克风被其他应用占用",
+    "micOverconstrained": "麦克风不满足约束条件",
+    "micSecurity": "当前页面安全上下文不支持麦克风访问",
+    "ticketFailed": "获取语音会话票据失败",
+    "decryptKeyFailed": "网关密钥解密失败，无法启动语音通话",
+    "sessionError": "语音会话发生错误",
+    "stateError": "语音会话异常断开"
   },
   "wiki": {
     "backlinks": "反向链接",
@@ -7168,9 +7230,6 @@
     },
     "workflowSavedAsNew": "工作流已另存为新技能",
     "workflowUpdated": "工作流已更新",
-    "voiceChat": {
-      "noTicket": "无可用的票据，请重新开始。"
-    },
     "app": {
       "quickBar": "QuickBar"
     },

@@ -2089,7 +2089,16 @@
     "WORKFLOW_REFLECTION_REFLECT_FAILED": "فشل انعكاس سير العمل",
     "WORKFLOW_REFLECTION_SUGGEST_FAILED": "فشل اقتراح انعكاس سير العمل",
     "WORKFLOW_REFLECTION_TEMPLATE_INVALID": "قالب انعكاس سير عمل غير صالح",
-    "WORKFLOW_VERSION_NOT_FOUND": "إصدار سير العمل غير موجود"
+    "WORKFLOW_VERSION_NOT_FOUND": "إصدار سير العمل غير موجود",
+    "VOICE_TICKET_INVALID": "تذكرة الجلسة الصوتية غير صالحة أو منتهية الصلاحية",
+    "VOICE_MODEL_NOT_FOUND": "نموذج الصوت غير موجود أو غير مدعوم",
+    "VOICE_PROVIDER_NOT_FOUND": "مزود الصوت غير موجود",
+    "VOICE_PROVIDER_NO_SPEECH": "المزود لا يدعم خاصية الصوت",
+    "VOICE_DECRYPT_KEY_FAILED": "فشل فك تشفير مفتاح البوابة",
+    "VOICE_STT_FAILED": "فشل التعرف على الكلام",
+    "VOICE_TTS_FAILED": "فشل تركيب الكلام",
+    "VOICE_INVALID_MESSAGE": "تنسيق رسالة صوتية غير صالح",
+    "VOICE_SESSION_CREATE_REQUIRED": "يرجى إرسال session.create أولاً"
   },
   "errorBoundary": {
     "copied": "تم النسخ",
@@ -3559,7 +3568,8 @@
       "promptPlaceholder": "إنشاء ملخص يومي لصندوق الوارد",
       "schedule": "الجدول (تعبير cron)",
       "schedulePlaceholder": "0 9 * * *",
-      "validationRequired": "الاسم والجدول والمطالبة مطلوبون"
+      "validationRequired": "الاسم والجدول والمطالبة مطلوبون",
+      "title": "Scheduled Tasks"
     },
     "customHeaders": "رؤوس مخصصة",
     "customHeadersPlaceholder": "سطر لكل رأس، التنسيق: key=value\nمثال: X-Custom-Header=my-value",
@@ -3673,7 +3683,8 @@
       "stats": "Stats",
       "stop": "Stop",
       "stopAll": "Stop All",
-      "stopped": "Stopped"
+      "stopped": "Stopped",
+      "title": "Evolution"
     },
     "exitFullscreen": "الخروج من ملء الشاشة",
     "expandAll": "توسيع الكل",
@@ -4064,7 +4075,8 @@
       "openFolderFailed": "فشل فتح المجلد: {{error}}",
       "refreshFailed": "فشل التحديث: {{error}}",
       "toggleFailed": "فشل تبديل الحالة: {{error}}",
-      "unloadFailed": "فشل الإلغاء: {{error}}"
+      "unloadFailed": "فشل الإلغاء: {{error}}",
+      "title": "Plugins"
     },
     "pressShortcut": "اضغط مجموعة الاختصار...",
     "primaryColor": "اللون الأساسي",
@@ -4547,7 +4559,46 @@
       "wechatModeCustomer": "وضع خدمة العملاء (استقبال بالاقتراع، تجريبي)",
       "wechatModeOfficial": "وضع الحساب الرسمي (استقبال عبر Webhook)"
     },
-    "toolAccess": "Tool Access"
+    "toolAccess": "Tool Access",
+    "providers": {
+      "title": "Providers"
+    },
+    "defaultModel": {
+      "title": "Default Model"
+    },
+    "display": {
+      "title": "Display"
+    },
+    "appConfig": {
+      "title": "App Config"
+    },
+    "proxy": {
+      "title": "Proxy"
+    },
+    "notificationCenter": {
+      "title": "Notifications"
+    },
+    "about": {
+      "title": "About"
+    },
+    "promptTemplates": {
+      "title": "Prompt Templates"
+    },
+    "shortcuts": {
+      "title": "Shortcuts"
+    },
+    "imageGen": {
+      "title": "Image Generation"
+    },
+    "acp": {
+      "title": "ACP Connection"
+    },
+    "cloudWorkspace": {
+      "title": "Cloud Workspace"
+    },
+    "advanced": {
+      "title": "Advanced"
+    }
   },
   "settingsPage": {
     "refreshPage": "تحديث الصفحة"
@@ -5211,7 +5262,18 @@
     "voiceType": "نوع الصوت",
     "sttProvider": "موفر التعرف على الكلام",
     "ttsProvider": "موفر تركيب الكلام",
-    "providerAuto": "تلقائي (استخدام نفس موفر LLM)"
+    "providerAuto": "تلقائي (استخدام نفس موفر LLM)",
+    "wakeup": "التنشيط الصوتي",
+    "wakeupActive": "الاستماع للتنشيط (انقر للإيقاف)",
+    "startCall": "بدء مكالمة صوتية",
+    "micNotFound": "لم يتم العثور على جهاز ميكروفون",
+    "micInUse": "الميكروفون قيد الاستخدام من قبل تطبيق آخر",
+    "micOverconstrained": "الميكروفون لا يفي بالقيود",
+    "micSecurity": "سياق الأمان الحالي لا يدعم الوصول إلى الميكروفون",
+    "ticketFailed": "فشل في الحصول على تذكرة الجلسة الصوتية",
+    "decryptKeyFailed": "فشل فك تشفير مفتاح البوابة، لا يمكن بدء المكالمة",
+    "sessionError": "حدث خطأ في الجلسة الصوتية",
+    "stateError": "انقطعت الجلسة الصوتية بشكل غير طبيعي"
   },
   "wiki": {
     "backlinks": "روابط عكسية",
@@ -7167,9 +7229,6 @@
     },
     "workflowSavedAsNew": "تم حفظ سير العمل كجديد",
     "workflowUpdated": "تم تحديث سير العمل",
-    "voiceChat": {
-      "noTicket": "No ticket available. Please start again."
-    },
     "app": {
       "quickBar": "QuickBar"
     },

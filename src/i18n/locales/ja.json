@@ -2089,7 +2089,16 @@
     "WORKFLOW_REFLECTION_REFLECT_FAILED": "ワークフローリフレクションに失敗しました",
     "WORKFLOW_REFLECTION_SUGGEST_FAILED": "ワークフローリフレクションの提案に失敗しました",
     "WORKFLOW_REFLECTION_TEMPLATE_INVALID": "無効なワークフローリフレクションテンプレートです",
-    "WORKFLOW_VERSION_NOT_FOUND": "ワークフローバージョンが見つかりません"
+    "WORKFLOW_VERSION_NOT_FOUND": "ワークフローバージョンが見つかりません",
+    "VOICE_TICKET_INVALID": "音声セッションチケットが無効または期限切れです",
+    "VOICE_MODEL_NOT_FOUND": "音声モデルが見つからないかサポートされていません",
+    "VOICE_PROVIDER_NOT_FOUND": "音声プロバイダーが見つかりません",
+    "VOICE_PROVIDER_NO_SPEECH": "プロバイダーは音声機能をサポートしていません",
+    "VOICE_DECRYPT_KEY_FAILED": "ゲートウェイキーの復号に失敗しました",
+    "VOICE_STT_FAILED": "音声認識に失敗しました",
+    "VOICE_TTS_FAILED": "音声合成に失敗しました",
+    "VOICE_INVALID_MESSAGE": "無効な音声メッセージ形式です",
+    "VOICE_SESSION_CREATE_REQUIRED": "先に session.create を送信してください"
   },
   "errorBoundary": {
     "copied": "コピーしました",
@@ -3559,7 +3568,8 @@
       "promptPlaceholder": "受信箱の日次サマリーを生成",
       "schedule": "スケジュール",
       "schedulePlaceholder": "0 9 * * *",
-      "validationRequired": "名前、スケジュール、プロンプトは必須です"
+      "validationRequired": "名前、スケジュール、プロンプトは必須です",
+      "title": "Scheduled Tasks"
     },
     "customHeaders": "カスタムヘッダー",
     "customHeadersPlaceholder": "1 行に 1 つ、形式: key=value\n例: X-Custom-Header=my-value",
@@ -3673,7 +3683,8 @@
       "stats": "Stats",
       "stop": "Stop",
       "stopAll": "Stop All",
-      "stopped": "Stopped"
+      "stopped": "Stopped",
+      "title": "Evolution"
     },
     "exitFullscreen": "フルスクリーン解除",
     "expandAll": "全て展開",
@@ -4064,7 +4075,8 @@
       "openFolderFailed": "フォルダを開けませんでした：{{error}}",
       "refreshFailed": "更新に失敗しました：{{error}}",
       "toggleFailed": "状態の切り替えに失敗しました：{{error}}",
-      "unloadFailed": "アンロードに失敗しました：{{error}}"
+      "unloadFailed": "アンロードに失敗しました：{{error}}",
+      "title": "Plugins"
     },
     "pressShortcut": "ショートカットキーを押してください...",
     "primaryColor": "プライマリカラー",
@@ -4547,7 +4559,46 @@
       "wechatModeCustomer": "カスタマーモード (ポーリング受信、実験的)",
       "wechatModeOfficial": "公式アカウントモード (Webhook 受信)"
     },
-    "toolAccess": "Tool Access"
+    "toolAccess": "Tool Access",
+    "providers": {
+      "title": "Providers"
+    },
+    "defaultModel": {
+      "title": "Default Model"
+    },
+    "display": {
+      "title": "Display"
+    },
+    "appConfig": {
+      "title": "App Config"
+    },
+    "proxy": {
+      "title": "Proxy"
+    },
+    "notificationCenter": {
+      "title": "Notifications"
+    },
+    "about": {
+      "title": "About"
+    },
+    "promptTemplates": {
+      "title": "Prompt Templates"
+    },
+    "shortcuts": {
+      "title": "Shortcuts"
+    },
+    "imageGen": {
+      "title": "Image Generation"
+    },
+    "acp": {
+      "title": "ACP Connection"
+    },
+    "cloudWorkspace": {
+      "title": "Cloud Workspace"
+    },
+    "advanced": {
+      "title": "Advanced"
+    }
   },
   "settingsPage": {
     "refreshPage": "ページを更新"
@@ -5211,7 +5262,18 @@
     "voiceType": "音声タイプ",
     "sttProvider": "音声認識プロバイダー",
     "ttsProvider": "音声合成プロバイダー",
-    "providerAuto": "自動（LLMと同じプロバイダーを使用）"
+    "providerAuto": "自動（LLMと同じプロバイダーを使用）",
+    "wakeup": "ボイスウェイク",
+    "wakeupActive": "ウェイク監視中（クリックで停止）",
+    "startCall": "音声通話を開始",
+    "micNotFound": "マイクデバイスが見つかりません",
+    "micInUse": "マイクが他のアプリに占有されています",
+    "micOverconstrained": "マイクが制約を満たしません",
+    "micSecurity": "現在のページのセキュリティコンテキストはマイクアクセスをサポートしていません",
+    "ticketFailed": "音声セッションチケットの取得に失敗しました",
+    "decryptKeyFailed": "ゲートウェイキーの復号に失敗したため、音声通話を開始できません",
+    "sessionError": "音声セッションエラーが発生しました",
+    "stateError": "音声セッションが異常切断されました"
   },
   "wiki": {
     "backlinks": "バックリンク",
@@ -7167,9 +7229,6 @@
     },
     "workflowSavedAsNew": "ワークフローを新しいスキルとして保存しました",
     "workflowUpdated": "ワークフローを更新しました",
-    "voiceChat": {
-      "noTicket": "No ticket available. Please start again."
-    },
     "app": {
       "quickBar": "QuickBar"
     },
